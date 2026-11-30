@@ -1,6 +1,6 @@
 # AGENTS.md — QTRS
 
-**Version:** 1.2
+**Version:** 1.3
 
 Standing rules for agents working on the QTRS project.  
 Read this file and the documents under `docs/` before every task.
@@ -140,6 +140,113 @@ All human-readable reports addressed to the Project Owner must be written in Tha
 - Limit review/fix cycles to two rounds
 - Escalate disagreements to the Project Owner
 - Stop when the assigned task is complete
+
+## Task Orchestration and Dependency Gates
+
+### General Rules
+
+- Chief Analyst is the primary coordinator for multi-agent development tasks.
+- Dependent tasks must execute sequentially.
+- Independent tasks may execute concurrently only when they do not share mutable dependencies.
+- Only Developer may modify project files within the authorized scope.
+- Only one Developer task may modify the same project workspace at a time.
+- Agents must not assume that an assigned task has completed.
+
+### Task States
+
+Use the following orchestration states:
+
+- PENDING
+- ASSIGNED
+- IN_PROGRESS
+- IMPLEMENTATION_DONE
+- REVIEW_PENDING
+- IN_REVIEW
+- REVIEW_PASSED
+- CORRECTION_REQUIRED
+- BLOCKED
+- READY_FOR_OWNER
+- OWNER_APPROVED
+- CLOSED
+
+Distinguish these orchestration states from existing domain-specific status values.
+
+### Developer Completion Gate
+
+Developer must complete the authorized implementation before Reviewer begins acceptance review.
+
+The completion report must include:
+
+- Task ID.
+- Implementation revision.
+- Completion status.
+- Modified files.
+- Executed tests and results.
+- Remaining limitations.
+- Relevant artifact hashes or revision evidence.
+
+Developer must not modify reviewed artifacts while independent acceptance review is in progress.
+
+### Reviewer Dependency Gate
+
+Reviewer must not begin implementation acceptance review until:
+
+- Developer has explicitly reported IMPLEMENTATION_DONE.
+- The completion report belongs to the correct Task ID.
+- The implementation revision is identifiable.
+- The current files correspond to the delivered revision.
+- No conflicting modification is in progress.
+
+If these conditions are not satisfied, return BLOCKED with reason WAITING_FOR_DEPENDENCY.
+
+Do not consume a review round solely because an upstream dependency is incomplete.
+
+Do not review stale artifacts.
+
+### Review Result Gate
+
+Reviewer must identify the exact implementation revision reviewed.
+
+Return PASS, CONDITIONAL_PASS, FAIL, or BLOCKED.
+
+If Developer changes relevant artifacts after review, the previous review does not automatically apply to the new revision.
+
+Only affected requirements need re-verification.
+
+### Chief Analyst Finalization Gate
+
+Chief Analyst must not finalize a development task until:
+
+- The Developer completion report is available.
+- The independent Reviewer result is available.
+- Both reports refer to the same Task ID and implementation revision.
+- Blocking findings are resolved.
+- Required Owner approvals are available.
+
+If any dependency is missing, report the actual waiting or blocked state.
+
+Do not prematurely declare NOT_READY solely because a scheduled dependency is still in progress.
+
+### Retry and Loop Prevention
+
+- Maximum two substantive review and correction rounds unless explicitly authorized.
+- Waiting for a dependency does not count as a substantive review round.
+- Do not repeatedly poll or reassign an active task.
+- Do not automatically rerun completed work.
+- Do not create duplicate tasks for the same objective.
+- Stop and escalate unresolved blockers to the Project Owner.
+
+### Owner Approval
+
+Readiness does not constitute authorization.
+
+Do not begin the next development phase without explicit Project Owner approval.
+
+### Reporting
+
+Internal communication remains in English.
+
+All human-readable reports addressed to the Project Owner must be in Thai.
 
 ## Definition of Done
 
