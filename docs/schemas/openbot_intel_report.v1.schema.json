@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qtrs.local/docs/schemas/openbot_intel_report.v1.schema.json",
+  "$comment": "DEPRECATED mirror. Not an independent schema definition. Normative file: schemas/news-report.v1.schema.json. Retained so older links do not 404; do not edit fields here.",
+  "$ref": "../../schemas/news-report.v1.schema.json"
+}

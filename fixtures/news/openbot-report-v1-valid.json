@@ -1,0 +1,78 @@
+{
+  "schema_version": "openbot_intel_report.v1",
+  "report_id": "01HQTRS00NEWS0PQC000000001",
+  "produced_at": "2026-11-30T04:20:21Z",
+  "producer": {
+    "agent_id": "agent-example-chief-analyst",
+    "role": "chief_analyst"
+  },
+  "asset": "BTCUSDT",
+  "as_of": "2026-11-30T04:19:14Z",
+  "status": "OK",
+  "overall_uncertainty": 0.55,
+  "notes_ref": "fixtures/news/openbot-poc-original.json",
+  "trading_signal": null,
+  "items": [
+    {
+      "event_id": "v1:sha256:aad82c9e16c371cfc0715de331aa0ffb3b92c12fdc0f7aea94b7f4943645d156",
+      "event_cluster_id": null,
+      "verification_status": "UNVERIFIED",
+      "verification_qualifier": null,
+      "feature_ready": false,
+      "direction": "NEUTRAL",
+      "received_at": null,
+      "observed_at": "2026-11-30T04:19:14Z",
+      "title": "กลุ่มนักวิจัย CIRG เปิดตัวเพื่อให้คำแนะนำเรื่องการเปิดเผยช่องโหว่ด้านการเข้ารหัส",
+      "language": "th",
+      "url": "https://www.theblock.co/news/ecosystems/2026-11-29-leading-cryptography-researchers-launch-group-for-disclosing-cryptographic-breaks-447622",
+      "source": "The Block",
+      "published_at": "2026-11-29T19:53:07Z",
+      "published_at_confidence": "EXACT",
+      "reviewed_at": null,
+      "reviewer": null,
+      "revision_available_at": null,
+      "body": null,
+      "ai_summary": "CIRG จัดตั้งกลุ่มนักวิจัยเพื่อให้คำแนะนำด้านการเปิดเผยความก้าวหน้าหรือช่องโหว่ทางการเข้ารหัส การสื่อสารกับผู้ได้รับผลกระทบ และการเตรียมระบบให้พร้อมรับความเสี่ยง ผลตรวจที่ได้รับไม่พบการประกาศว่า Bitcoin หรือ Ethereum ถูกเจาะ ส่วนแถลงการณ์แรกยังไม่เผยแพร่ ณ เวลาที่ตรวจ",
+      "sentiment_score": -0.05,
+      "impact_score": 0.1,
+      "relevance_score": 0.35,
+      "impact_direction_by_horizon": {
+        "15m": "NEUTRAL",
+        "1h": "NEUTRAL",
+        "4h": "NEUTRAL",
+        "24h": "UNKNOWN"
+      },
+      "impact_magnitude_by_horizon": {
+        "15m": 0.05,
+        "1h": 0.05,
+        "4h": 0.1,
+        "24h": 0.15
+      },
+      "affected_assets": [
+        "BTC",
+        "ETH",
+        "cryptocurrency_ecosystem"
+      ],
+      "uncertainty": null,
+      "counter_evidence": "ตามบทความ K33 Research ระบุว่ายังไม่มีหลักฐานว่า Bitcoin ถูกเจาะ; Vaikuntanathan ระบุว่าข่าวลือเรื่อง AI เจาะระบบเข้ารหัสบางส่วนเกินจริงหรือผิด; กรณี HAWK ที่ถูกอ้างถึงเป็นอัลกอริทึม post-quantum ที่อยู่ระหว่างการพิจารณาของ NIST และไม่ใช่อัลกอริทึมที่ BTC ใช้",
+      "opposing_evidence": [
+        "K33 Research ระบุว่ายังไม่พบหลักฐานว่าระบบเข้ารหัสของ Bitcoin ถูกเจาะ ตามที่บทความอ้าง",
+        "Vaikuntanathan ระบุว่าข่าวลือบนโซเชียลมีเดียเรื่อง AI เจาะระบบเข้ารหัสบางส่วนเกินจริงและบางส่วนผิด ตามที่บทความอ้าง",
+        "กรณี HAWK ที่ถูกอ้างถึงเป็นอัลกอริทึม post-quantum ที่ยังอยู่ระหว่างการพิจารณาของ NIST ไม่ใช่อัลกอริทึมที่ BTC ใช้"
+      ],
+      "priced_in": null,
+      "priced_in_assessment": "Reviewer ประเมินว่าตลาดน่าจะรับรู้ไปมากแล้วหรือไม่ได้ให้น้ำหนัก เพราะข่าวเผยแพร่ก่อนตรวจประมาณ 8.5 ชั่วโมงและไม่มีช่องโหว่ที่เป็นรูปธรรม แต่ไม่ได้ตรวจเทียบข้อมูลราคา",
+      "event_category": "cryptography_security",
+      "feature_available_at": null,
+      "raw_ref": "fixtures/news/openbot-poc-original.json#events[0]",
+      "source_verification": {
+        "qualifier": "UPSTREAM_REVIEW",
+        "primary_url": "https://cirg.org/",
+        "secondary_url": "https://www.theblock.co/news/ecosystems/2026-11-29-leading-cryptography-researchers-launch-group-for-disclosing-cryptographic-breaks-447622",
+        "notes_ref": "fixtures/news/openbot-poc-original.json#events[0].sources"
+      },
+      "backfill_excluded": true,
+      "trading_signal": null
+    }
+  ]
+}

@@ -1,0 +1,353 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qtrs.local/schemas/news-report.v1.schema.json",
+  "title": "news-report.v1 / openbot_intel_report.v1",
+  "description": "Single normative machine-readable JSON Schema for QTRS OpenBot market-intelligence reports (DATA_CONTRACT §7). Instance schema_version const is openbot_intel_report.v1. Client-supplied received_at/feature_available_at are not trusted at runtime; the backend overwrites them. JSON Schema gates are structural only — authentication, timestamp ownership, and ordering require later runtime enforcement. Live trading signals are forbidden.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "report_id",
+    "produced_at",
+    "producer",
+    "asset",
+    "as_of",
+    "items"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "openbot_intel_report.v1"
+    },
+    "report_id": {
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$",
+      "description": "ULID (Crockford base32, 26 chars)."
+    },
+    "produced_at": { "$ref": "#/$defs/utcDateTime" },
+    "producer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent_id", "role"],
+      "properties": {
+        "agent_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": {
+          "type": "string",
+          "enum": ["chief_analyst", "reviewer", "researcher", "developer", "other"]
+        }
+      }
+    },
+    "asset": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]{6,20}$",
+      "description": "Spot symbol, e.g. BTCUSDT."
+    },
+    "as_of": { "$ref": "#/$defs/utcDateTime" },
+    "status": {
+      "type": "string",
+      "enum": ["OK", "NO_NEW_DATA"]
+    },
+    "overall_uncertainty": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1
+    },
+    "notes_ref": {
+      "type": ["string", "null"],
+      "maxLength": 512
+    },
+    "items": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/intelItem" }
+    },
+    "trading_signal": {
+      "type": "null",
+      "description": "Research phase: must be null or omitted."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "status": { "const": "NO_NEW_DATA" } },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "items": { "type": "array", "maxItems": 0 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "utcDateTime": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+      "description": "UTC only; must end with Z. Validators must enable format assertion."
+    },
+    "utcDateTimeOrNull": {
+      "anyOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/utcDateTime" }
+      ]
+    },
+    "direction": {
+      "type": "string",
+      "enum": ["BULLISH", "BEARISH", "NEUTRAL", "UNKNOWN"]
+    },
+    "directionOrNull": {
+      "anyOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/direction" }
+      ]
+    },
+    "unitIntervalOrNull": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1
+    },
+    "horizonMagnitude": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "15m": { "$ref": "#/$defs/unitIntervalOrNull" },
+            "1h": { "$ref": "#/$defs/unitIntervalOrNull" },
+            "4h": { "$ref": "#/$defs/unitIntervalOrNull" },
+            "24h": { "$ref": "#/$defs/unitIntervalOrNull" }
+          }
+        }
+      ]
+    },
+    "horizonDirection": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "15m": { "$ref": "#/$defs/directionOrNull" },
+            "1h": { "$ref": "#/$defs/directionOrNull" },
+            "4h": { "$ref": "#/$defs/directionOrNull" },
+            "24h": { "$ref": "#/$defs/directionOrNull" }
+          }
+        }
+      ]
+    },
+    "intelItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "verification_status",
+        "feature_ready",
+        "direction",
+        "received_at",
+        "title",
+        "language"
+      ],
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "pattern": "^v1:sha256:[0-9a-f]{64}$",
+          "description": "Article-level item identity. See DATA_CONTRACT §7.4. Pattern validates syntax only, not hash correctness."
+        },
+        "event_cluster_id": {
+          "type": ["string", "null"],
+          "maxLength": 128,
+          "description": "Optional Reviewer-assigned cross-source event cluster identity. Distinct from article event_id."
+        },
+        "verification_status": {
+          "type": "string",
+          "enum": ["UNVERIFIED", "VERIFIED", "REJECTED"]
+        },
+        "verification_qualifier": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "string",
+              "enum": ["FULL", "PARTIAL", "SOURCE_LIMITED"]
+            }
+          ]
+        },
+        "feature_ready": {
+          "type": "boolean",
+          "description": "Reviewer-only authority; producer ingest default false."
+        },
+        "direction": { "$ref": "#/$defs/direction" },
+        "received_at": {
+          "$ref": "#/$defs/utcDateTimeOrNull",
+          "description": "Backend-assigned server receive time. Null until the backend commits the write. Producer must not invent this value; never copy observed_at into received_at."
+        },
+        "observed_at": {
+          "$ref": "#/$defs/utcDateTimeOrNull",
+          "description": "Producer observation time (agent clock). Independent from received_at."
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "language": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "BCP-47 tag for title/body human-readable news content. Technical metadata remains English."
+        },
+        "url": { "type": ["string", "null"], "maxLength": 2048 },
+        "source": { "type": ["string", "null"], "maxLength": 256 },
+        "published_at": { "$ref": "#/$defs/utcDateTimeOrNull" },
+        "published_at_confidence": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "string",
+              "enum": ["EXACT", "DAY_ONLY", "UNKNOWN"]
+            }
+          ]
+        },
+        "reviewed_at": { "$ref": "#/$defs/utcDateTimeOrNull" },
+        "reviewer": { "type": ["string", "null"], "maxLength": 128 },
+        "revision_available_at": {
+          "$ref": "#/$defs/utcDateTimeOrNull",
+          "description": "Backend-assigned time when this revision became available for features. Point-in-time selection uses revision_available_at <= as_of."
+        },
+        "body": { "type": ["string", "null"], "maxLength": 20000 },
+        "ai_summary": { "type": ["string", "null"], "maxLength": 500 },
+        "sentiment_score": {
+          "type": ["number", "null"],
+          "minimum": -1,
+          "maximum": 1
+        },
+        "impact_score": { "$ref": "#/$defs/unitIntervalOrNull" },
+        "relevance_score": { "$ref": "#/$defs/unitIntervalOrNull" },
+        "impact_by_horizon": {
+          "$ref": "#/$defs/horizonDirection",
+          "description": "Deprecated alias for impact_direction_by_horizon; prefer impact_direction_by_horizon."
+        },
+        "impact_direction_by_horizon": { "$ref": "#/$defs/horizonDirection" },
+        "impact_magnitude_by_horizon": { "$ref": "#/$defs/horizonMagnitude" },
+        "affected_assets": {
+          "type": ["array", "null"],
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "maxItems": 32
+        },
+        "uncertainty": { "$ref": "#/$defs/unitIntervalOrNull" },
+        "counter_evidence": { "type": ["string", "null"], "maxLength": 1000 },
+        "opposing_evidence": {
+          "type": ["array", "null"],
+          "items": { "type": "string", "maxLength": 500 },
+          "maxItems": 20
+        },
+        "priced_in": { "type": ["boolean", "null"] },
+        "priced_in_assessment": {
+          "type": ["string", "null"],
+          "maxLength": 1000
+        },
+        "event_category": { "type": ["string", "null"], "maxLength": 64 },
+        "feature_available_at": {
+          "$ref": "#/$defs/utcDateTimeOrNull",
+          "description": "Backend-assigned only after successful validation when feature_ready=true: max(received_at, reviewed_at). Else null. Never a future market label."
+        },
+        "raw_ref": { "type": ["string", "null"], "maxLength": 512 },
+        "source_verification": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "qualifier": {
+              "anyOf": [
+                { "type": "null" },
+                {
+                  "type": "string",
+                  "enum": ["FULL", "PARTIAL", "SOURCE_LIMITED", "UPSTREAM_REVIEW"]
+                }
+              ]
+            },
+            "primary_url": { "type": ["string", "null"], "maxLength": 2048 },
+            "secondary_url": { "type": ["string", "null"], "maxLength": 2048 },
+            "notes_ref": { "type": ["string", "null"], "maxLength": 512 }
+          }
+        },
+        "backfill_excluded": {
+          "type": "boolean",
+          "description": "When true, item is excluded from historical feature rows."
+        },
+        "trading_signal": {
+          "type": "null"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "feature_ready": { "const": true } },
+            "required": ["feature_ready"]
+          },
+          "then": {
+            "properties": {
+              "verification_status": { "const": "VERIFIED" },
+              "reviewed_at": { "$ref": "#/$defs/utcDateTime" },
+              "reviewer": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "feature_available_at": { "$ref": "#/$defs/utcDateTime" },
+              "backfill_excluded": { "const": false }
+            },
+            "required": [
+              "verification_status",
+              "reviewed_at",
+              "reviewer",
+              "feature_available_at",
+              "backfill_excluded"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": { "feature_ready": { "const": false } },
+            "required": ["feature_ready"]
+          },
+          "then": {
+            "required": ["feature_available_at"],
+            "properties": {
+              "feature_available_at": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "verification_status": { "const": "REJECTED" } },
+            "required": ["verification_status"]
+          },
+          "then": {
+            "properties": {
+              "feature_ready": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "verification_status": { "enum": ["UNVERIFIED", "REJECTED"] }
+            },
+            "required": ["verification_status"]
+          },
+          "then": {
+            "properties": {
+              "verification_qualifier": { "type": "null" }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": ["impact_direction"]
+          }
+        },
+        {
+          "not": {
+            "required": ["direction_label_1h"]
+          }
+        },
+        {
+          "not": {
+            "required": ["economic_label_1h"]
+          }
+        }
+      ]
+    }
+  }
+}

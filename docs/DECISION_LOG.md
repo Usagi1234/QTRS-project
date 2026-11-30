@@ -1,0 +1,98 @@
+# Decision Log — QTRS
+
+Format: date | decision | rationale | impact
+
+## 2026-11-30 — Phase 0 closed DONE (QTRS-P0-CLOSE)
+- **Decision:** Record Phase 0 as **DONE**. Evidence: independent Reviewer R2 **PASS** (R-1 RESOLVED; prior BLOCKED closed); Chief Analyst **READY_FOR_PHASE_1** (Owner message `2f9a23ba…`). N1/N2/L2 remain deferred per `DEFERRED_FINDINGS.md`. AG-1/AG-2 unchanged. Phase 1 implementation still requires separate Owner authorization.
+- **Rationale:** Owner authorized Phase 0 closure after successful final verification and directed Developer to mark DONE under the prior conditional acceptance.
+- **Impact:** Status files updated only (`DEVELOPMENT_PROGRESS.md`, `DEVELOPMENT_CHECKLIST.md`, `DECISION_LOG.md`); no Phase 1 start; live trading remains disabled.
+
+## 2026-11-30 — Close R-1 phase references (QTRS-P0-CLOSE)
+- **Decision:** Align `VALIDATION_CRITERIA.md`, `DISCORD_WEBHOOK_SETUP.md`, and `DEVELOPMENT_CHECKLIST.md` phase numbers with Owner-approved `QTRS_ROADMAP.md` (R-1). Defer N1/N2/L2; leave AG-1/AG-2 unchanged. Do not mark Phase 0 DONE until Chief Analyst returns `READY_FOR_PHASE_1` after Reviewer R2.
+- **Rationale:** Owner accepted Reviewer CONDITIONAL_PASS and explicitly authorized R-1 resolution for Phase 0 closure.
+- **Impact:** Documentation-only phase-number corrections; no new requirements; Phase 1 implementation still not started.
+
+## 2026-11-30 — Multi-asset extensibility docs (QTRS-P0-FINAL-ACCEPTANCE)
+- **Decision:** Document multi-asset readiness while keeping only `BTCUSDT` enabled; plan authoritative `configs/assets.yaml` (no runtime file in Phase 0); require asset-scoped models/experiments; forbid assuming BTCUSDT models generalize; Owner approval required to enable more assets; live trading remains disabled.
+- **Rationale:** Owner approved the five minimal documentation changes from the Chief Analyst Multi-Asset Extensibility assessment as the final planned Phase 0 requirements update.
+- **Impact:** Requirements, architecture, data contract, database design, and experiment protocol updated; no schema/runtime/roadmap change; Phase 1 still not started.
+
+## 2026-11-30 — Owner decisions + roadmap restore (QTRS-P0-CLOSURE-FINAL)
+- **Decision:** Restore Owner Phase 0–12 sequence in `QTRS_ROADMAP.md`; Phase 1 = Go/PostgreSQL/Docker foundation; Phase 2 = authenticated news ingest (+ schema/runtime gates); Phase 3 = OpenBot/Discord; market data moves to Phase 4; news feature integration to Phase 8; optional live = Phase 12 with separate approval. Approve AGENTS.md English translation if meanings preserved. Defer N1/N2/L2 with documented impact in `DEFERRED_FINDINGS.md`.
+- **Rationale:** Explicit Project Owner authorization in QTRS-P0-CLOSURE-FINAL; closes roadmap conflict that held readiness at NOT_READY.
+- **Impact:** Documentation updated; Phase 1 implementation still not authorized; schema validation evidence unchanged this pass.
+
+## 2026-11-30 — Progress reconciled to Reviewer R2 (QTRS-P0-CLOSE-002)
+- **Decision:** Record Reviewer PASS dispositions (H1–H2, M1–M5, L1/L3–L4 RESOLVED; L2 PARTIALLY_RESOLVED) in `DEVELOPMENT_PROGRESS.md`. Do not mark Phase 0 DONE. Do not edit `QTRS_ROADMAP.md` until Owner approves any sequence change.
+- **Rationale:** CLOSE-002 Step 3 requires progress reconciliation with the independent review; Owner forbids silent roadmap edits and marking unresolved Owner decisions as DONE.
+- **Impact:** Schema review-blocker closed in progress tracking; readiness and roadmap conflict remain Owner decisions; Phase 1 still blocked.
+
+## 2026-11-30 — Phase 0 closeout progress honesty (QTRS-P0-CLOSE-001)
+- **Decision:** Developer updates `DEVELOPMENT_PROGRESS.md` with reconfirmed pytest/hash evidence only; does not mark Phase 0 closed or findings RESOLVED without independent Reviewer/Chief Analyst results.
+- **Rationale:** CLOSE-001 assigns readiness and finding-resolution labels to Reviewer/Chief Analyst; Owner forbids marking unresolved work DONE.
+- **Impact:** Progress file records 19 passed tests and artifact hashes; Phase 1 still blocked on explicit Owner approval after independent reports.
+
+## 2026-11-30 — Schema review finding resolution (QTRS-P0-SCHEMA-002)
+- **Decision:** Make `schemas/news-report.v1.schema.json` the single normative schema; nullable backend-owned `received_at`/`feature_available_at`; add `observed_at`; enforce feature-eligibility conditionals; pin `v1:sha256:` event_id encoding with test vectors; restore normalized magnitude/asset fields; record `jsonschema==4.25.1` in `research/pyproject.toml` and run Draft 2020-12 tests with format assertion.
+- **Rationale:** Close Reviewer SCHEMA-001 H1–H2 and M1–M5 / L1–L4 under Owner authorization without starting Phase 1 or fabricating timestamps.
+- **Impact:** Documentation/fixtures/schema tests only; original PoC unchanged; runtime auth/timestamp ownership still deferred.
+
+## 2026-11-30 — PoC fixture + JSON Schema (QTRS-P0-SCHEMA-001)
+- **Decision:** Archive the Owner-supplied PoC JSON unmodified under `fixtures/news/openbot-poc-original.json`; publish canonical Draft 2020-12 schema at `schemas/news-report.v1.schema.json` with instance `schema_version=openbot_intel_report.v1`; add normalized `fixtures/news/openbot-report-v1-valid.json` and a written PoC→canonical diff.
+- **Rationale:** Owner authorized Phase 0 schema/fixture finalization; original PoC is historical evidence and must not be rewritten to pass validation.
+- **Impact:** Documentation/fixtures only; original fails schema by design; normalized example validates; no ingest, prompts, code, or Phase 1.
+
+## 2026-11-30 — Final readiness doc fixes (QTRS-P0-FINAL-001)
+- **Decision:** Add machine-readable `docs/schemas/openbot_intel_report.v1.schema.json` and fold OpenBot PoC intel requirements into `QTRS_ROADMAP.md` Phase 0/1/2 notes.
+- **Rationale:** Readiness review gap — PoC requirements lived in DATA_CONTRACT/API but were missing from the roadmap; schema existed only as Markdown, not a `.schema.json` file.
+- **Impact:** Documentation-only; still no ingest implementation, no prompt changes, no fabricated PoC JSON, no commits.
+
+## 2026-11-30 — OpenBot PoC intel ingest contract
+- **Decision:** Define `openbot_intel_report.v1` with required `schema_version`/`event_id`, raw+normalized storage, deterministic dedupe/revisions, feature eligibility timestamps, label/feature separation, and token-efficient output rules in `DATA_CONTRACT.md`, `DATABASE_DESIGN.md`, and `API_SPECIFICATION.md`.
+- **Rationale:** Owner-reported PoC issues (schema drift, missing ids, verbose/overlapping fields, weak availability metadata, no persistent dedupe, no backend ingest). Original final PoC JSON was unavailable; narrative Reviewer notes used only as supporting signals.
+- **Impact:** Backend ingest remains proposed/documentation-only; existing OpenBot prompts unchanged; Phase 1 still gated on Owner approval.
+
+## 2026-11-30 — Reviewer round-1 corrections
+- **Decision:** Adopt Reviewer-aligned news enums (`VERIFIED/UNVERIFIED/REJECTED`, `BULLISH/BEARISH/NEUTRAL/UNKNOWN`), separate `feature_ready`, explicit score ranges, horizon impacts, and hardened news availability timing (`max(received_at, reviewed_at)`; exclude unproven backfill).
+- **Rationale:** Close HIGH findings H1/H2 before Phase 0 closure.
+- **Impact:** Updated AI workflow, data contract, API spec, validation, Discord, checklist/protocol English translations, and database logical design.
+
+## 2026-11-30 — Developer language policy (Owner identity)
+- **Decision:** Technical documentation, agent reports, code, schemas, and logs use English. Thai is allowed only for human-readable news content handled by the app.
+- **Rationale:** Project Owner assigned Developer identity with explicit language policy.
+- **Impact:** Phase 0 master docs rewritten in English. `AGENTS.md` left unchanged pending separate owner approval if its Thai policy should be updated.
+
+## 2026-11-30 — Additional research horizons
+- **Decision:** Keep primary horizon at 1h; allow additional research horizons of 15m and 4h under explicit `label_version`s.
+- **Rationale:** Stated in Owner Developer identity / project context.
+- **Impact:** Data contract and requirements document multi-horizon labels without changing the primary research question.
+
+## 2026-11-30 — Phase 0 means master documentation
+- **Decision:** Treat current Phase 0 as Project Definition and Documentation even though bootstrap scaffolding exists.
+- **Rationale:** Need a single source of truth before Market Data implementation.
+- **Impact:** Bootstrap checklist completion ≠ Phase 0 Master Planning closure; progress tracked in `DEVELOPMENT_PROGRESS.md`.
+
+## 2026-11-30 — Modular monolith + Postgres + Python research
+- **Decision:** No microservices / Redis / Kubernetes in early research without approved justification.
+- **Rationale:** Prefer simplicity and auditability.
+- **Impact:** Notification outbox in Postgres first.
+
+## 2026-11-30 — Live trading disabled
+- **Decision:** `live_trading.enabled=false`; no real execution adapter in scope.
+- **Rationale:** Research and paper only.
+- **Impact:** Discord is research notification only.
+
+## 2026-11-30 — 80–90% is a hypothesis
+- **Decision:** Evaluate selected precision against locked gates; accept NO-GO.
+- **Rationale:** Prevent post-hoc criterion weakening.
+- **Impact:** `VALIDATION_CRITERIA.md` and `EXPERIMENT_PROTOCOL.md` are mandatory before claims.
+
+## 2026-11-30 — OpenBot news is untrusted
+- **Decision:** Ingest news with verification status and leakage-safe timestamps (`received_at` / `feature_available_at`).
+- **Rationale:** External text may contain prompt injection or ambiguous publish times.
+- **Impact:** Structured news contract in `AI_AGENT_WORKFLOW.md` and `DATA_CONTRACT.md`.
+
+## 2026-11-30 — Do not modify AGENTS.md in this pass
+- **Decision:** Leave `AGENTS.md` unchanged without explicit owner approval for that file.
+- **Rationale:** Owner permission gate in Developer identity and prior restrictions.
+- **Impact:** Possible temporary policy mismatch between `AGENTS.md` (Thai-oriented standing rules) and Developer English documentation policy — escalate to Owner.

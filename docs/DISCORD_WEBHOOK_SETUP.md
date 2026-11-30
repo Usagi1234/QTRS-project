@@ -1,33 +1,33 @@
-# Discord webhook setup (QTRS research notifications)
+# Discord Webhook Setup — QTRS Research Notifications
 
-ใช้ webhook สำหรับแจ้งผลวิจัยเท่านั้น เช่น `RESEARCH SIGNAL`, สรุปรายชั่วโมง และรายงานรายวันตาม Asia/Bangkok
+Use a Discord webhook for research notifications only (`RESEARCH SIGNAL`, hourly summaries, daily reports in Asia/Bangkok).
 
-อย่าใส่ URL ของ webhook ลงในรีโป ตัวอย่างคำสั่ง หรือประวัติแชตที่ถูกบันทึกเป็นไฟล์งาน
+**Never** commit real webhook URLs into the repo, docs examples that get committed with secrets, or chat exports stored as project files.
 
-การส่งจริงอยู่ใน Phase 6 (outbox + retry) เอกสารนี้เป็นคู่มือตั้งค่าและความปลอดภัยของ secret
+Actual sending belongs in Phase 3 (OpenBot/Discord outbox + retry). This document is setup and secret-handling guidance.
 
-## สร้าง webhook
+## Create a webhook
+1. Open the Discord server and target channel
+2. Channel settings → Integrations
+3. Create a webhook named to identify QTRS research egress
+4. Copy the URL into environment variable `DISCORD_WEBHOOK_URL`
+5. Limit the webhook to that channel
 
-1. เปิดเซิร์ฟเวอร์ Discord แล้วเข้าช่องที่จะรับรายงานวิจัย
-2. เปิดการตั้งค่าช่อง แล้วไปที่ Integrations
-3. สร้าง Webhook ตั้งชื่อให้รู้ว่าเป็นขาออกของ QTRS research
-4. คัดลอก URL แล้วเก็บในตัวแปรสภาพแวดล้อม `DISCORD_WEBHOOK_URL` ของเครื่องหรือของตัวรัน
-5. จำกัดสิทธิ์ของ webhook ไว้ที่ช่องนั้น
+URL shape: `https://discord.com/api/webhooks/<id>/<token>`  
+`<token>` is secret. Rotate by deleting and recreating if exposed in git, chat, screenshots, or **logs**.
 
-URL มีรูปแบบ `https://discord.com/api/webhooks/<id>/<token>` ค่า `<token>` คือความลับ ถ้าหลุดให้ลบ webhook แล้วสร้างใหม่
+## Payload rules (Phase 3+)
+`POST` to `$DISCORD_WEBHOOK_URL` with `Content-Type: application/json`
 
-## สิ่งที่ส่ง (Phase 6+)
+- Use `RESEARCH SIGNAL` for non-validated signals — not BUY as an order instruction
+- Daily summary at 00:05 Asia/Bangkok
+- Deduplicate logically with outbox `event_key`
+- Never include trading API keys or the webhook URL inside message content
+- **Redact** secrets and do not paste full raw news bodies into Discord; send short sanitized summaries only
+- Application logs must redact webhook URLs/tokens; if a token appears in logs, rotate immediately
 
-ส่งเป็น `POST` ไปที่ค่าของ `DISCORD_WEBHOOK_URL` ด้วย `Content-Type: application/json`
-
-- ใช้ข้อความ `RESEARCH SIGNAL` สำหรับสัญญาณที่ยังไม่ validated ไม่ใช้คำว่า BUY เป็นคำสั่งซื้อขาย
-- สรุปรายวันส่งเวลา 00:05 Asia/Bangkok
-- ใช้ `event_key` ใน notification outbox เพื่อกัน duplicate ทางตรรกะ
-- ไม่ส่ง trading API key และไม่ส่ง URL ของ webhook ปนในเนื้อข้อความ
-
-## ตัวอย่างคำขอ
-
-แทนที่ URL ด้วยค่าจากสภาพแวดล้อมตอนรันจริง อย่าเขียน URL จริงลงไฟล์นี้
+## Example request
+Replace the URL from the environment at runtime. Do not paste a real URL into this file.
 
 ```bash
 curl -X POST "$DISCORD_WEBHOOK_URL" \
@@ -35,12 +35,16 @@ curl -X POST "$DISCORD_WEBHOOK_URL" \
   -d '{"content":"RESEARCH SIGNAL\nBTCUSDT 15m\np_up=0.00 selected=false\nevent_key: example"}'
 ```
 
-## เมื่อส่งไม่ผ่าน
+Example numbers are placeholders, not measured results.
 
-| อาการ | สิ่งที่ตรวจ |
-| --- | --- |
-| ไม่มีข้อความในช่อง | outbox ยังไม่ถึงสถานะส่ง หรือ worker ไม่ได้รัน |
-| HTTP 401 หรือ 404 | URL ถูกหมุนหรือถูกลบแล้ว สร้าง webhook ใหม่แล้วอัปเดตตัวแปรสภาพแวดล้อม |
-| HTTP 429 | ส่งถี่เกินขีดของ Discord หน่วงแล้วส่งใหม่ผ่าน outbox |
+## Failure checklist
+| Symptom | Check |
+|---|---|
+| No channel message | Outbox not sent or worker not running |
+| HTTP 401/404 | URL rotated/deleted; update env |
+| HTTP 429 | Back off via outbox retry |
 
-Live trading ต้องปิดเสมอ (`LIVE_TRADING_ENABLED=false`) webhook นี้ไม่ใช่ช่องสั่งซื้อขายจริง
+## Safety
+- Keep `LIVE_TRADING_ENABLED=false` in research scope
+- Webhook is not a live order channel
+- Rotate secrets on suspected exposure (including log leakage)

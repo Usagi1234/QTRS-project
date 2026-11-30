@@ -1,0 +1,45 @@
+{
+  "algorithm": "v1",
+  "encoding": {
+    "canonical_json": "UTF-8 JSON with sort_keys=true, separators=(',', ':'), ensure_ascii=false (Python json.dumps). Equivalent to deterministic key-sorted compact JSON; RFC 8785 JCS is the intended long-term pin when a JCS library is available in runtime.",
+    "source_key": "If url present: lowercase registrable host without leading www. Else: lowercase trimmed source string with internal whitespace collapsed. Empty string if neither available (quarantine / non-identity path).",
+    "url_or_empty": "Exact url string if present, else empty string.",
+    "published_at_or_day": "UTC calendar date YYYY-MM-DD from published_at when known; else empty string.",
+    "title_normalized": "Unicode NFC not required in v1; trim; lowercase; collapse internal whitespace to single spaces.",
+    "hash_input_object_keys": [
+      "asset",
+      "source_key",
+      "url_or_empty",
+      "published_at_or_day",
+      "title_normalized"
+    ],
+    "event_id_format": "v1:sha256:<64 lowercase hex>",
+    "identity_notes": "event_id is article-level item identity. event_cluster_id is optional Reviewer-assigned cross-source cluster identity and is not hashed into event_id."
+  },
+  "vectors": [
+    {
+      "name": "poc_cirg_theblock",
+      "input": {
+        "asset": "BTCUSDT",
+        "source_key": "theblock.co",
+        "url_or_empty": "https://www.theblock.co/news/ecosystems/2026-11-29-leading-cryptography-researchers-launch-group-for-disclosing-cryptographic-breaks-447622",
+        "published_at_or_day": "2026-11-29",
+        "title_normalized": "กลุ่มนักวิจัย cirg เปิดตัวเพื่อให้คำแนะนำเรื่องการเปิดเผยช่องโหว่ด้านการเข้ารหัส"
+      },
+      "canonical_json": "{\"asset\":\"BTCUSDT\",\"published_at_or_day\":\"2026-11-29\",\"source_key\":\"theblock.co\",\"title_normalized\":\"กลุ่มนักวิจัย cirg เปิดตัวเพื่อให้คำแนะนำเรื่องการเปิดเผยช่องโหว่ด้านการเข้ารหัส\",\"url_or_empty\":\"https://www.theblock.co/news/ecosystems/2026-11-29-leading-cryptography-researchers-launch-group-for-disclosing-cryptographic-breaks-447622\"}",
+      "event_id": "v1:sha256:aad82c9e16c371cfc0715de331aa0ffb3b92c12fdc0f7aea94b7f4943645d156"
+    },
+    {
+      "name": "no_url_example",
+      "input": {
+        "asset": "BTCUSDT",
+        "source_key": "example.com",
+        "url_or_empty": "",
+        "published_at_or_day": "2026-01-01",
+        "title_normalized": "hello world"
+      },
+      "canonical_json": "{\"asset\":\"BTCUSDT\",\"published_at_or_day\":\"2026-01-01\",\"source_key\":\"example.com\",\"title_normalized\":\"hello world\",\"url_or_empty\":\"\"}",
+      "event_id": "v1:sha256:29c114c342bbd91a6f3fb6c4ca6ac69de929dd01bd44dae8981430a428ce5916"
+    }
+  ]
+}

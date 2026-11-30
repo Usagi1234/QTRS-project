@@ -1,0 +1,176 @@
+{
+  "schema_version": null,
+  "schema_version_note": "The project contract does not declare a schema version. This report uses its canonical fields with provenance extensions.",
+  "report_status": "PARTIAL_DATA",
+  "input_status": "REVIEWED",
+  "window_start": "2026-11-29T04:17:52.720Z",
+  "window_end": "2026-11-30T04:17:52.720Z",
+  "observation_time": "2026-11-30T04:19:14Z",
+  "analysis_completed_at": "2026-11-30T04:20:21Z",
+  "analysis_completed_at_precision": "minute",
+  "reviewed_at": "2026-11-30T04:20:00Z",
+  "reviewed_at_basis": "Approximate review time supplied by the preceding workflow step; not an exact source timestamp.",
+  "verification_provenance": "Reviewer findings preserved from workflow input. No independent source recheck was performed in this step.",
+  "events": [
+    {
+      "event_id": null,
+      "event_id_note": "The Researcher input had no original event ID. None was created.",
+      "source": "The Block; Cryptography Incident Review Group",
+      "url": "https://www.theblock.co/news/ecosystems/2026-11-29-leading-cryptography-researchers-launch-group-for-disclosing-cryptographic-breaks-447622",
+      "title": "กลุ่มนักวิจัย CIRG เปิดตัวเพื่อให้คำแนะนำเรื่องการเปิดเผยช่องโหว่ด้านการเข้ารหัส",
+      "body": null,
+      "body_note": "The original article body was not supplied.",
+      "ai_summary": "CIRG จัดตั้งกลุ่มนักวิจัยเพื่อให้คำแนะนำด้านการเปิดเผยความก้าวหน้าหรือช่องโหว่ทางการเข้ารหัส การสื่อสารกับผู้ได้รับผลกระทบ และการเตรียมระบบให้พร้อมรับความเสี่ยง ผลตรวจที่ได้รับไม่พบการประกาศว่า Bitcoin หรือ Ethereum ถูกเจาะ ส่วนแถลงการณ์แรกยังไม่เผยแพร่ ณ เวลาที่ตรวจ",
+      "language": "th",
+      "category": "cryptography_security",
+      "affected_assets": [
+        "BTC",
+        "ETH",
+        "cryptocurrency_ecosystem"
+      ],
+      "published_at": "2026-11-29T19:53:07Z",
+      "publication_time_basis": "The Block JSON-LD datePublished: 2026-11-29T14:53:07-05:00. The CIRG website shows no date.",
+      "publication_time_in_window": true,
+      "observed_at": "2026-11-30T04:19:14Z",
+      "received_at": null,
+      "received_at_note": "No confirmed QTRS server receipt time was supplied. Researcher observation time is preserved separately.",
+      "reviewed_at": "2026-11-30T04:20:00Z",
+      "reviewed_at_basis": "Approximate review time from the run clock.",
+      "reviewer": null,
+      "reviewer_note": "Reviewer identity was not supplied in this workflow payload.",
+      "sources": [
+        {
+          "type": "primary",
+          "url": "https://cirg.org/",
+          "checked": true,
+          "loaded": true,
+          "verification_basis": "UPSTREAM_REVIEW"
+        },
+        {
+          "type": "primary",
+          "url": "https://cirg.org/statements/1/",
+          "checked": true,
+          "loaded": true,
+          "verification_basis": "UPSTREAM_REVIEW"
+        },
+        {
+          "type": "secondary",
+          "url": "https://www.theblock.co/news/ecosystems/2026-11-29-leading-cryptography-researchers-launch-group-for-disclosing-cryptographic-breaks-447622",
+          "checked": true,
+          "loaded": true,
+          "author": "Zack Abrams",
+          "verification_basis": "UPSTREAM_REVIEW"
+        }
+      ],
+      "verification_status": "VERIFIED",
+      "verification_scope": "Upstream verification of the listed pages and reported facts; not verification of market impact or all third-party statements at origin.",
+      "verified_facts": [
+        "เว็บไซต์ CIRG ระบุภารกิจด้านการประเมินความก้าวหน้าทางการวิเคราะห์การเข้ารหัส การเปิดเผยช่องโหว่ การสื่อสารกับผู้ได้รับผลกระทบ และการเตรียมความพร้อมของระบบ",
+        "เว็บไซต์ระบุสมาชิก 21 คน รวมถึง Dan Boneh, Matthew Green, Yael Tauman Kalai, Vinod Vaikuntanathan และ Ryan Williams โดยทำหน้าที่ในนามส่วนตัว",
+        "หน้าแถลงการณ์แรกระบุว่ายังไม่ได้เผยแพร่ ณ เวลาที่ตรวจ",
+        "ผลตรวจเว็บไซต์ CIRG และบทความ The Block ไม่พบการประกาศว่าอัลกอริทึมใดถูกเจาะ หรือการระบุช่องโหว่ใน ECDSA, secp256k1, Bitcoin หรือ Ethereum",
+        "The Block อ้างความเห็นของ K33 Research ว่าความก้าวหน้าทางคณิตศาสตร์จาก AI ยังไม่ได้แสดงว่าระบบเข้ารหัสของ Bitcoin ถูกเจาะ"
+      ],
+      "discrepancies": [
+        "The Block ระบุว่า Chris Peikert เป็น Chief Scientific Officer ของ Algorand แต่ CIRG ระบุสังกัด University of Michigan ความต่างนี้ยังคงไว้และไม่กระทบสาระหลักของข่าว"
+      ],
+      "duplicate_check": "No duplicate found in the supplied event list. Upstream historical checking covered only accessible history notes and this window.",
+      "misleading_risk": {
+        "level": "MEDIUM",
+        "explanation_th": "ข่าวอาจถูกตีความว่ามีการเจาะระบบเข้ารหัสแล้ว แต่แหล่งข้อมูลที่ตรวจไม่สนับสนุนข้อสรุปดังกล่าว"
+      },
+      "relevance_score": 0.35,
+      "sentiment_score": -0.05,
+      "impact_score": 0.1,
+      "direction": "NEUTRAL",
+      "impact_direction": "NEUTRAL",
+      "impact_horizon_minutes": [
+        15,
+        60,
+        240,
+        1440
+      ],
+      "impact_by_horizon": {
+        "15m": 0.05,
+        "1h": 0.05,
+        "4h": 0.1,
+        "24h": 0.15
+      },
+      "impact_direction_by_horizon": {
+        "15m": "NEUTRAL",
+        "1h": "NEUTRAL",
+        "4h": "NEUTRAL",
+        "24h": "UNKNOWN"
+      },
+      "market_impact_explanation_th": "การตั้งกลุ่มเป็นงานด้านธรรมาภิบาลและการเตรียมพร้อมของวงการวิจัย จึงประเมินผลระยะสั้นต่อ BTC ว่าน้อย ยังไม่มีช่องโหว่ที่เปิดเผยอย่างเป็นรูปธรรม หากภายหลังมีแถลงการณ์เกี่ยวกับอัลกอริทึมที่ BTC ใช้ ต้องประเมินใหม่ แต่ขณะนี้ยังไม่มีหลักฐานรองรับสถานการณ์นั้น",
+      "subjective_assessment_preserved_th": "Reviewer ตั้งข้อสังเกตว่าการตั้งกลุ่มอาจเกี่ยวข้องกับงานวิเคราะห์สำคัญที่กำลังจะเปิดเผย แต่เป็นเพียงสมมติฐานที่ยังไม่ยืนยัน ไม่ใช่หลักฐานว่า ECDSA หรือ secp256k1 มีช่องโหว่",
+      "counter_evidence": "ตามบทความ K33 Research ระบุว่ายังไม่มีหลักฐานว่า Bitcoin ถูกเจาะ; Vaikuntanathan ระบุว่าข่าวลือเรื่อง AI เจาะระบบเข้ารหัสบางส่วนเกินจริงหรือผิด; กรณี HAWK ที่ถูกอ้างถึงเป็นอัลกอริทึม post-quantum ที่อยู่ระหว่างการพิจารณาของ NIST และไม่ใช่อัลกอริทึมที่ BTC ใช้",
+      "opposing_evidence": [
+        "K33 Research ระบุว่ายังไม่พบหลักฐานว่าระบบเข้ารหัสของ Bitcoin ถูกเจาะ ตามที่บทความอ้าง",
+        "Vaikuntanathan ระบุว่าข่าวลือบนโซเชียลมีเดียเรื่อง AI เจาะระบบเข้ารหัสบางส่วนเกินจริงและบางส่วนผิด ตามที่บทความอ้าง",
+        "กรณี HAWK ที่ถูกอ้างถึงเป็นอัลกอริทึม post-quantum ที่ยังอยู่ระหว่างการพิจารณาของ NIST ไม่ใช่อัลกอริทึมที่ BTC ใช้"
+      ],
+      "priced_in": null,
+      "priced_in_assessment": "Reviewer ประเมินว่าตลาดน่าจะรับรู้ไปมากแล้วหรือไม่ได้ให้น้ำหนัก เพราะข่าวเผยแพร่ก่อนตรวจประมาณ 8.5 ชั่วโมงและไม่มีช่องโหว่ที่เป็นรูปธรรม แต่ไม่ได้ตรวจเทียบข้อมูลราคา",
+      "priced_in_verification_status": "UNVERIFIED",
+      "uncertainty": null,
+      "uncertainty_note": "The input supplied qualitative uncertainty only. No numeric uncertainty score was invented.",
+      "uncertainty_details_th": "ยังไม่ทราบเนื้อหาแถลงการณ์แรกหรือเวลาเปิดตัวจากต้นทาง คะแนนเป็นดุลยพินิจ ไม่ใช่ความน่าจะเป็นหรือความแม่นยำที่วัดผลแล้ว และไม่ได้ตรวจราคา BTC หรือปริมาณซื้อขายหลังข่าว",
+      "feature_ready": false,
+      "feature_available_at": null,
+      "pending_validation": [
+        "ORIGINAL_EVENT_ID_MISSING",
+        "AUTHENTICATED_REVIEWER_ID_MISSING",
+        "CONFIRMED_SERVER_RECEIPT_TIME_MISSING",
+        "EXACT_REVIEW_COMPLETION_TIME_UNCONFIRMED",
+        "ORIGINAL_ARTICLE_BODY_NOT_SUPPLIED",
+        "PRIMARY_LAUNCH_TIME_UNKNOWN",
+        "FIRST_STATEMENT_NOT_PUBLISHED_AT_REVIEW",
+        "THIRD_PARTY_STATEMENTS_NOT_INDEPENDENTLY_CHECKED_AT_ORIGIN",
+        "MARKET_PRICE_AND_VOLUME_REACTION_NOT_CHECKED"
+      ],
+      "historical_feature_eligibility": "EXCLUDED_PENDING_PROVEN_CAPTURE_AND_TIMING_VALIDATION",
+      "follow_up": {
+        "url": "https://cirg.org/statements/1/",
+        "action_th": "หากแถลงการณ์เผยแพร่และกล่าวถึงอัลกอริทึมที่ BTC ใช้ ให้ตรวจประเมินใหม่ทันที",
+        "execution_status": "NOT_SCHEDULED"
+      },
+      "trading_signal": null
+    }
+  ],
+  "excluded_items": [
+    {
+      "event_id": null,
+      "category": "energy_policy",
+      "description_th": "ข่าว OPEC+ ที่รายงานไปแล้ว",
+      "exclusion_reason": "DUPLICATE_PREVIOUSLY_REPORTED",
+      "verification_basis": "UPSTREAM_RESEARCHER_LIMITATION",
+      "source_urls": [],
+      "details_available": false
+    },
+    {
+      "event_id": null,
+      "description_th": "ประกาศที่ยืนยันเวลาให้อยู่ในกรอบ 24 ชั่วโมงไม่ได้ โดยข้อมูลขาเข้าไม่ได้ระบุรายชื่อ",
+      "exclusion_reason": "PUBLICATION_WINDOW_UNCONFIRMED",
+      "verification_basis": "UPSTREAM_RESEARCHER_LIMITATION",
+      "source_urls": [],
+      "details_available": false
+    }
+  ],
+  "rejected_events": [],
+  "limitations_th": [
+    "ตรวจรวมข้อมูลจากผลทบทวนที่ได้รับเท่านั้น ไม่ได้เปิดแหล่งข่าวซ้ำหรือค้นหาข่าวเพิ่ม",
+    "การตรวจข่าวซ้ำในอดีตจำกัดตามประวัติที่ Researcher เข้าถึงได้",
+    "ยังไม่มีข้อมูลราคาหรือปริมาณซื้อขายเพื่อยืนยันผลกระทบ",
+    "สถานะ VERIFIED สืบทอดจาก Reviewer ไม่ได้หมายความว่าข้อมูลครบสำหรับใช้ในโมเดล",
+    "ข้อมูลระบุตัว Reviewer และเวลารับเข้าระบบยังไม่ครบ จึงคง feature_ready เป็น false",
+    "คะแนนทั้งหมดเป็นการประเมินเชิงคุณภาพ ไม่ใช่ความน่าจะเป็นที่ผ่านการสอบเทียบ"
+  ],
+  "delivery": {
+    "backend_storage": "NOT_CONNECTED",
+    "discord_delivery": "NOT_ATTEMPTED",
+    "local_file_storage": "NOT_ATTEMPTED",
+    "output_destination": "WORKFLOW_RESPONSE"
+  },
+  "trading_signal": null
+}

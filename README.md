@@ -1,46 +1,57 @@
 # QTRS — Quantitative Trading Research System
 
-Research-first system for evaluating BTCUSDT Spot signals. Virtual capital only. **Live trading stays disabled.**
+Research-first system for evaluating **BTC/USDT Spot** signals.  
+Virtual capital only. **Live trading is disabled.**
 
-Specification: [`docs/QTRS_ROADMAP.md`](docs/QTRS_ROADMAP.md)  
-Checklist: [`docs/DEVELOPMENT_CHECKLIST.md`](docs/DEVELOPMENT_CHECKLIST.md)  
-Discord secrets: [`docs/DISCORD_WEBHOOK_SETUP.md`](docs/DISCORD_WEBHOOK_SETUP.md)
+## Current phase
+**Phase 0 — Project Planning, Documentation, and Schema Validation**  
+Master docs are the single source of truth before Phase 1 (Go Backend / PostgreSQL / Docker Foundation).  
+Do not start Phase 1 without Project Owner approval. See `docs/QTRS_ROADMAP.md` for the Owner-approved Phase 0–12 sequence.
 
-## Phase 0 status
+Code scaffolding (Go / PostgreSQL / Python research) already exists from earlier bootstrap work. That scaffolding is **not** Phase 1 completion and does **not** replace this documentation phase.
 
-Project bootstrap: Go CLI/worker, PostgreSQL via Docker Compose, migrations, Python research package, CI, experiment protocol. Market data and models are intentionally not implemented yet.
+## Primary docs
+| Document | Purpose |
+|---|---|
+| [`AGENTS.md`](AGENTS.md) | Standing multi-agent rules |
+| [`docs/PROJECT_VISION.md`](docs/PROJECT_VISION.md) | Vision and mission |
+| [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md) | Functional / non-functional requirements |
+| [`docs/SYSTEM_ARCHITECTURE.md`](docs/SYSTEM_ARCHITECTURE.md) | Architecture |
+| [`docs/QTRS_ROADMAP.md`](docs/QTRS_ROADMAP.md) | Phase plan |
+| [`docs/AI_AGENT_WORKFLOW.md`](docs/AI_AGENT_WORKFLOW.md) | OpenBot agent workflow |
+| [`docs/DATA_CONTRACT.md`](docs/DATA_CONTRACT.md) | Data contracts |
+| [`docs/DATABASE_DESIGN.md`](docs/DATABASE_DESIGN.md) | Logical database design |
+| [`docs/API_SPECIFICATION.md`](docs/API_SPECIFICATION.md) | Target CLI / interfaces (proposed) |
+| [`docs/VALIDATION_CRITERIA.md`](docs/VALIDATION_CRITERIA.md) | Validation gates and metrics |
+| [`docs/DISCORD_WEBHOOK_SETUP.md`](docs/DISCORD_WEBHOOK_SETUP.md) | Discord webhook secrets |
+| [`docs/DEVELOPMENT_PROGRESS.md`](docs/DEVELOPMENT_PROGRESS.md) | Progress source of truth |
+| [`docs/DECISION_LOG.md`](docs/DECISION_LOG.md) | Decision log |
+| [`docs/EXPERIMENT_PROTOCOL.md`](docs/EXPERIMENT_PROTOCOL.md) | Experiment protocol |
 
-## Quick start
+`docs/DEVELOPMENT_PROGRESS.md` is the status source of truth for phase completion claims.
+
+## Research scope (summary)
+- Signal interval: 15m
+- Primary prediction horizon: 1h (4 × 15m bars)
+- Additional research horizons: 15m and 4h
+- Virtual capital: 1,000 THB (FX rate recorded at simulation start)
+- Investigate whether **selected** predictions can reach validated 80–90% accuracy — do not assume this is achievable
+- Stack: Go, PostgreSQL, Python, Next.js, Docker Compose, Binance Public API, OpenBot, Discord Webhook
+
+## Quick start (local scaffolding only)
+Not part of Phase 0 documentation work. Run only when the Project Owner authorizes local environment use.
 
 ```bash
 cp .env.example .env
-docker compose up -d   # Postgres on localhost:5433 (qtrs_dev + qtrs_test)
-go mod tidy
+docker compose up -d
 go test ./...
 go run ./cmd/qtrs migrate
 go run ./cmd/qtrs doctor
 go run ./cmd/qtrs worker --mode research
 ```
 
-Compose publishes host port **5433** so it does not collide with another local Postgres on 5432. DSNs are in `.env.example`.
-
-Python research tooling:
-
-```bash
-cd research
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-pytest
-```
-
 ## Safety
-
-- `LIVE_TRADING_ENABLED=false` (env) and `live_trading.enabled: false` (YAML) are required
-- No trading API keys, leverage, shorts, or real execution adapters in this scope
+- `LIVE_TRADING_ENABLED=false` and `live_trading.enabled: false`
+- No trading API keys, leverage, or shorts in this scope
 - Store timestamps in UTC; report schedules use Asia/Bangkok
-- Keep secrets such as `DISCORD_WEBHOOK_URL` out of git
-
-## Layout
-
-Matches the modular monolith in the roadmap: `cmd/qtrs`, `internal/*`, `research/`, `migrations/`, `configs/`, `docs/`.
+- Keep `DISCORD_WEBHOOK_URL` out of git
