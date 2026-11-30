@@ -1,0 +1,38 @@
+config_version: "0.1.0"
+
+market:
+  exchange: binance_public
+  symbol: BTCUSDT
+  timeframes: [15m, 1h]
+
+prediction:
+  interval: 15m
+  horizon_bars: 4
+  confidence_threshold: 0.80
+  feature_version: "v0"
+  label_version: "v0"
+
+paper:
+  initial_capital_thb: 1000
+  max_positions: 1
+  risk_per_trade: 0.01
+  fee_rate_per_side: 0.001
+  slippage_per_side: 0.0005
+  leverage: 1
+  allow_short: false
+
+notification:
+  summary_interval: 1h
+  daily_report: "00:05"
+  timezone: Asia/Bangkok
+
+time:
+  storage_timezone: UTC
+  report_timezone: Asia/Bangkok
+
+live_trading:
+  enabled: false
+
+experiment:
+  protocol_doc: docs/EXPERIMENT_PROTOCOL.md
+  require_version_lock: true

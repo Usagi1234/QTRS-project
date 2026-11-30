@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: qtrs-postgres
+    environment:
+      POSTGRES_USER: qtrs
+      POSTGRES_PASSWORD: qtrs
+      POSTGRES_DB: qtrs_dev
+    ports:
+      # Host 5433 avoids clashing with a local Postgres already on 5432.
+      - "5433:5432"
+    volumes:
+      - qtrs_pg_data:/var/lib/postgresql/data
+      - ./scripts/init-databases.sql:/docker-entrypoint-initdb.d/01-init-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qtrs -d qtrs_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  qtrs_pg_data:
