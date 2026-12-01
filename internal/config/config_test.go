@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -56,6 +57,7 @@ func TestLoadAcceptsResearchDefaults(t *testing.T) {
 	path := writeTempConfig(t, baseYAML())
 	t.Setenv("LIVE_TRADING_ENABLED", "false")
 	t.Setenv("DATABASE_URL", "postgres://qtrs:qtrs@localhost:5432/qtrs_dev?sslmode=disable")
+	t.Setenv("HTTP_ADDR", "127.0.0.1:8080")
 
 	cfg, err := Load(path)
 	if err != nil {
@@ -67,6 +69,9 @@ func TestLoadAcceptsResearchDefaults(t *testing.T) {
 	if cfg.LiveTrading.Enabled {
 		t.Fatal("expected live trading disabled")
 	}
+	if cfg.HTTPAddr != DefaultHTTPAddr {
+		t.Fatalf("HTTPAddr=%q", cfg.HTTPAddr)
+	}
 	if cfg.Time.StorageTimezone != "UTC" {
 		t.Fatalf("storage tz = %q", cfg.Time.StorageTimezone)
 	}
@@ -75,7 +80,7 @@ func TestLoadAcceptsResearchDefaults(t *testing.T) {
 	}
 }
 
-func TestValidateRejectsLiveTradingEnabled(t *testing.T) {
+func TestValidateRejectsLiveTradingEnabledEnv(t *testing.T) {
 	path := writeTempConfig(t, baseYAML())
 	t.Setenv("LIVE_TRADING_ENABLED", "true")
 
@@ -85,9 +90,55 @@ func TestValidateRejectsLiveTradingEnabled(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsLiveTradingEnabledYAML(t *testing.T) {
+	body := strings.Replace(baseYAML(), "enabled: false", "enabled: true", 1)
+	path := writeTempConfig(t, body)
+	t.Setenv("LIVE_TRADING_ENABLED", "false")
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected YAML live trading rejection")
+	}
+}
+
+func TestValidateRejectsInvalidLiveTradingEnv(t *testing.T) {
+	path := writeTempConfig(t, baseYAML())
+	t.Setenv("LIVE_TRADING_ENABLED", "maybe")
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected invalid boolean rejection")
+	}
+}
+
+func TestValidateRejectsMissingConfig(t *testing.T) {
+	path := writeTempConfig(t, "live_trading:\n  enabled: false\n")
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected missing config_version error")
+	}
+}
+
+func TestValidateRejectsBadHTTPAddr(t *testing.T) {
+	path := writeTempConfig(t, baseYAML())
+	t.Setenv("LIVE_TRADING_ENABLED", "false")
+	t.Setenv("HTTP_ADDR", "not-a-host-port")
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected HTTP_ADDR validation error")
+	}
+}
+
+func TestValidateRejectsBadHTTPTimeout(t *testing.T) {
+	path := writeTempConfig(t, baseYAML())
+	t.Setenv("LIVE_TRADING_ENABLED", "false")
+	t.Setenv("HTTP_SHUTDOWN_TIMEOUT", "0s")
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected timeout validation error")
+	}
+}
+
 func TestValidateRejectsLeverage(t *testing.T) {
-	body := baseYAML()
-	body = `
+	body := `
 config_version: "0.1.0"
 paper:
   leverage: 2
@@ -113,12 +164,51 @@ func TestDatabaseURLForEnvRequiresDSN(t *testing.T) {
 		t.Fatal("expected missing DATABASE_URL error")
 	}
 	cfg.TestDatabaseURL = "postgres://qtrs:qtrs@localhost:5432/qtrs_test?sslmode=disable"
+	if _, err := cfg.DatabaseURLForEnv(true); err == nil {
+		t.Fatal("expected isolation rejection without DATABASE_URL and approval")
+	}
+	t.Setenv("QTRS_TEST_DB_APPROVED_IDENTITY", "127.0.0.1:5432/qtrs_test/qtrs")
+	cfg.DatabaseURL = "postgres://qtrs:qtrs@127.0.0.1:5432/qtrs_dev?sslmode=disable"
+	cfg.TestDatabaseURL = "postgres://qtrs:qtrs@127.0.0.1:5432/qtrs_test?sslmode=disable"
 	url, err := cfg.DatabaseURLForEnv(true)
 	if err != nil {
 		t.Fatalf("DatabaseURLForEnv(test): %v", err)
 	}
 	if url != cfg.TestDatabaseURL {
 		t.Fatalf("got %q", url)
+	}
+}
+
+func TestRejectTestDatabasePointingAtDev(t *testing.T) {
+	t.Setenv("QTRS_TEST_DB_APPROVED_IDENTITY", "127.0.0.1:5433/qtrs_dev/qtrs")
+	cfg := &Config{
+		DatabaseURL:     "postgres://qtrs:qtrs@localhost:5433/qtrs_dev?sslmode=disable",
+		TestDatabaseURL: "postgres://qtrs:qtrs@localhost:5433/qtrs_dev?sslmode=disable",
+	}
+	if err := cfg.RequireIsolatedTestDatabase(); err == nil {
+		t.Fatal("expected isolation error")
+	}
+}
+
+func TestRejectSharedTestDatabaseWithoutSeparation(t *testing.T) {
+	t.Setenv("QTRS_TEST_DB_APPROVED_IDENTITY", "127.0.0.1:5432/qtrs_test/qtrs")
+	cfg := &Config{
+		DatabaseURL:     "postgres://qtrs:qtrs@localhost:5432/qtrs_test?sslmode=disable",
+		TestDatabaseURL: "postgres://qtrs:qtrs@localhost:5432/qtrs_test?sslmode=disable",
+	}
+	if err := cfg.RequireIsolatedTestDatabase(); err == nil {
+		t.Fatal("expected shared test DB rejection")
+	}
+}
+
+func TestRequireIsolatedApprovedDisposable(t *testing.T) {
+	t.Setenv("QTRS_TEST_DB_APPROVED_IDENTITY", "127.0.0.1:5433/qtrs_test/qtrs")
+	cfg := &Config{
+		DatabaseURL:     "postgres://qtrs:qtrs@127.0.0.1:5433/qtrs_dev?sslmode=disable",
+		TestDatabaseURL: "postgres://qtrs:qtrs@127.0.0.1:5433/qtrs_test?sslmode=disable",
+	}
+	if err := cfg.RequireIsolatedTestDatabase(); err != nil {
+		t.Fatalf("unexpected isolation error: %v", err)
 	}
 }
 
@@ -139,5 +229,14 @@ func TestLoadRepoResearchConfig(t *testing.T) {
 	}
 	if cfg.LiveTrading.Enabled {
 		t.Fatal("repo config must keep live trading disabled")
+	}
+}
+
+func TestParseBoolStrict(t *testing.T) {
+	if _, err := ParseBoolStrict("yes"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseBoolStrict("nope"); err == nil {
+		t.Fatal("expected error")
 	}
 }

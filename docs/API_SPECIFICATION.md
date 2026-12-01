@@ -1,7 +1,7 @@
 # API / Interface Specification — QTRS
 
-**Status: proposed / planned.**  
-This document describes target interfaces. It does **not** claim every command or endpoint exists in code today. Verify against `cmd/qtrs` and tests before asserting readiness.
+**Status: Phase 1 foundation + Phase 2 intel ingest endpoints are implemented; QTRS-P2-001/r3 isolation remediation is BLOCKED on Owner-approved disposable DB provisioning before independent Reviewer/Owner acceptance.**  
+Verify against `cmd/qtrs`, `internal/httpserver`, `internal/intel`, and tests before asserting readiness.
 
 ## 1. External market inputs
 
@@ -20,21 +20,33 @@ This document describes target interfaces. It does **not** claim every command o
 
 | Command | Purpose | Expected phase | Readiness note |
 |---|---|---|---|
-| `qtrs migrate` | Apply migrations | bootstrap / ongoing | Verify in `cmd/qtrs` before relying on it |
-| `qtrs doctor` | Environment checks | bootstrap / ongoing | Verify in `cmd/qtrs` before relying on it |
-| `qtrs worker --mode research` | Research worker | bootstrap / expand per phase | Verify in `cmd/qtrs` before relying on it |
+| `qtrs migrate [--test-db]` | Apply foundation migrations | Phase 1 | Implemented; `--test-db` refuses targeting `qtrs_dev` |
+| `qtrs doctor` | Config, DB, UTC, migration, host tooling checks | Phase 1 | Implemented; non-zero exit on failures |
+| `qtrs serve` | HTTP service with graceful shutdown | Phase 1 | Implemented; default `HTTP_ADDR=127.0.0.1:8080` |
+| `qtrs worker --mode research` | Research worker | bootstrap / expand per phase | Implemented scaffold |
 | `qtrs import ...` | Candle import | Phase 4 | Planned |
 | `qtrs features build ...` | Feature build | Phase 5 | Planned |
 | `qtrs backtest ...` | Offline backtest | Phase 6 | Planned |
 | `qtrs evaluate ...` | Evaluate run | Phase 9 | Planned |
 | `qtrs paper ...` | Paper trading | Phase 11 | Planned |
-| `qtrs intel ingest ...` | Authenticated intel ingest | Phase 2 | Planned |
+| `qtrs intel ingest ...` | Authenticated intel ingest CLI helper | Phase 2 | Planned (HTTP path implemented) |
 
 Python (planned):
 
 ```bash
 python -m research.train --config configs/research.yaml
 ```
+
+## 2.1 HTTP foundation (`qtrs serve`)
+
+Environment (not loaded from `.env` automatically): `HTTP_ADDR` (default `127.0.0.1:8080`), `HTTP_READ_TIMEOUT`, `HTTP_WRITE_TIMEOUT`, `HTTP_IDLE_TIMEOUT`, `HTTP_SHUTDOWN_TIMEOUT`, `READY_CHECK_TIMEOUT`.
+
+| Endpoint | Behavior |
+|---|---|
+| `GET /healthz` | Process liveness. HTTP 200 while the server is serving. Does not check PostgreSQL. |
+| `GET /readyz` | Readiness. HTTP 200 only when PostgreSQL is reachable within `READY_CHECK_TIMEOUT`, session timezone is UTC, and approved foundation migrations are current. Otherwise HTTP 503 JSON `{status, reason}` without secrets. Migrations are never applied inside readiness. During graceful shutdown, readiness returns 503 `shutting_down`. |
+
+Middleware logs method/path/status/duration only (no request bodies or credentials) and recovers panics with a sanitized 500 response. SIGINT/SIGTERM marks not-ready, drains requests within `HTTP_SHUTDOWN_TIMEOUT`, then closes the DB pool.
 
 ## 3. Logical internal records (proposed JSON)
 
@@ -55,27 +67,55 @@ python -m research.train --config configs/research.yaml
 
 Values above are schema examples, not measured results.
 
-### OpenBot intel report ingest (proposed backend)
-**Status: proposed.** No backend ingestion exists yet (PoC gap). Do not claim an endpoint is live.
+### OpenBot intel report ingest (Phase 2 — implemented)
+**Status: implemented in QTRS-P2-001/r2** (Owner acceptance of Phase 2 still pending after independent Reviewer of r2).
 
-Normative schema (single source): `schemas/news-report.v1.schema.json` (SHA-256 `295bc83e20972dcd5da34cb598579486fabeb52548903ba4c2def36cedeb6757`; instance `schema_version` = `openbot_intel_report.v1`). Deprecated `$ref` stub: `docs/schemas/openbot_intel_report.v1.schema.json`.
+Normative schema (single source): `schemas/news-report.v1.schema.json` (SHA-256 `295bc83e20972dcd5da34cb598579486fabeb52548903ba4c2def36cedeb6757`; instance `schema_version` = `openbot_intel_report.v1`). Deprecated `$ref` stub: `docs/schemas/openbot_intel_report.v1.schema.json`. Runtime Go validation mirrors Draft 2020-12 structural/semantic gates without adding Go schema dependencies; Python `jsonschema` remains the regression suite.
 
-Fixtures: original PoC `fixtures/news/openbot-poc-original.json` (not required to validate); normalized `fixtures/news/openbot-report-v1-valid.json`; `NO_NEW_DATA` `fixtures/news/openbot-report-v1-no-new-data.json`; event-id vectors `fixtures/news/event_id_test_vectors.json`.
+Fixtures: original PoC `fixtures/news/openbot-poc-original.json` (not required to validate); normalized `fixtures/news/openbot-report-v1-valid.json`; `NO_NEW_DATA` `fixtures/news/openbot-report-v1-no-new-data.json`; event-id vectors `fixtures/news/event_id_test_vectors.json`; Phase 2 copies under `fixtures/news/phase2/`.
 
-Producer POST bodies may set `received_at`/`feature_available_at`/`revision_available_at` only to `null`. Backend overwrites trusted timestamps after auth.
+Producer POST bodies may set `received_at`/`feature_available_at`/`revision_available_at` only to `null`. Backend overwrites trusted timestamps after auth. Authorization is never taken from `producer.role` or body reviewer fields.
 
-Planned CLI/API surface:
-- `qtrs intel ingest --file report.json` (Phase 2 — authenticated news intelligence ingest; not Phase 1 foundation)
-- Optional HTTP: `POST /v1/intel/reports` with body = `openbot_intel_report.v1` envelope
+#### Authentication and limits
+- Header: `Authorization: Bearer <token>`
+- Server maps token → `{agent_id, role}` via `QTRS_AUTH_CREDENTIALS` (`agent_id:role:token;...`) with constant-time compare
+- Missing/invalid credentials → **401**; insufficient role → **403**
+- `Content-Type: application/json` with optional `charset` parameter; else **415**
+- Max body `HTTP_MAX_BODY_BYTES` (default **1048576**), enforced while reading (with or without `Content-Length`) → **413**
+- Serve fails closed when credentials or assets registry are missing
 
-Processing steps (logical):
-1. Persist raw payload append-only (`openbot_intel_raw_reports`)
-2. Validate against JSON Schema for declared `schema_version` (reject drift / unknown versions)
-3. Require `schema_version` + per-item `event_id`
-4. Normalize to `openbot_intel_items` with dedupe/revision rules from `DATA_CONTRACT.md`
-5. Leave `feature_ready=false` unless Reviewer authority sets it with timestamps
+#### Endpoints
+| Method | Path | Authority | Success |
+|---|---|---|---|
+| `POST` | `/v1/intel/reports` | authenticated producer roles | **201** new commit; **200** idempotent raw retry |
+| `POST` | `/v1/intel/items/{event_id}/revisions` | `reviewer` only | **200** retained revision |
 
-Validation failures → quarantine raw row; return structured error (`missing_schema_version`, `missing_event_id`, `schema_drift`, `overlapping_fields`, `string_too_long`).
+Error envelope: `{"error":{"code":"...","message":"...","details":...}}`  
+Also used: **400** malformed JSON; **409** conflicting `report_id`; **422** schema/semantic (authenticated bounded invalid bodies are quarantined as raw without normalized rows); sanitized **500**/**503**.
+
+Processing steps:
+1. Authenticate; reject oversized/unauthorized bodies without persistence
+2. Persist exact raw bytes append-only (`openbot_intel_raw_reports`) when authenticated and within limit
+3. Structural/semantic validation + event-id recomputation + asset registry checks
+4. Normalize to `openbot_intel_reports` / `openbot_intel_items` with dedupe/revision rules from `DATA_CONTRACT.md`
+5. Leave `feature_ready=false` unless Reviewer revision sets it; `feature_available_at=max(received_at, trusted verification time, revision_available_at)` with backend-owned trusted verification time (client `reviewed_at` is untrusted metadata)
+
+#### Example curl (synthetic; local demo tokens only)
+```bash
+export QTRS_AUTH_CREDENTIALS='agent-producer:chief_analyst:demo-prod-token;agent-reviewer:reviewer:demo-rev-token'
+# export DATABASE_URL / LIVE_TRADING_ENABLED=false / HTTP_ADDR as usual
+go run ./cmd/qtrs migrate
+go run ./cmd/qtrs serve
+curl -sS -X POST "$HTTP_ADDR/v1/intel/reports" \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer demo-prod-token' \
+  --data-binary @fixtures/news/phase2/valid-report.json
+curl -sS -X POST "$HTTP_ADDR/v1/intel/items/v1:sha256:aad82c9e16c371cfc0715de331aa0ffb3b92c12fdc0f7aea94b7f4943645d156/revisions" \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer demo-rev-token' \
+  --data '{"verification_status":"VERIFIED","reviewed_at":"2026-11-30T05:00:00Z","feature_ready":true}'
+```
+Read-only SQL: `fixtures/news/phase2/dbeaver_readonly_verify.sql`.
 
 ### Compact intel envelope (agent → QTRS)
 See full rules in `DATA_CONTRACT.md` §7. Required shape:
@@ -121,8 +161,8 @@ Token-efficiency requirements for producers:
 - Enums instead of adjective phrases
 - `NO_NEW_DATA` uses empty `items`
 
-### News item review patch (proposed)
-`POST /v1/intel/items/{event_id}/revisions` by Reviewer role only to set `verification_status`, `verification_qualifier`, `reviewed_at`, `feature_ready`, and related Reviewer fields. Backend sets `revision_available_at` and recomputes `feature_available_at` from trusted `received_at`/`reviewed_at` after validation.
+### News item review patch (Phase 2)
+`POST /v1/intel/items/{event_id}/revisions` by authenticated **reviewer** role only to set `verification_status`, `verification_qualifier`, `feature_ready`, and related Reviewer fields. Request `reviewed_at` remains untrusted external metadata (must be UTC Z). Backend derives trusted verification time and reviewer identity from the authenticated credential/clock, sets `revision_available_at`, and recomputes `feature_available_at=max(received_at, trusted verification time, revision_available_at)`. Producer tokens receive **403**. Producer ingest cannot create `VERIFIED`/`REJECTED` or trusted review metadata.
 
 Score ranges when present: `sentiment_score` in [-1, 1]; `impact_score`, `relevance_score`, `uncertainty`, and magnitude horizons in [0, 1]; direction horizons use enums, not free text.
 

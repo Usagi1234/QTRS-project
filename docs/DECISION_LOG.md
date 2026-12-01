@@ -2,6 +2,22 @@
 
 Format: date | decision | rationale | impact
 
+## 2026-12-01 — Phase 2 correction round 1 (QTRS-P2-001/r2)
+- **Decision (QTRS-P2-001/r3):** After Reviewer r2 **FAIL** on RV-P2-002, require provisioning-owned disposable marker + least-privilege runner + advisory lock; stop before privileged provisioning pending Owner approval of exact SQL; do not run DB-writing tests until independent safety clearance. Keep RV-P2-001/003/004 as corrected unless regression appears. Do not change migrations, architecture stack, or start Phase 3.
+- **Decision:** Correct Reviewer findings RV-P2-001..004 after r1 **FAIL**: shared disposable-target isolation with explicit approval + connected identity; canonical schema validation before typed decode; backend-owned verification time and `feature_available_at` lower bounds; producer authority closure. Defer RV-P2-005/RV-P2-006. Do not change migrations, architecture stack, or start Phase 3.
+- **Rationale:** Owner-approved PLAN_READY correction plan; r1 Reviewer blocking HIGHs and targeted MEDIUMs.
+- **Impact:** Scoped code/docs/tests updated under allowed files; Phase 2 remains pending independent Reviewer + Owner acceptance.
+
+## 2026-12-01 — Phase 1 Owner acceptance closeout (QTRS-P1-001-CLOSE)
+- **Decision:** Accept QTRS-P1-001 revision r1 as Phase 1 **DONE** / **OWNER_APPROVED** / **CLOSED**. Accept the verified implementation and independent Reviewer **PASS**. Record RV-P1-001..004 as deferred technical debt (**DEFERRED**, not RESOLVED) with verbatim descriptions, risks, recommended mitigations, and timing. Prioritize strengthening test database isolation (RV-P1-002) before valuable or production-like datasets. Keep Phase 2 **NOT_STARTED** / **NOT_AUTHORIZED**. Do not commit or push in this closeout.
+- **Rationale:** Explicit Project Owner authorization after Chief Analyst **READY_FOR_OWNER** and Reviewer PASS (`ready_for_final=true`, `blocker_count=0`).
+- **Impact:** Documentation-only updates to status, checklist, decision, deferred findings, roadmap milestone status, and startup/port docs; accepted implementation scope preserved; N1/N2/L2 remain deferred; live trading remains disabled; no Phase 2 start.
+
+## 2026-12-01 — Phase 1 foundation implementation (QTRS-P1-001/r1)
+- **Decision:** Implement Owner-approved Phase 1 Go/PostgreSQL/Docker foundation only: reuse bootstrap components; add `qtrs serve` with `/healthz` and `/readyz`; harden configuration and doctor; parameterize Compose credentials; keep `migrations/sql/0001_phase0_init.sql` unchanged; defer asset registry runtime and N1/N2/L2.
+- **Rationale:** Development Pipeline v3 plan status `PLAN_READY` with Owner approval gate; authorized `allowed_files` only.
+- **Impact:** Application/docs under approved paths updated; Phase 1 later closed under QTRS-P1-001-CLOSE; no commit/push; live trading remains disabled.
+
 ## 2026-11-30 — Phase 0 closed DONE (QTRS-P0-CLOSE)
 - **Decision:** Record Phase 0 as **DONE**. Evidence: independent Reviewer R2 **PASS** (R-1 RESOLVED; prior BLOCKED closed); Chief Analyst **READY_FOR_PHASE_1** (Owner message `2f9a23ba…`). N1/N2/L2 remain deferred per `DEFERRED_FINDINGS.md`. AG-1/AG-2 unchanged. Phase 1 implementation still requires separate Owner authorization.
 - **Rationale:** Owner authorized Phase 0 closure after successful final verification and directed Developer to mark DONE under the prior conditional acceptance.
@@ -56,6 +72,11 @@ Format: date | decision | rationale | impact
 - **Decision:** Adopt Reviewer-aligned news enums (`VERIFIED/UNVERIFIED/REJECTED`, `BULLISH/BEARISH/NEUTRAL/UNKNOWN`), separate `feature_ready`, explicit score ranges, horizon impacts, and hardened news availability timing (`max(received_at, reviewed_at)`; exclude unproven backfill).
 - **Rationale:** Close HIGH findings H1/H2 before Phase 0 closure.
 - **Impact:** Updated AI workflow, data contract, API spec, validation, Discord, checklist/protocol English translations, and database logical design.
+
+## 2026-12-01 — Phase 2 authenticated intel ingest (QTRS-P2-001/r1)
+- **Decision:** Implement Owner-approved Phase 2 plan: Bearer credentials mapped server-side; 1 MiB body limit; JSON error envelope; migration 0002; runtime N1/N2; document L2 UPSTREAM_REVIEW without authority; strengthen RV-P1-002 isolation before write tests; BTCUSDT-only via `configs/assets.yaml`.
+- **Rationale:** PLAN_READY input from Chief Analyst after Owner approval for Development Pipeline implementation step.
+- **Impact:** HTTP `POST /v1/intel/reports` and Reviewer `POST /v1/intel/items/{event_id}/revisions` live in working tree; Phase 2 awaits Reviewer + Owner acceptance; no Phase 3; no commit/push; no new Go module dependencies.
 
 ## 2026-11-30 — Developer language policy (Owner identity)
 - **Decision:** Technical documentation, agent reports, code, schemas, and logs use English. Thai is allowed only for human-readable news content handled by the app.

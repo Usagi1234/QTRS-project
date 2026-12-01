@@ -32,13 +32,17 @@ jobs:
         with:
           go-version: "1.23.x"
       - name: Go tests
-        run: go test ./...
+        run: |
+          go test ./...
+          go vet ./...
       - name: Build CLI
         run: go build -o bin/qtrs ./cmd/qtrs
       - name: Migrate (idempotent)
         run: |
           ./bin/qtrs migrate
           ./bin/qtrs migrate
+      - name: Doctor
+        run: ./bin/qtrs doctor
 
   python:
     runs-on: ubuntu-latest

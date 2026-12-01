@@ -1,6 +1,6 @@
 # Development Progress — QTRS
 
-Last updated: 2026-11-30 (Asia/Bangkok)  
+Last updated: 2026-12-01 (Asia/Bangkok)  
 Updated by: Developer
 
 This file is the **status source of truth**.
@@ -10,8 +10,8 @@ This file is the **status source of truth**.
 | Phase | Name | Status |
 |---|---|---|
 | 0 | Project Planning, Documentation, Schema Validation | **DONE** (QTRS-P0-CLOSE): Reviewer R2 **PASS** (R-1 RESOLVED); Chief Analyst **READY_FOR_PHASE_1**; Owner conditional acceptance recorded; N1/N2/L2 remain deferred |
-| 1 | Go Backend / PostgreSQL / Docker Foundation | Not started (requires separate Owner implementation authorization) |
-| 2 | News Intelligence + Authenticated Ingest | Not started |
+| 1 | Go Backend / PostgreSQL / Docker Foundation | **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P1-001-CLOSE): Owner accepted QTRS-P1-001/r1; Reviewer **PASS**; RV-P1-001..004 deferred |
+| 2 | News Intelligence + Authenticated Ingest | **IN_PROGRESS** / **BLOCKED** (QTRS-P2-001/r3 after r2 Reviewer **FAIL** on RV-P2-002); waiting Owner-approved disposable DB provisioning + independent safety clearance; Phase 3 **NOT_STARTED** / **NOT_AUTHORIZED** |
 | 3 | OpenBot + Discord Integration | Not started |
 | 4–12 | Market data → optional live | Not started (see `QTRS_ROADMAP.md`) |
 
@@ -136,6 +136,80 @@ Evidence cited by Owner / Chief Analyst readiness package (`2f9a23ba…`):
 - Status recorded in `DEVELOPMENT_PROGRESS.md`, `DEVELOPMENT_CHECKLIST.md`, `DECISION_LOG.md` only
 - Phase 1 **not started**; separate Owner implementation authorization still required
 
+## QTRS-P1-001/r1 (2026-12-01) — Phase 1 foundation implementation
+Owner-approved plan executed by Developer (Development Pipeline v3). Reused Phase 0 bootstrap (`cmd/qtrs`, config/logging/pgx/migrator/Compose/tests). Delivered:
+- `qtrs serve` with request logging, panic recovery, bounded graceful shutdown
+- `GET /healthz` liveness and `GET /readyz` dependency/migration readiness (no migrate-on-readiness)
+- Config validation hardened (invalid/`true` live-trading rejected; HTTP timeouts; explicit env loading note)
+- Compose credentials via env; loopback-only published port; existing-volume credential caveat documented
+- Migration error handling + UTC `AfterConnect` on pooled connections; foundation SQL unchanged
+- Doctor extended + `scripts/doctor.sh`
+- Tests: `go test ./...`, `go vet ./...`, storage integration with `TEST_DATABASE_URL`, `research` pytest **24 passed**
+- Docs updated: README, API_SPECIFICATION, DATABASE_DESIGN, this file, checklist, decision log
+
+Limitations recorded for reviewers:
+- Host process already listens on `127.0.0.1:5433`; Compose persistence was demonstrated on `127.0.0.1:55433` without deleting volumes
+- Primary migrate/serve/doctor checks used the pre-existing host Postgres on 5433
+- N1/N2/L2 remain deferred; no Phase 2+ runtime; `AGENTS.md` not modified; no commit/push
+
+## QTRS-P1-001-CLOSE (2026-12-01) — Owner Phase 1 acceptance (documentation only)
+Owner explicit authorization: accept QTRS-P1-001 revision r1; Phase 1 approved **DONE**; accept verified implementation and independent Reviewer **PASS**; record four LOW findings as deferred technical debt; prioritize strengthening test database isolation before valuable/production-like datasets; document actual PostgreSQL port requirements.
+
+Evidence reused (not re-run in this closeout):
+- Independent Reviewer QTRS-P1-001/r1 **PASS**; `ready_for_final=true`; `blocker_count=0`; blockers=`[]`; **13/13** independent checks PASS; Developer **11/11** PASS
+- Chief Analyst final report confirmed **READY_FOR_OWNER** with 20 artifact hashes
+- Prior local evidence: 28 Go tests (no SKIP), `go vet` clean, Python regression **24 passed**; HTTP/readiness/shutdown/migration/UTC/persistence checks PASS; CI was static-only and docs spot-checked
+
+Documentation actions in this closeout (allowed files only):
+- Status → Phase 1 **DONE** / **OWNER_APPROVED** / **CLOSED**; Phase 2 remains **NOT_STARTED** / **NOT_AUTHORIZED**
+- Recorded RV-P1-001..004 as **DEFERRED** (not RESOLVED) in `docs/DEFERRED_FINDINGS.md` with verbatim descriptions, risks, recommended mitigations, and timing
+- Preserved prior deferred N1/N2/L2 without reopening Phase 0
+- Startup docs document host Postgres `127.0.0.1:5433` vs Compose demo `127.0.0.1:55433` (container internal `5432`; Compose default host port remains `5433`) with matched `POSTGRES_HOST_PORT` / `DATABASE_URL` / `TEST_DATABASE_URL` examples using credential placeholders
+- Noted that current isolation keys on literal `qtrs_dev` and does not fully protect renamed development databases (RV-P1-002)
+
+Did **not**: reopen Phase 0; repeat workflow verification; rerun tests; modify `AGENTS.md`/global instructions; start Phase 2; change application/test/runtime configuration; read or edit `.env`; run infrastructure/database actions; commit or push.
+
+## QTRS-P2-001/r1 (2026-12-01) — Phase 2 implementation
+Owner-approved plan executed by Developer (Development Pipeline v3). Delivered:
+- Strengthened RV-P1-002 test DB isolation (parsed identity; renamed-dev rejection) before write tests
+- `configs/assets.yaml` authoritative registry (BTCUSDT sole enabled); research.yaml references it
+- Migration `0002_news_intelligence.sql` + repository (raw append-only, quarantine, atomic normalize, dedupe/revisions, item↔report lineage)
+- Auth bearer mapping via `QTRS_AUTH_CREDENTIALS`; `POST /v1/intel/reports`; Reviewer-only `POST /v1/intel/items/{event_id}/revisions`
+- Runtime N1/N2 gates; L2 UPSTREAM_REVIEW documented without verification authority
+- Event-id recomputation against pinned vectors; payload limit 1 MiB; structured errors; safe request logs
+- Checks: isolation unit proofs; Go unit/integration; `go test ./...`; `go vet ./...`; pytest **24**; curl demo + read-only SQL
+- Docs updated in allowed scope; `AGENTS.md` untouched; no commit/push; Phase 3 not started
+
+Limitations:
+- Go uses hand-validated structural/semantic gates (no new Go JSON-Schema dependency); Python jsonschema remains contract regression
+- Concurrent duplicate ingest relies on unique `payload_sha256` + idempotent retry path
+- Phase 2 **not** Owner-accepted yet; independent Reviewer verification required
+- Demo used local ephemeral tokens / HTTP `127.0.0.1:18080`; host Postgres `5433`
+
+## QTRS-P2-001/r2 (2026-12-01) — Correction round 1 (RV-P2-001..004)
+### Resume verification (connection interrupt recovery)
+Interrupted Cursor session resumed from existing working tree without reset. Re-verified non-mutating isolation first, then `go test ./...` (85 PASS / 0 SKIP), `go vet ./...`, pytest **24**, curl demo on isolated `qtrs_test`, and read-only SQL. Fresh evidence under `artifacts/QTRS-P2-001/r2/`. Stale README/roadmap/API status strings reconciled to r2.
+
+Owner-approved PLAN_READY remediation after Reviewer r1 **FAIL**. Preserved r1 Phase 2 behavior and migrations. Delivered:
+- **RV-P2-002:** shared `internal/testdb` guard; require `DATABASE_URL` + `TEST_DATABASE_URL` + `QTRS_TEST_DB_APPROVED_IDENTITY`; remove shared `*_test` exception; connected-identity verification before migrate/TRUNCATE/integration pools
+- **RV-P2-001:** recursive canonical Draft 2020-12 subset validation before typed decode (embedded schema copy); nested `additionalProperties` enforced
+- **RV-P2-004:** producer cannot submit `REJECTED`/`VERIFIED` or trusted reviewer/`reviewed_at`/qualifier/`event_cluster_id`
+- **RV-P2-003:** backend-owned trusted verification time; `feature_available_at = max(received_at, trusted verification time, revision_available_at)`
+- Deferred **RV-P2-005** / **RV-P2-006** documented without implementation
+- Docs reconciled for r1 FAIL → r2 correction; `AGENTS.md` untouched; no commit/push; Phase 3 not started
+
+## QTRS-P2-001/r3 (2026-12-01) — Final targeted remediation (RV-P2-002)
+Owner-approved PLAN_READY r3 after Reviewer r2 **FAIL** on RV-P2-002 (copied-identity bypass). Preserved r2 working tree and artifacts. Delivered code/docs for:
+- provisioning-owned `qtrs_isolation.disposable_marker` authorization (env identity alone is not write authorization)
+- reserved/`datistemplate` rejection; shared advisory lock for destructive suites / `migrate --test-db`
+- empty tracked `QTRS_TEST_DB_APPROVED_IDENTITY` default; proposed `scripts/provision-test-db.sql` (not executed)
+- non-mutating rejection evidence + r2-vulnerability reproduction (matching identity without marker fails closed on session open)
+
+**Blocked gate:** privileged provisioning not Owner-executed; independent safety clearance absent; DB-writing tests / curl write demo not run in r3.
+
 ## Remaining
-- Explicit Project Owner approval before Phase 1 **implementation**
-- Deferred N1/N2/L2 per `docs/DEFERRED_FINDINGS.md`
+- Owner approval + execution of `scripts/provision-test-db.sql` (exact privileged commands)
+- Independent safety clearance, then DB-writing regression checks and Reviewer of QTRS-P2-001/r3
+- Deferred RV-P1-001, RV-P1-003, RV-P1-004, RV-P2-005, RV-P2-006 remain open per `docs/DEFERRED_FINDINGS.md`
+- RV-P1-004: next separately Owner-authorized commit (hash-based identity meanwhile)
+- Phase 3 remains unauthorized

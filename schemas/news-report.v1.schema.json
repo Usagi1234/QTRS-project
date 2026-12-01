@@ -244,7 +244,7 @@
         "event_category": { "type": ["string", "null"], "maxLength": 64 },
         "feature_available_at": {
           "$ref": "#/$defs/utcDateTimeOrNull",
-          "description": "Backend-assigned only after successful validation when feature_ready=true: max(received_at, reviewed_at). Else null. Never a future market label."
+          "description": "Backend-assigned only after successful validation when feature_ready=true: max(received_at, trusted verification time, revision_available_at). Trusted verification time is backend-owned (not client reviewed_at). Else null. Never a future market label."
         },
         "raw_ref": { "type": ["string", "null"], "maxLength": 512 },
         "source_verification": {

@@ -8,15 +8,15 @@
 
 | Milestone | Phases | Status |
 |---|---|---|
-| M0 | 0 Planning, docs, schema validation | In closeout — Owner approval required before Phase 1 |
-| M1 | 1 Foundation (Go / PostgreSQL / Docker) | Not started |
-| M2 | 2–3 News ingest + OpenBot/Discord | Not started |
+| M0 | 0 Planning, docs, schema validation | **DONE** (QTRS-P0-CLOSE) |
+| M1 | 1 Foundation (Go / PostgreSQL / Docker) | **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P1-001-CLOSE; accepted implementation QTRS-P1-001/r1) |
+| M2 | 2–3 News ingest + OpenBot/Discord | Phase 2 **IMPLEMENTED / READY_FOR_REVIEW** (QTRS-P2-001/r2; Owner acceptance pending); Phase 3 **NOT_AUTHORIZED** |
 | M3 | 4–5 Market data + features/labels | Not started |
 | M4 | 6–9 Backtest, ML, news features, validation | Not started |
 | M5 | 10–11 Dashboard + paper trading | Not started |
 | Later | 12 Optional live trading | Out of scope until separate explicit Owner approval |
 
-Note: Earlier bootstrap scaffolding (Go/Python/Compose/migration) exists on disk. That work is **bootstrap scaffolding**, not closure of Phase 0 Master Planning, and not authorization to start Phase 1.
+Note: Earlier bootstrap scaffolding (Go/Python/Compose/migration) exists on disk and was reused by Phase 1/2 work. Phase 0 Master Planning remains closed under QTRS-P0-CLOSE. Phase 2 implementation is delivered under QTRS-P2-001/r1 with r2 correction round 1 (RV-P2-001..004) and awaits independent Reviewer + Owner acceptance. Phase 3+ still requires separate Owner authorization.
 
 Status claims for day-to-day progress belong in `DEVELOPMENT_PROGRESS.md`.
 
@@ -40,6 +40,8 @@ Establish the modular monolith foundation: Go service layout, PostgreSQL connect
 
 **Exit gate:** reproducible local bring-up of foundation services, migration path documented, no live trading, secrets not committed, independent phase review PASS.
 
+**Status (QTRS-P1-001-CLOSE):** Phase 1 **DONE** / **OWNER_APPROVED** / **CLOSED**. Accepted implementation: QTRS-P1-001/r1. Independent Reviewer **PASS**. Deferred LOW debt: RV-P1-001..004 in `docs/DEFERRED_FINDINGS.md`.
+
 **Not in Phase 1:** market-data collectors, news ingest runtime, OpenBot/Discord delivery, ML, dashboard, paper/live trading.
 
 ## Phase 2 — News Intelligence and Authenticated Ingestion API
@@ -57,6 +59,8 @@ Implement authenticated news / OpenBot intel ingestion against the Phase 0 contr
 - Address deferred schema notes N1/N2/L2 as documented in `docs/DEFERRED_FINDINGS.md` (or earlier if blocking)
 
 **Exit gate:** authenticated ingest fixtures pass; raw/normalized lineage preserved; schema + eligibility gates enforced at runtime; no fabricated timestamps; independent phase review PASS.
+
+**Status (QTRS-P2-001/r2 Developer):** r1 Reviewer FAIL remediated; r2 correction delivered and ready for independent Reviewer. Phase 2 is **not** Owner-accepted yet. Phase 3 must not start.
 
 ## Phase 3 — OpenBot and Discord Integration
 Operationalize agent delivery and notifications:
@@ -109,7 +113,12 @@ Separate program only after **new explicit Owner approval**, legal/account check
 - Live trading disabled until Phase 12 + separate approval
 - 80–90% selected accuracy is a hypothesis to test, not an assumed outcome
 
-## After Phase 0 approval
-1. Start Phase 1 foundation only (Go / PostgreSQL / Docker) — inventory and reuse bootstrap where valid
+## After Phase 0 approval (historical)
+1. Start Phase 1 foundation only (Go / PostgreSQL / Docker) — inventory and reuse bootstrap where valid — **completed under QTRS-P1-001/r1; closed under QTRS-P1-001-CLOSE**
 2. Do not start Phase 2+ without the corresponding Owner phase approval
 3. Do not prioritize UI or complex models before foundation and data integrity are stable
+
+## After Phase 1 closeout (QTRS-P1-001-CLOSE)
+1. Phase 2 remains **NOT_STARTED** / **NOT_AUTHORIZED** until separate Owner authorization
+2. Treat RV-P1-001..004 recommendations as deferred debt only — not authorization to remediate
+3. Strengthen test database isolation (RV-P1-002) before valuable/production-like datasets

@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -39,16 +41,21 @@ func (m *Migrator) Up(ctx context.Context) ([]string, error) {
 
 	applied := make([]string, 0)
 	for _, file := range files {
-		var existingHash *string
+		var existingHash string
 		err := m.Pool.QueryRow(ctx,
 			`SELECT checksum FROM schema_migrations WHERE version = $1`,
 			file.Name,
 		).Scan(&existingHash)
-		if err == nil && existingHash != nil {
-			if *existingHash != file.Hash {
-				return applied, fmt.Errorf("migration %s checksum mismatch: applied=%s current=%s", file.Name, *existingHash, file.Hash)
+		switch {
+		case err == nil:
+			if existingHash != file.Hash {
+				return applied, fmt.Errorf("migration %s checksum mismatch: applied=%s current=%s", file.Name, existingHash, file.Hash)
 			}
 			continue
+		case errors.Is(err, pgx.ErrNoRows):
+			// pending
+		default:
+			return applied, fmt.Errorf("lookup migration %s: %w", file.Name, err)
 		}
 
 		tx, err := m.Pool.Begin(ctx)
@@ -94,6 +101,35 @@ func (m *Migrator) Status(ctx context.Context) ([]string, error) {
 		out = append(out, version)
 	}
 	return out, rows.Err()
+}
+
+// IsCurrent reports whether every migration file is applied with a matching checksum.
+// It does not apply migrations.
+func (m *Migrator) IsCurrent(ctx context.Context) (bool, error) {
+	if err := m.ensureTable(ctx); err != nil {
+		return false, err
+	}
+	files, err := m.loadFiles()
+	if err != nil {
+		return false, err
+	}
+	for _, file := range files {
+		var existingHash string
+		err := m.Pool.QueryRow(ctx,
+			`SELECT checksum FROM schema_migrations WHERE version = $1`,
+			file.Name,
+		).Scan(&existingHash)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("lookup migration %s: %w", file.Name, err)
+		}
+		if existingHash != file.Hash {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (m *Migrator) ensureTable(ctx context.Context) error {

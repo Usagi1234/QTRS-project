@@ -61,7 +61,7 @@ qtrs/
 - Ingest closed candles only into the prediction pipeline
 - Feature joins across timeframes may use only already-closed bars as of time `t`
 - Primary 1h labels created every 15m **overlap**; splits must purge/embargo at least **4 bars** (1h) / **16 bars** (4h) / **1 bar** (15m)
-- News features may use only Reviewer-approved items with `feature_ready=true` and `feature_available_at <= as_of`, where availability is `max(received_at, reviewed_at)`
+- News features may use only Reviewer-approved items with `feature_ready=true` and `feature_available_at <= as_of`, where availability is `max(received_at, trusted verification time, revision_available_at)` and trusted verification time is backend-owned
 - Predictions settle idempotently once at `target_at`
 
 ## 6. Runtime modes

@@ -10,7 +10,7 @@ Internal storage/processing time is UTC.
 | symbol | `BTCUSDT` | Spot; **only enabled research asset** until Owner activates another |
 | base / quote | BTC / USDT | |
 
-Asset definitions for future symbols belong in the planned authoritative registry (`configs/assets.yaml` — documentation plan only in Phase 0). `configs/research.yaml` must not redefine a conflicting symbol set.
+Asset definitions live in the authoritative registry `configs/assets.yaml` (Phase 2 runtime). `configs/research.yaml` must reference the same sole enabled symbol and must not redefine a competing symbol set.
 
 ### News ↔ market asset mapping
 - Intel report `asset` uses the market symbol form (e.g. `BTCUSDT`) for the research context of the report
@@ -159,19 +159,21 @@ Each `items[]` element — **required**:
 Each `items[]` element — **optional**:
 - `observed_at` (producer observation; independent of `received_at`)
 - `verification_qualifier` (`FULL` \| `PARTIAL` \| `SOURCE_LIMITED` \| null) — **only meaningful when `VERIFIED`**; must be null for `UNVERIFIED`/`REJECTED`
+- `source_verification.qualifier` may be `FULL` \| `PARTIAL` \| `SOURCE_LIMITED` \| `UPSTREAM_REVIEW` \| null. **`UPSTREAM_REVIEW` is documentation/metadata only** (L2): it records that an upstream human/process reviewed sources; it does **not** grant QTRS verification authority, does **not** set `verification_status=VERIFIED`, and does **not** make an item `feature_ready`
 - `event_cluster_id` (Reviewer-assigned cross-source cluster; distinct from article `event_id`)
 - `url`, `source`, `published_at`, `published_at_confidence`
 - `reviewed_at`, `reviewer`, `revision_available_at`
 - `body` / `ai_summary` (≤500; prefer `raw_ref` for long text)
 - `sentiment_score` [-1,1], `impact_score` [0,1], `relevance_score` [0,1], `uncertainty` [0,1]
-- `impact_direction_by_horizon` / legacy alias `impact_by_horizon` (direction enums per `15m`/`1h`/`4h`/`24h`)
+- `impact_direction_by_horizon` / legacy alias `impact_by_horizon` (direction enums per `15m`/`1h`/`4h`/`24h`). **N2:** if both are present with conflicting values, runtime rejects; if identical, runtime keeps `impact_direction_by_horizon` only. Supported horizon keys remain `15m`/`1h`/`4h`/`24h` (24h is news metadata, not a prediction horizon)
 - `impact_magnitude_by_horizon` (0..1 per horizon)
 - `affected_assets` (string array)
 - `counter_evidence`, `opposing_evidence[]`, `priced_in`, `priced_in_assessment`
 - `event_category`, `feature_available_at`, `raw_ref`, `source_verification`, `backfill_excluded`, `trading_signal` (null)
 
-**Feature eligibility (schema-enforced):**
+**Feature eligibility (schema + runtime):**
 - `feature_ready=true` ⇒ `VERIFIED`, non-null `reviewed_at`/`reviewer`/`feature_available_at`, `backfill_excluded=false`
+- **N1 (runtime):** `feature_ready=true` also requires trusted non-null backend `received_at` (producer ingest keeps `received_at=null` until backend assign)
 - `feature_ready=false` ⇒ `feature_available_at` must be null
 - `REJECTED` ⇒ `feature_ready=false`
 - Future market returns / label fields are forbidden on the item
@@ -236,7 +238,7 @@ Future market returns are **not** required for eligibility. Subjective scores ar
 | `received_at` | Server receive/commit time | **Backend only** |
 | `reviewed_at` | Reviewer completion | Reviewer / backend |
 | `revision_available_at` | When this revision is usable | **Backend only** |
-| `feature_available_at` | `max(received_at, reviewed_at)` when `feature_ready=true`; else null | **Backend only** |
+| `feature_available_at` | `max(received_at, trusted verification time, revision_available_at)` when `feature_ready=true`; else null. Trusted verification time is backend-owned (client `reviewed_at` is untrusted metadata). | **Backend only** |
 
 Hard rules:
 1. Features use item only if `feature_ready=true` and `feature_available_at <= as_of`
