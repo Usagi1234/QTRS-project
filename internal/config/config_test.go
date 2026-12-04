@@ -240,3 +240,26 @@ func TestParseBoolStrict(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestSlotAndReviewerEnvOverlay(t *testing.T) {
+	path := writeTempConfig(t, baseYAML())
+	t.Setenv("LIVE_TRADING_ENABLED", "false")
+	t.Setenv("DATABASE_URL", "postgres://qtrs:qtrs@localhost:5432/qtrs_dev?sslmode=disable")
+	t.Setenv("HTTP_ADDR", "127.0.0.1:8080")
+	t.Setenv("QTRS_SLOT_LEDGER_DIR", "/tmp/qtrs-slot-ledger")
+	t.Setenv("QTRS_REVIEWER_BASE_URL", "http://127.0.0.1:8080")
+	t.Setenv("QTRS_REVIEWER_TOKEN", "tok")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SlotLedgerDir != "/tmp/qtrs-slot-ledger" {
+		t.Fatalf("SlotLedgerDir=%q", cfg.SlotLedgerDir)
+	}
+	if cfg.ReviewerBaseURL != "http://127.0.0.1:8080" {
+		t.Fatalf("ReviewerBaseURL=%q", cfg.ReviewerBaseURL)
+	}
+	if cfg.ReviewerToken != "tok" {
+		t.Fatalf("ReviewerToken empty/mismatched")
+	}
+}

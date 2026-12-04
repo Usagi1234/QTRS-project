@@ -2,6 +2,31 @@
 
 Format: date | decision | rationale | impact
 
+## 2026-12-02 — APR-015 stage1 terminal-fence correction (QTRS-P3-001/r1)
+- **Decision:** One bounded correction for F1–F4 after APR-014 STOP; client.go acquisition branch in-scope; no DB/dualbuild/runtime.
+- **Rationale:** Owner `approve_apr015` 2026-12-02T07:01:30.879Z; scope SHA d72278c0297d2889305f423381ab8eb4adc103933093ede1fbd978dab596b5ec.
+- **Impact:** Spool terminal matrix + AcquireInFlight; slot mark-failed; CLI owner auto; v5 draft; new freeze if one-shot passes. Prior STOP/invalid seals preserved.
+
+## 2026-12-02 — APR-014 stage1 bounded correction (QTRS-P3-001/r1)
+- **Decision:** Approve one bounded correction package for APR-013 gaps T1–T5 and evidence PD-2/PD4; acknowledge PD-3 redact.go/slotclaim hashes; record PD-1 first-failure breach without waiver/backdating. No DB/dualbuild/runtime in this release.
+- **Rationale:** Owner `approve_apr014` 2026-12-02T06:36:40.573Z; scope SHA 986a33a64bf75ffc8c7aafcc2925bab28fef65e266d5f46e7f230e2fdcbf45a3.
+- **Impact:** slot/spool/CLI corrections + v4 draft + new freeze; prior invalid freeze preserved; next gates remain PRE-WRITE then optional 15432/dualbuild.
+
+## 2026-12-02 — APR-013 stage1 preparation only (QTRS-P3-001/r1)
+- **Decision:** Implement OWNER_PREPARATION_SCOPE exact source/tests/drafts (slot lock/ULID-at-claim, spool idempotent Stage, ComputeEventID, CLI slot/deliver-replay/review-revision/--env-file, acceptance budget key + dispatcher exclusion, candidate v3 draft, private absolute placeholders). Freeze evidence. Do **not** DB-write, dual-build, install, Discord, schedule, commit/push, or expand filelist.
+- **Rationale:** Owner `approve_apr013` 2026-12-02T06:20:16.562Z; OfficialAPR013 single-use; supersedes conflicting fa47aad prep details not yet implemented.
+- **Impact:** Working tree + docs status only; next gate is fresh Reviewer PRE-WRITE then one disposable outbox budget test.
+
+## 2026-12-01 — Phase 3 implementation start (QTRS-P3-001/r1)
+- **Decision:** After native PLAN_READY for QTRS-P3-001/r1, Developer implements source/draft/fake-local only: RV-P2-005 locks, migration 0003 DDL, notification outbox + fake transport, delivery CLI/spool/slot ledger, LaunchAgent drafts, workflow-diff proposal. Do **not** apply disposable writes, install services, send Discord, activate schedules, edit live workflows, commit, or push without later staged approvals.
+- **Rationale:** Owner-approved full Phase 3 plan with staged permissions; write/runtime/Discord/schedule remain separate gates.
+- **Impact:** Working tree gains Phase 3 code + `artifacts/QTRS-P3-001/r1/*`; 0001/0002 checksums preserved; RV-P2-005 marked code-remediated pending Reviewer DB verification.
+
+## 2026-12-01 — Phase 2 Owner acceptance (QTRS-P2-001/r3 / APR-004)
+- **Decision:** Accept exact QTRS-P2-001/r3 as Phase 2 **DONE** / **OWNER_APPROVED** / **CLOSED**, with deferred RV-P2-005 / RV-P2-006 and accepted limitations L1–L3 retained. Authorize documentation-only status closeout (README, DEVELOPMENT_PROGRESS, DEVELOPMENT_CHECKLIST, DECISION_LOG, QTRS_ROADMAP, DEFERRED_FINDINGS as needed). Do **not** authorize commit/push, disposable-stack lifecycle/cleanup, credential/permission changes, AGENTS/workflow edits, or Phase 3.
+- **Rationale:** Explicit Owner APR-004 confirmation (`accept_apr004` at 2026-12-01T07:32:21.843Z) after Chief Analyst **READY_FOR_OWNER** (scope `1782c3af…8a2e`) and final Reviewer **PASS** (`ready_for_final=true`, `blocker_count=0`; report `42483e3d…94c7`) on implementation snapshot HEAD `b1d57c85…` + manifest `8a14ea35…a1d7`.
+- **Impact:** Documentation statuses closed for Phase 2; RV-P2-002 recorded **RESOLVED**; M2 remains incomplete because Phase 3 is still **NOT_AUTHORIZED**; disposable resources and git commit remain separate Owner decisions.
+
 ## 2026-12-01 — Phase 2 correction round 1 (QTRS-P2-001/r2)
 - **Decision (QTRS-P2-001/r3):** After Reviewer r2 **FAIL** on RV-P2-002, require provisioning-owned disposable marker + least-privilege runner + advisory lock; stop before privileged provisioning pending Owner approval of exact SQL; do not run DB-writing tests until independent safety clearance. Keep RV-P2-001/003/004 as corrected unless regression appears. Do not change migrations, architecture stack, or start Phase 3.
 - **Decision:** Correct Reviewer findings RV-P2-001..004 after r1 **FAIL**: shared disposable-target isolation with explicit approval + connected identity; canonical schema validation before typed decode; backend-owned verification time and `feature_available_at` lower bounds; producer authority closure. Defer RV-P2-005/RV-P2-006. Do not change migrations, architecture stack, or start Phase 3.
@@ -117,3 +142,16 @@ Format: date | decision | rationale | impact
 - **Decision:** Leave `AGENTS.md` unchanged without explicit owner approval for that file.
 - **Rationale:** Owner permission gate in Developer identity and prior restrictions.
 - **Impact:** Possible temporary policy mismatch between `AGENTS.md` (Thai-oriented standing rules) and Developer English documentation policy — escalate to Owner.
+
+## 2026-12-01T19:27:12Z — APR-007 stage1 bounded correction (A only)
+- Decision: Implement Owner-approved Section A corrections without DB writes; freeze evidence for independent PRE-WRITE clearance.
+- Impact: Dispatcher remains disabled by default; acceptance send uses durable unknown/acceptance_consumed fence before external POST; LaunchAgent draft RunAtLoad=true with private App Support workdir (not installed).
+
+## 2026-12-01T19:44:15Z — APR-011 bounded resume
+- Decision: one-line ClaimBatchAllowKey SQL bind fix + two missing RV-P2-005 concurrency tests only.
+- Impact: allow-key claim path becomes executable; writing verification still requires fresh PRE-WRITE.
+
+## 2026-12-02 — APR-016 acceptance-budget tests + D-3 audit (Owner approve_apr016)
+- Decision: Owner accepted D-1 as OWNER_ACCEPTED_EVIDENCE_LIMITATION only (client.go pre-change bytes unrecovered; not RESOLVED, no fabricated baseline). Fix noncanonical acceptance fixtures; add four guarded DB acceptance-budget tests; D-3 persist failed_owner + require evidence.
+- D-2 disclosed: spool accepted setup via in_flight path (assertion not weakened). D-4: go.mod/go.sum/canonical_schema unchanged (prior freeze metadata defect annotated, not rewritten).
+- Impact: APR-015 STOP before go test closed by test/audit correction only; DB sequence and dualbuild remain gated on fresh PRE-WRITE.

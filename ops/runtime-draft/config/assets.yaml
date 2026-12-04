@@ -1,0 +1,17 @@
+# Authoritative asset registry for QTRS research scope.
+# configs/research.yaml must reference this registry and must not define a competing symbol list.
+registry_version: "1"
+exchange_default: binance_public
+assets:
+  - symbol: BTCUSDT
+    enabled: true
+    base: BTC
+    quote: USDT
+    market: spot
+    aliases: [BTC, XBT, bitcoin]
+  - symbol: ETHUSDT
+    enabled: false
+    base: ETH
+    quote: USDT
+    market: spot
+    aliases: [ETH, ethereum]

@@ -57,6 +57,18 @@ type Config struct {
 
 	AuthCredentials []AgentCredential `yaml:"-"`
 	AssetRegistry   *AssetRegistry    `yaml:"-"`
+
+	// Phase 3 notification / delivery overlays (default off).
+	NotificationOutboxEnabled   bool   `yaml:"-"`
+	NotificationDispatchEnabled bool   `yaml:"-"`
+	NotificationDispatchAllowEventKey string `yaml:"-"`
+	DiscordExpectedChannelID    string `yaml:"-"`
+	DeliveryBaseURL             string `yaml:"-"`
+	DeliveryToken               string `yaml:"-"`
+	SpoolDir                    string `yaml:"-"`
+	SlotLedgerDir               string `yaml:"-"`
+	ReviewerBaseURL             string `yaml:"-"`
+	ReviewerToken               string `yaml:"-"`
 }
 
 // AgentCredential binds a bearer token to a server-side agent identity and role.
@@ -148,6 +160,28 @@ func (c *Config) applyEnv() error {
 	c.DatabaseURL = os.Getenv("DATABASE_URL")
 	c.TestDatabaseURL = os.Getenv("TEST_DATABASE_URL")
 	c.DiscordWebhookURL = os.Getenv("DISCORD_WEBHOOK_URL")
+	c.DeliveryBaseURL = envOr("QTRS_DELIVERY_BASE_URL", "http://127.0.0.1:8080")
+	c.DeliveryToken = os.Getenv("QTRS_DELIVERY_TOKEN")
+	c.SpoolDir = os.Getenv("QTRS_SPOOL_DIR")
+	c.SlotLedgerDir = os.Getenv("QTRS_SLOT_LEDGER_DIR")
+	c.ReviewerBaseURL = envOr("QTRS_REVIEWER_BASE_URL", "http://127.0.0.1:8080")
+	c.ReviewerToken = os.Getenv("QTRS_REVIEWER_TOKEN")
+	if v, ok := os.LookupEnv("QTRS_NOTIFICATION_OUTBOX_ENABLED"); ok {
+		enabled, err := parseStrictBool(v)
+		if err != nil {
+			return fmt.Errorf("QTRS_NOTIFICATION_OUTBOX_ENABLED: %w", err)
+		}
+		c.NotificationOutboxEnabled = enabled
+	}
+	if v, ok := os.LookupEnv("QTRS_NOTIFICATION_DISPATCH_ENABLED"); ok {
+		enabled, err := parseStrictBool(v)
+		if err != nil {
+			return fmt.Errorf("QTRS_NOTIFICATION_DISPATCH_ENABLED: %w", err)
+		}
+		c.NotificationDispatchEnabled = enabled
+	}
+	c.NotificationDispatchAllowEventKey = strings.TrimSpace(os.Getenv("QTRS_NOTIFICATION_DISPATCH_ALLOW_EVENT_KEY"))
+	c.DiscordExpectedChannelID = strings.TrimSpace(os.Getenv("QTRS_DISCORD_EXPECTED_CHANNEL_ID"))
 
 	c.HTTPAddr = envOr("HTTP_ADDR", DefaultHTTPAddr)
 	c.AssetsPath = envOr("QTRS_ASSETS_CONFIG", DefaultAssetsPath)

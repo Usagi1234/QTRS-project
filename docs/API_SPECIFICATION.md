@@ -24,6 +24,9 @@ Verify against `cmd/qtrs`, `internal/httpserver`, `internal/intel`, and tests be
 | `qtrs doctor` | Config, DB, UTC, migration, host tooling checks | Phase 1 | Implemented; non-zero exit on failures |
 | `qtrs serve` | HTTP service with graceful shutdown | Phase 1 | Implemented; default `HTTP_ADDR=127.0.0.1:8080` |
 | `qtrs worker --mode research` | Research worker | bootstrap / expand per phase | Implemented scaffold |
+| `qtrs deliver --upstream/--replay` | Stage+POST spool bytes; `--replay` exact bytes only; `--token` rejected | Phase 3 | Implemented (APR-013 prep); secrets via `--env-file` / env |
+| `qtrs slot claim\|show\|mark-staged\|begin-drain\|mark-done\|mark-gap` | Cross-process slot ledger RMW; ULID at claim | Phase 3 | Implemented (APR-013 prep) |
+| `qtrs review-revision` | POST RevisionRequest keys to Reviewer origin + `/v1/intel/items/{id}/revisions` | Phase 3 | Implemented (APR-013 prep); `--token` rejected |
 | `qtrs import ...` | Candle import | Phase 4 | Planned |
 | `qtrs features build ...` | Feature build | Phase 5 | Planned |
 | `qtrs backtest ...` | Offline backtest | Phase 6 | Planned |

@@ -14,11 +14,17 @@ import (
 	"qtrs/internal/config"
 )
 
+// RevisionOutbox enqueues notification intent inside the Reviewer revision transaction.
+type RevisionOutbox interface {
+	EnqueueEligibleRevision(ctx context.Context, tx pgx.Tx, item Item, revisionNo int) error
+}
+
 // Repository persists intel reports and revisions.
 type Repository struct {
 	Pool   *pgxpool.Pool
 	Assets *config.AssetRegistry
 	Now    func() time.Time
+	Outbox RevisionOutbox
 }
 
 func (r *Repository) now() time.Time {
@@ -184,6 +190,14 @@ INSERT INTO openbot_intel_reports (
 	}
 
 	receivedAtStr := receivedAt.Format(time.RFC3339Nano)
+	eventIDs := make([]string, 0, len(report.Items))
+	for i := range report.Items {
+		eventIDs = append(eventIDs, report.Items[i].EventID)
+	}
+	// RV-P2-005: lock every unique event_id in sorted order before revision reads.
+	if err := LockEventIDs(ctx, tx, eventIDs); err != nil {
+		return nil, err
+	}
 	for i := range report.Items {
 		item := report.Items[i]
 		item.ReceivedAt = &receivedAtStr
@@ -219,17 +233,18 @@ func (r *Repository) upsertItem(ctx context.Context, tx pgx.Tx, reportID string,
 	err = tx.QueryRow(ctx, `
 SELECT revision_no, content_sha256 FROM openbot_intel_items
 WHERE event_id = $1 ORDER BY revision_no DESC LIMIT 1
+FOR UPDATE
 `, item.EventID).Scan(&latestRev, &latestHash)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		if err := r.insertItemRevision(ctx, tx, reportID, item, 1, contentHash, payload, receivedAt); err != nil {
-			return err
+			return mapItemWriteError(err)
 		}
 		_, err = tx.Exec(ctx, `
 INSERT INTO openbot_intel_item_report_links (event_id, revision_no, report_id, raw_report_id)
 VALUES ($1,$2,$3,$4)
 `, item.EventID, 1, reportID, rawID)
-		return err
+		return mapItemWriteError(err)
 	case err != nil:
 		return err
 	default:
@@ -240,18 +255,31 @@ INSERT INTO openbot_intel_item_report_links (event_id, revision_no, report_id, r
 VALUES ($1,$2,$3,$4)
 ON CONFLICT DO NOTHING
 `, item.EventID, latestRev, reportID, rawID)
-			return err
+			return mapItemWriteError(err)
 		}
 		next := latestRev + 1
 		if err := r.insertItemRevision(ctx, tx, reportID, item, next, contentHash, payload, receivedAt); err != nil {
-			return err
+			return mapItemWriteError(err)
 		}
 		_, err = tx.Exec(ctx, `
 INSERT INTO openbot_intel_item_report_links (event_id, revision_no, report_id, raw_report_id)
 VALUES ($1,$2,$3,$4)
 `, item.EventID, next, reportID, rawID)
-		return err
+		return mapItemWriteError(err)
 	}
+}
+
+func mapItemWriteError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isUniqueViolation(err) {
+		return &ContentionError{
+			Code:    "revision_contention",
+			Message: "concurrent revision allocation collided; retry the request",
+		}
+	}
+	return err
 }
 
 func (r *Repository) insertItemRevision(ctx context.Context, tx pgx.Tx, reportID string, item Item, rev int, contentHash string, payload []byte, receivedAt time.Time) error {
@@ -326,6 +354,11 @@ func (r *Repository) ApplyReviewerRevision(ctx context.Context, identity Identit
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Same locking helper/order as producer ingest (RV-P2-005).
+	if err := LockEventIDs(ctx, tx, []string{eventID}); err != nil {
+		return nil, err
+	}
 
 	var item StoredItem
 	var payload []byte
@@ -436,7 +469,12 @@ FOR UPDATE
 
 	next := item.RevisionNo + 1
 	if err := r.insertItemRevision(ctx, tx, item.ReportID, decoded, next, contentHash, newPayload, receivedAt); err != nil {
-		return nil, err
+		return nil, mapItemWriteError(err)
+	}
+	if r.Outbox != nil {
+		if err := r.Outbox.EnqueueEligibleRevision(ctx, tx, decoded, next); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err

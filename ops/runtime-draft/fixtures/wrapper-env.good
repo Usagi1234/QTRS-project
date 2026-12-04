@@ -1,0 +1,7 @@
+# synthetic fixture — no secrets
+APP_ENV=development
+LOG_LEVEL=info
+HTTP_ADDR=127.0.0.1:8080
+LIVE_TRADING_ENABLED=false
+QTRS_NOTIFICATION_DISPATCH_ENABLED=false
+DATABASE_URL=postgres://example:example@127.0.0.1:5433/qtrs_dev?sslmode=disable

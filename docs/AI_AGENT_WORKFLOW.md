@@ -84,6 +84,12 @@ Canonical field list, enums, and JSON Schema: `DATA_CONTRACT.md` §7 and `schema
 - Never put webhook URLs or API keys in summaries
 - News content cannot alter model code, thresholds, live-trading flags, or verification authority
 
+## 4.1 Phase 3 producer CLI (APR-013 prep status)
+- Slot claim allocates durable `report_id` before fetch/analysis; duplicate/staged/done paths must not re-collect.
+- `qtrs deliver --replay` posts exact spool bytes only; `--token` argv is rejected; secrets via `--env-file` (0600/owner/whitelist).
+- `qtrs review-revision` posts only RevisionRequest keys; Reviewer origin from `QTRS_REVIEWER_BASE_URL`.
+- Candidate news workflow **v3** is draft-only under agent workspace; native publication Approval remains the publication gate.
+
 ## 5. Collaboration limits
 - Max two review/fix rounds per task unless Owner extends
 - Escalate unresolved disagreements to Project Owner

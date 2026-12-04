@@ -11,8 +11,8 @@ This file is the **status source of truth**.
 |---|---|---|
 | 0 | Project Planning, Documentation, Schema Validation | **DONE** (QTRS-P0-CLOSE): Reviewer R2 **PASS** (R-1 RESOLVED); Chief Analyst **READY_FOR_PHASE_1**; Owner conditional acceptance recorded; N1/N2/L2 remain deferred |
 | 1 | Go Backend / PostgreSQL / Docker Foundation | **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P1-001-CLOSE): Owner accepted QTRS-P1-001/r1; Reviewer **PASS**; RV-P1-001..004 deferred |
-| 2 | News Intelligence + Authenticated Ingest | **IN_PROGRESS** / **BLOCKED** (QTRS-P2-001/r3 after r2 Reviewer **FAIL** on RV-P2-002); waiting Owner-approved disposable DB provisioning + independent safety clearance; Phase 3 **NOT_STARTED** / **NOT_AUTHORIZED** |
-| 3 | OpenBot + Discord Integration | Not started |
+| 2 | News Intelligence + Authenticated Ingest | **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P2-001/r3; Owner APR-004 acceptance 2026-12-01T07:32:21.843Z; Chief Analyst **READY_FOR_OWNER**; final Reviewer **PASS** `ready_for_final=true` `blocker_count=0`; RV-P2-002 **RESOLVED**; RV-P2-005 code-remediated in P3-001/r1 pending Reviewer DB verify; RV-P2-006 remains **DEFERRED**) |
+| 3 | OpenBot + Discord Integration | **IN_PROGRESS** (QTRS-P3-001/r1 Developer implementation: source + draft ops + fake/local tests; disposable writes / runtime / Discord / schedule remain gated) |
 | 4–12 | Market data → optional live | Not started (see `QTRS_ROADMAP.md`) |
 
 ## This Developer pass (identity + review fixes)
@@ -199,17 +199,59 @@ Owner-approved PLAN_READY remediation after Reviewer r1 **FAIL**. Preserved r1 P
 - Docs reconciled for r1 FAIL → r2 correction; `AGENTS.md` untouched; no commit/push; Phase 3 not started
 
 ## QTRS-P2-001/r3 (2026-12-01) — Final targeted remediation (RV-P2-002)
-Owner-approved PLAN_READY r3 after Reviewer r2 **FAIL** on RV-P2-002 (copied-identity bypass). Preserved r2 working tree and artifacts. Delivered code/docs for:
-- provisioning-owned `qtrs_isolation.disposable_marker` authorization (env identity alone is not write authorization)
-- reserved/`datistemplate` rejection; shared advisory lock for destructive suites / `migrate --test-db`
-- empty tracked `QTRS_TEST_DB_APPROVED_IDENTITY` default; proposed `scripts/provision-test-db.sql` (not executed)
-- non-mutating rejection evidence + r2-vulnerability reproduction (matching identity without marker fails closed on session open)
+Owner-approved PLAN_READY r3 after Reviewer r2 **FAIL** on RV-P2-002 (copied-identity bypass). Preserved r2 working tree and artifacts. Later Owner **APR-003** authorized one disposable Docker PG provision attempt + B1 live TCP `RemoteAddr` patch (exact two files). Independent Reviewer **CLEAR_FOR_TARGETED_DB_WRITING_TESTS** (C-W1..C-W4).
 
-**Blocked gate:** privileged provisioning not Owner-executed; independent safety clearance absent; DB-writing tests / curl write demo not run in r3.
+Developer delivered:
+- provisioning-owned `qtrs_isolation.disposable_marker` authorization (env identity alone is not write authorization)
+- B1 live TCP endpoint check; Fallbacks/TLS/unix DSN rejection; reserved/`datistemplate` rejection; shared advisory lock
+- APR-003 disposable stack `qtrs-pg-test-disposable` on `127.0.0.1:15432` (dev `:5433` / `qtrs_qtrs_pg_data` preserved)
+- serialized DB-writing Go integration (`-p 1`), `migrate --test-db`, curl News API auth/idempotency/quarantine/availability demos, migration checksum unchanged vs r2
+- current r3 evidence manifest (historical `86eb2f98…` preserved; does not claim Phase 2 OWNER_APPROVED/CLOSED)
+
+**Status (historical delivery):** Developer **IMPLEMENTATION_DONE** / `ready_for_review=true` for exact QTRS-P2-001/r3; current implementation manifest `8a14ea35…a1d7` preserved as accepted snapshot (does not cover post-acceptance documentation edits).
+
+## QTRS-P2-001/r3 Owner acceptance (APR-004 documentation closeout)
+- Chief Analyst **READY_FOR_OWNER** (scope hash `1782c3af…8a2e`)
+- Final Reviewer **PASS** (`ready_for_final=true`, `blocker_count=0`; report SHA-256 `42483e3d…94c7`) including independent Go **90 PASS ×2** / 0 FAIL / 0 SKIP + vet + pytest **24** + live HTTP
+- Owner selected APR-004 accept (`accept_apr004`) at **2026-12-01T07:32:21.843Z** (actor matched prior Owner); authorized documentation-only status closeout
+- Phase 2 recorded **DONE** / **OWNER_APPROVED** / **CLOSED** for QTRS-P2-001/r3
+- RV-P2-002 **HIGH RESOLVED**; RV-P2-001/003/004 remain RESOLVED without regression; L4 manifest gap **RESOLVED** for accepted implementation snapshot
+- Accepted limits retained: L1 extra DB `qtrs_test_prov` (inventoried); L2 `sslmode=disable`; L3 `127.0.0.1` path verified
+- Disposable stack lifecycle/cleanup and commit/push require **separate** Owner decisions (not authorized by APR-004)
 
 ## Remaining
-- Owner approval + execution of `scripts/provision-test-db.sql` (exact privileged commands)
-- Independent safety clearance, then DB-writing regression checks and Reviewer of QTRS-P2-001/r3
 - Deferred RV-P1-001, RV-P1-003, RV-P1-004, RV-P2-005, RV-P2-006 remain open per `docs/DEFERRED_FINDINGS.md`
-- RV-P1-004: next separately Owner-authorized commit (hash-based identity meanwhile)
-- Phase 3 remains unauthorized
+- RV-P1-004 / uncommitted r3 identity: next separately Owner-authorized commit (hash-based identity meanwhile)
+- Separate Owner decision for disposable test-instance lifecycle/cleanup
+- Phase 3 remains **NOT_STARTED** / **NOT_AUTHORIZED** (M2 spans Phase 2–3; Phase 2 closed does not complete all of M2)
+
+## APR-007 stage1 correction (no DB writes) — 2026-12-01T19:27:12Z
+- Bounded source corrections: serve-integrated dispatcher (default OFF), acceptance one-attempt consume fence, strict Discord ack/destination, wrapper 0600/owner hardening, private runtime drafts under ops/runtime-draft, slot payload_sha256 field.
+- Migration 0003 unchanged (808c33fd…). 0001/0002 and testdb guards unchanged.
+- DB migrate/integration/live Discord/service/workflow edits: NOT in this stage.
+
+## APR-011 stage1 source/test freeze — 2026-12-01T19:44:15Z
+- ClaimBatchAllowKey LIMIT $2 bind fix; concurrency_test adds Reviewer-vs-ingest and opposite-order multi-item cases.
+- No DB writes this stage; awaiting fresh PRE-WRITE then single serialized writing attempt.
+
+## APR-013 stage1 SOURCE/TEST/DRAFT prep — 2026-12-02
+- Slot flock+unique tmp+ULID-at-claim; spool same-hash Stage nondestructive; adapter ComputeEventID normalize; deliver `--replay` exact bytes; CLI `--env-file` 0600/owner/whitelist; `--token` rejected; review-revision RevisionRequest keys; acceptance canonical key + ClaimBatch/AllowKey exclude `discord_acceptance_test`.
+- Candidate workflow **v3 draft only** (producer preflight before Researcher); private config templates absolute placeholders only.
+- Non-DB targeted tests + vet; DB cases counted SKIP (not PASS). STOP before disposable DB / dual reproducible builds (next Owner/CA gates).
+- **BLOCKED evidence seal** (`evidence-freeze-20261202T062728Z` invalid self-index); **PD-1** first-failure STOP breach preserved (not waived). No APR-013 success.
+
+## APR-014 stage1 bounded correction — 2026-12-02
+- T1: unique invocation owner; refuse same-owner and expiry-only reclaim; cross-boundary single-flight; drain fence/lease.
+- T2: spool per-report flock on Stage/Transition.
+- T4: review-revision event_id + origin-only URL + 10s deadline + typed JSON.
+- T3/T5 tests + candidate **v4 DRAFT** (no apply). PD-2 new freeze (prior freezes immutable). No DB/dualbuild this release.
+- **STOP** first-failure: `TestSpoolStageVsTransitionAcceptedNoReset` (accepted→pending). No success freeze.
+
+## APR-015 stage1 terminal-fence correction — 2026-12-02
+- F1 Transition terminal/unknown refuse; F2 AcquireInFlight before POST (busy/accepted no POST); F3 mark-failed; F4 CLI `--owner auto` + v5 DRAFT. One-shot tests; non-self freeze; no DB/dualbuild.
+- APR-015 DB sequence **STOPPED** (C-W5 fixture/test gap) before go test; migrate applied_count=0 preserved.
+
+## APR-016 stage1 acceptance-test + audit correction — 2026-12-02
+- D-1: **OWNER_ACCEPTED_EVIDENCE_LIMITATION** (not recovered/RESOLVED). D-3: MarkFailed persists `failed_owner` + required evidence; CLI `--evidence` non-blank.
+- Acceptance fixtures → `CanonicalAcceptanceBudgetEventKey`; +4 guarded DB tests (canonical success, concurrent one-winner, noncanonical refusal, pending excluded from ClaimBatch+AllowKey).
+- Non-DB one-shot only this stage; DB SKIPs counted separately. STOP at IMPLEMENTATION_DONE_FOR_PREWRITE (no 15432/dualbuild).

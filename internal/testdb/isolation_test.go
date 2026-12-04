@@ -1,6 +1,9 @@
 package testdb
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 func TestProveMissingApprovalAndConfig(t *testing.T) {
 	cases := []Config{
@@ -114,5 +117,61 @@ func TestIsReservedDatabaseName(t *testing.T) {
 	}
 	if IsReservedDatabaseName("qtrs_test") {
 		t.Fatal("qtrs_test must not be reserved by name alone")
+	}
+}
+
+func TestParseDSNTargetRejectsFallbacksTLSAndUnix(t *testing.T) {
+	if _, err := ParseDSNTarget("postgres://qtrs:qtrs@127.0.0.1:15432/qtrs_test_disposable?sslmode=prefer"); err == nil {
+		t.Fatal("expected sslmode=prefer / fallback rejection")
+	}
+	if _, err := ParseDSNTarget("postgres://qtrs:qtrs@127.0.0.1:15432,127.0.0.1:15433/qtrs_test_disposable?sslmode=disable"); err == nil {
+		t.Fatal("expected multi-host fallback rejection")
+	}
+	if _, err := ParseDSNTarget("postgres://qtrs:qtrs@/qtrs_test_disposable?host=/tmp&sslmode=disable"); err == nil {
+		t.Fatal("expected unix-socket host rejection")
+	}
+	got, err := ParseDSNTarget("postgres://qtrs_test_runner:x@127.0.0.1:15432/qtrs_test_disposable?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Host != "127.0.0.1" || got.Port != "15432" || got.Database != "qtrs_test_disposable" || got.User != "qtrs_test_runner" {
+		t.Fatalf("unexpected parse: %+v", got)
+	}
+}
+
+func TestProveNonMutatingRejectsFallbackDSN(t *testing.T) {
+	err := ProveNonMutating(Config{
+		DatabaseURL:      "postgres://qtrs:qtrs@127.0.0.1:5433/qtrs_dev?sslmode=disable",
+		TestDatabaseURL:  "postgres://qtrs:qtrs@127.0.0.1:15432/qtrs_test_disposable?sslmode=prefer",
+		ApprovedIdentity: "127.0.0.1:15432/qtrs_test_disposable/qtrs_test_runner",
+	})
+	if err == nil {
+		t.Fatal("expected fallback/prefer rejection")
+	}
+}
+
+type fakeAddr struct {
+	network string
+	addr    string
+}
+
+func (f fakeAddr) Network() string { return f.network }
+func (f fakeAddr) String() string  { return f.addr }
+
+func TestAssertTCPRemoteAddrMatchAndReject(t *testing.T) {
+	approved := Identity{Host: "127.0.0.1", Port: "15432", Database: "qtrs_test_disposable", User: "qtrs_test_runner"}
+	ok := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 15432}
+	if err := assertTCPRemoteAddr(ok, approved); err != nil {
+		t.Fatalf("expected match: %v", err)
+	}
+	mismatch := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 5433}
+	if err := assertTCPRemoteAddr(mismatch, approved); err == nil {
+		t.Fatal("expected endpoint mismatch rejection")
+	}
+	if err := assertTCPRemoteAddr(nil, approved); err == nil {
+		t.Fatal("expected nil addr rejection")
+	}
+	if err := assertTCPRemoteAddr(fakeAddr{network: "unix", addr: "@"}, approved); err == nil {
+		t.Fatal("expected non-TCP rejection")
 	}
 }

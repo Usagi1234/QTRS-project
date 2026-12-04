@@ -1,21 +1,35 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"qtrs/internal/config"
+	"qtrs/internal/delivery"
 	"qtrs/internal/httpserver"
 	"qtrs/internal/intel"
 	"qtrs/internal/logging"
+	"qtrs/internal/notification"
 	"qtrs/internal/scheduler"
 	"qtrs/internal/storage"
 	"qtrs/internal/testdb"
@@ -27,19 +41,49 @@ func main() {
 		os.Exit(2)
 	}
 
+	args := os.Args[2:]
+	if envFile, rest, err := extractEnvFile(args); err != nil {
+		fatal(err)
+	} else if envFile != "" {
+		if err := loadEnvFile(envFile); err != nil {
+			fatal(err)
+		}
+		args = rest
+	}
+
 	switch os.Args[1] {
 	case "version":
-		fmt.Println("qtrs phase1")
+		fmt.Println("qtrs phase3")
 	case "migrate":
-		if err := runMigrate(os.Args[2:]); err != nil {
+		if err := runMigrate(args); err != nil {
 			fatal(err)
 		}
 	case "worker":
-		if err := runWorker(os.Args[2:]); err != nil {
+		if err := runWorker(args); err != nil {
 			fatal(err)
 		}
 	case "serve":
 		if err := runServe(); err != nil {
+			fatal(err)
+		}
+	case "deliver":
+		if err := runDeliver(args); err != nil {
+			fatal(err)
+		}
+	case "slot":
+		if err := runSlot(args); err != nil {
+			fatal(err)
+		}
+	case "review-revision":
+		if err := runReviewRevision(args); err != nil {
+			fatal(err)
+		}
+	case "notify-dispatch":
+		if err := runNotifyDispatch(args); err != nil {
+			fatal(err)
+		}
+	case "notify-acceptance-send":
+		if err := runNotifyAcceptanceSend(args); err != nil {
 			fatal(err)
 		}
 	case "doctor":
@@ -62,15 +106,29 @@ Usage:
   qtrs doctor
   qtrs migrate [--test-db]
   qtrs serve
-  qtrs worker --mode research
+  qtrs worker --mode research|notify
+  qtrs deliver --upstream <file> --report-id <id> [--spool-dir DIR] [--base-url URL] [--dry-stage] [--expect-sha256 HEX]
+  qtrs deliver --replay --report-id <id> [--spool-dir DIR] [--base-url URL]
+  qtrs slot claim|show|mark-staged|begin-drain|mark-done|mark-gap|mark-failed [flags]
+      (--owner auto|unique-id; --at/--boundary-utc; collection vs drain fence from JSON)
+  qtrs review-revision --event-id <v1:sha256:...> --status <status> [flags]
+  qtrs notify-dispatch [--once]
+  qtrs notify-acceptance-send --event-key <canonical> [--insert-fixed]
+
+Common:
+  --env-file <path>   load KEY=VALUE (mode 0600, owner=uid, whitelist; no source/eval). --token is rejected.
 
 Environment:
   QTRS_CONFIG, QTRS_ASSETS_CONFIG, DATABASE_URL, TEST_DATABASE_URL, LIVE_TRADING_ENABLED, LOG_LEVEL
   HTTP_ADDR, HTTP_READ_TIMEOUT, HTTP_WRITE_TIMEOUT, HTTP_IDLE_TIMEOUT, HTTP_SHUTDOWN_TIMEOUT
   HTTP_MAX_BODY_BYTES, READY_CHECK_TIMEOUT, QTRS_MIGRATIONS_DIR
   QTRS_AUTH_CREDENTIALS (agent_id:role:token;... — required for serve intel routes)
+  QTRS_NOTIFICATION_OUTBOX_ENABLED, QTRS_NOTIFICATION_DISPATCH_ENABLED, DISCORD_WEBHOOK_URL
+  QTRS_NOTIFICATION_DISPATCH_ALLOW_EVENT_KEY, QTRS_DISCORD_EXPECTED_CHANNEL_ID
+  QTRS_DELIVERY_BASE_URL, QTRS_DELIVERY_TOKEN, QTRS_SPOOL_DIR, QTRS_SLOT_LEDGER_DIR
+  QTRS_REVIEWER_BASE_URL, QTRS_REVIEWER_TOKEN
 
-Note: the Go process does not load .env automatically. Export variables before running.
+Dispatch defaults OFF. Acceptance send is one-attempt (canonical budget key) and separate from news dispatch.
 `)
 }
 
@@ -352,7 +410,11 @@ func runServe() error {
 	}
 
 	auth := intel.NewAuthenticator(cfg.AuthCredentials)
-	repo := &intel.Repository{Pool: pool, Assets: cfg.AssetRegistry}
+	outbox := &notification.Outbox{
+		Pool:    pool,
+		Enabled: cfg.NotificationOutboxEnabled,
+	}
+	repo := &intel.Repository{Pool: pool, Assets: cfg.AssetRegistry, Outbox: outbox}
 
 	srv := httpserver.New(httpserver.Options{
 		Addr:            cfg.HTTPAddr,
@@ -374,6 +436,7 @@ func runServe() error {
 		logger.Info("http listening",
 			"addr", cfg.HTTPAddr,
 			"shutdown_timeout", cfg.HTTPShutdownTimeout.String(),
+			"notification_dispatch_enabled", cfg.NotificationDispatchEnabled,
 		)
 		err := srv.ListenAndServe()
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -382,6 +445,36 @@ func runServe() error {
 		}
 		errCh <- nil
 	}()
+
+	// Serve-integrated dispatcher lifecycle; remains disabled unless explicitly enabled.
+	if cfg.NotificationDispatchEnabled {
+		var transport notification.Transport = &notification.FakeTransport{}
+		if strings.TrimSpace(cfg.DiscordWebhookURL) != "" {
+			transport = &notification.HTTPDiscordTransport{
+				WebhookURL:        cfg.DiscordWebhookURL,
+				Wait:              true,
+				ExpectedChannelID: cfg.DiscordExpectedChannelID,
+			}
+			logger.Info("serve dispatcher using HTTP Discord transport")
+		} else {
+			logger.Info("serve dispatcher using fake Discord transport")
+		}
+		d := &notification.Dispatcher{
+			Outbox: &notification.Outbox{
+				Pool:        pool,
+				Enabled:     true,
+				MaxAttempts: notification.DefaultMaxAttempts,
+			},
+			Transport:     transport,
+			Owner:         "qtrs-serve-notify",
+			BatchSize:     1,
+			Enabled:       true,
+			AllowEventKey: cfg.NotificationDispatchAllowEventKey,
+		}
+		go func() {
+			_ = d.RunLoop(ctx, 5*time.Second)
+		}()
+	}
 
 	select {
 	case <-ctx.Done():
@@ -433,6 +526,13 @@ func runWorker(args []string) error {
 		return err
 	}
 
+	if mode == "notify" {
+		if !cfg.NotificationDispatchEnabled {
+			return fmt.Errorf("notification dispatch disabled (set QTRS_NOTIFICATION_DISPATCH_ENABLED=true after Owner approval)")
+		}
+		return runNotifyWorker(ctx, cfg, pool, logger)
+	}
+
 	w := &scheduler.Worker{
 		Pool:   pool,
 		Logger: logger,
@@ -440,4 +540,894 @@ func runWorker(args []string) error {
 		Mode:   mode,
 	}
 	return w.Run(ctx)
+}
+
+func runNotifyWorker(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger) error {
+	var transport notification.Transport = &notification.FakeTransport{}
+	if strings.TrimSpace(cfg.DiscordWebhookURL) != "" {
+		transport = &notification.HTTPDiscordTransport{
+			WebhookURL:        cfg.DiscordWebhookURL,
+			Wait:              true,
+			ExpectedChannelID: cfg.DiscordExpectedChannelID,
+		}
+		logger.Info("notify worker using HTTP Discord transport")
+	} else {
+		logger.Info("notify worker using fake Discord transport")
+	}
+	d := &notification.Dispatcher{
+		Outbox: &notification.Outbox{
+			Pool:        pool,
+			Enabled:     true,
+			MaxAttempts: notification.DefaultMaxAttempts,
+		},
+		Transport:     transport,
+		Owner:         "qtrs-worker-notify",
+		BatchSize:     1,
+		Enabled:       true,
+		AllowEventKey: cfg.NotificationDispatchAllowEventKey,
+	}
+	return d.RunLoop(ctx, 5*time.Second)
+}
+
+func runNotifyDispatch(args []string) error {
+	once := false
+	for _, a := range args {
+		if a == "--once" {
+			once = true
+		}
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if !cfg.NotificationDispatchEnabled {
+		return fmt.Errorf("notification dispatch disabled (set QTRS_NOTIFICATION_DISPATCH_ENABLED=true after Owner approval)")
+	}
+	if err := cfg.RequireDatabaseURL(); err != nil {
+		return err
+	}
+	logger := logging.New(cfg.LogLevel)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	pool, err := storage.OpenPool(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := storage.CheckUTCSession(ctx, pool); err != nil {
+		return err
+	}
+
+	var transport notification.Transport = &notification.FakeTransport{}
+	if strings.TrimSpace(cfg.DiscordWebhookURL) != "" {
+		transport = &notification.HTTPDiscordTransport{
+			WebhookURL:        cfg.DiscordWebhookURL,
+			Wait:              true,
+			ExpectedChannelID: cfg.DiscordExpectedChannelID,
+		}
+		logger.Info("notify-dispatch using HTTP Discord transport")
+	} else {
+		logger.Info("notify-dispatch using fake Discord transport")
+	}
+	d := &notification.Dispatcher{
+		Outbox: &notification.Outbox{
+			Pool:        pool,
+			Enabled:     true,
+			MaxAttempts: notification.DefaultMaxAttempts,
+		},
+		Transport:     transport,
+		Owner:         "qtrs-notify-dispatch",
+		BatchSize:     1,
+		Enabled:       true,
+		AllowEventKey: cfg.NotificationDispatchAllowEventKey,
+	}
+	if once {
+		n, err := d.RunOnce(ctx)
+		logger.Info("notify-dispatch once", "claimed", n)
+		return err
+	}
+	return d.RunLoop(ctx, 5*time.Second)
+}
+
+func runNotifyAcceptanceSend(args []string) error {
+	eventKey := ""
+	insertFixed := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--event-key":
+			if i+1 < len(args) {
+				eventKey = args[i+1]
+				i++
+			}
+		case "--insert-fixed":
+			insertFixed = true
+		}
+	}
+	if strings.TrimSpace(eventKey) == "" {
+		return fmt.Errorf("--event-key required")
+	}
+	if eventKey != notification.CanonicalAcceptanceBudgetEventKey {
+		return fmt.Errorf("event_key must be canonical budget key %s", notification.CanonicalAcceptanceBudgetEventKey)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if err := cfg.RequireDatabaseURL(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.DiscordExpectedChannelID) == "" {
+		return fmt.Errorf("QTRS_DISCORD_EXPECTED_CHANNEL_ID required for acceptance send")
+	}
+	if strings.TrimSpace(cfg.DiscordWebhookURL) == "" {
+		return fmt.Errorf("DISCORD_WEBHOOK_URL required for acceptance send")
+	}
+	logger := logging.New(cfg.LogLevel)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	pool, err := storage.OpenPool(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := storage.CheckUTCSession(ctx, pool); err != nil {
+		return err
+	}
+	outbox := &notification.Outbox{Pool: pool, Enabled: true}
+	if insertFixed {
+		payload, err := notification.AcceptancePayload()
+		if err != nil {
+			return err
+		}
+		if err := outbox.InsertAcceptancePending(ctx, eventKey, payload); err != nil {
+			return err
+		}
+		logger.Info("acceptance row inserted", "event_key", eventKey, "channel", notification.ChannelDiscordAcceptance)
+	}
+	transport := &notification.HTTPDiscordTransport{
+		WebhookURL:        cfg.DiscordWebhookURL,
+		Wait:              true,
+		ExpectedChannelID: cfg.DiscordExpectedChannelID,
+	}
+	outcome, err := notification.RunAcceptanceSend(ctx, outbox, transport, eventKey)
+	logger.Info("notify-acceptance-send", "outcome", outcome)
+	return err
+}
+
+func runDeliver(args []string) (err error) {
+	var captured strings.Builder
+	defer func() {
+		rc := 0
+		stderr := ""
+		if err != nil {
+			rc = 1
+			stderr = err.Error()
+		}
+		appendSanitizedExecLog("deliver", append([]string{"deliver"}, args...), rc, captured.String(), stderr)
+	}()
+	upstream := ""
+	spoolDir := ""
+	baseURL := ""
+	reportID := ""
+	expectSHA := ""
+	replay := false
+	dryStage := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--upstream":
+			if i+1 < len(args) {
+				upstream = args[i+1]
+				i++
+			}
+		case "--spool-dir":
+			if i+1 < len(args) {
+				spoolDir = args[i+1]
+				i++
+			}
+		case "--base-url":
+			if i+1 < len(args) {
+				baseURL = args[i+1]
+				i++
+			}
+		case "--report-id":
+			if i+1 < len(args) {
+				reportID = args[i+1]
+				i++
+			}
+		case "--expect-sha256":
+			if i+1 < len(args) {
+				expectSHA = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--replay":
+			replay = true
+		case "--dry-stage":
+			dryStage = true
+		case "--token":
+			return fmt.Errorf("--token rejected: use --env-file / QTRS_DELIVERY_TOKEN only")
+		}
+	}
+	if replay && upstream != "" {
+		return fmt.Errorf("--replay and --upstream are mutually exclusive")
+	}
+	if !replay && upstream == "" {
+		return fmt.Errorf("--upstream or --replay required")
+	}
+	if strings.TrimSpace(reportID) == "" {
+		return fmt.Errorf("--report-id required (slot-frozen ULID; no allocation)")
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if spoolDir == "" {
+		spoolDir = cfg.SpoolDir
+	}
+	if spoolDir == "" {
+		return fmt.Errorf("--spool-dir or QTRS_SPOOL_DIR required")
+	}
+	if baseURL == "" {
+		baseURL = cfg.DeliveryBaseURL
+	}
+	token := cfg.DeliveryToken
+	spool := &delivery.Spool{Dir: spoolDir}
+
+	if replay {
+		rec, err := spool.Load(reportID)
+		if err != nil {
+			return err
+		}
+		client := &delivery.Client{Cfg: delivery.DeliveryConfig{BaseURL: baseURL, Token: token}}
+		out, err := client.DeliverWithRetry(context.Background(), spool, rec.ReportID)
+		if err != nil {
+			return err
+		}
+		line := fmt.Sprintf("delivery kind=%s status=%d report_id=%s sha256=%s\n", out.Kind, out.Status, rec.ReportID, rec.PayloadSHA256)
+		captured.WriteString(line)
+		fmt.Print(line)
+		return nil
+	}
+
+	raw, err := delivery.ReadUpstreamFile(upstream)
+	if err != nil {
+		return err
+	}
+	if expectSHA != "" {
+		sum := sha256.Sum256(raw)
+		got := hex.EncodeToString(sum[:])
+		if got != expectSHA {
+			return fmt.Errorf("fixture expect-sha256 mismatch: want=%s got=%s (refuse before Stage)", expectSHA, got)
+		}
+	}
+	assets := cfg.AssetRegistry
+	if assets == nil {
+		assets, err = delivery.LoadAssetsRegistry(cfg.AssetsPath)
+		if err != nil {
+			return err
+		}
+	}
+	// Inject frozen report_id; never allocate a new ULID.
+	built, err := delivery.BuildCanonicalReport(raw, assets, false)
+	if err != nil {
+		return err
+	}
+	if built.Status == "quarantined_local" {
+		return fmt.Errorf("local quarantine: %s", built.Reason)
+	}
+	if built.ReportID == "" {
+		// Force report_id into payload when upstream omitted it.
+		forced, err := forceReportID(raw, reportID, assets)
+		if err != nil {
+			return err
+		}
+		built = forced
+	}
+	if built.ReportID != reportID {
+		return fmt.Errorf("report_id mismatch: flag=%s payload=%s", reportID, built.ReportID)
+	}
+	rec, err := spool.Stage(built.ReportID, built.Payload)
+	if err != nil {
+		return err
+	}
+	line := fmt.Sprintf("staged report_id=%s sha256=%s state=%s status=%s\n", rec.ReportID, rec.PayloadSHA256, rec.State, built.Status)
+	captured.WriteString(line)
+	fmt.Print(line)
+	if dryStage {
+		return nil
+	}
+	client := &delivery.Client{Cfg: delivery.DeliveryConfig{BaseURL: baseURL, Token: token}}
+	out, err := client.DeliverWithRetry(context.Background(), spool, built.ReportID)
+	if err != nil {
+		return err
+	}
+	line = fmt.Sprintf("delivery kind=%s status=%d\n", out.Kind, out.Status)
+	captured.WriteString(line)
+	fmt.Print(line)
+	return nil
+}
+
+func forceReportID(upstream []byte, reportID string, assets *config.AssetRegistry) (*delivery.AdapterResult, error) {
+	var loose map[string]any
+	if err := json.Unmarshal(upstream, &loose); err != nil {
+		return nil, err
+	}
+	loose["report_id"] = reportID
+	raw, err := json.Marshal(loose)
+	if err != nil {
+		return nil, err
+	}
+	return delivery.BuildCanonicalReport(raw, assets, false)
+}
+
+func extractEnvFile(args []string) (string, []string, error) {
+	out := make([]string, 0, len(args))
+	envFile := ""
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--env-file" {
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("--env-file requires a path")
+			}
+			if envFile != "" {
+				return "", nil, fmt.Errorf("duplicate --env-file")
+			}
+			envFile = args[i+1]
+			i++
+			continue
+		}
+		out = append(out, args[i])
+	}
+	return envFile, out, nil
+}
+
+func envFileAllowedKey(k string) bool {
+	switch k {
+	case "APP_ENV", "LOG_LEVEL", "DATABASE_URL", "HTTP_ADDR", "HTTP_READ_TIMEOUT", "HTTP_WRITE_TIMEOUT",
+		"HTTP_IDLE_TIMEOUT", "HTTP_SHUTDOWN_TIMEOUT", "HTTP_MAX_BODY_BYTES", "READY_CHECK_TIMEOUT",
+		"QTRS_CONFIG", "QTRS_ASSETS_CONFIG", "QTRS_MIGRATIONS_DIR", "QTRS_AUTH_CREDENTIALS",
+		"QTRS_NOTIFICATION_OUTBOX_ENABLED", "QTRS_NOTIFICATION_DISPATCH_ENABLED",
+		"QTRS_NOTIFICATION_DISPATCH_ALLOW_EVENT_KEY", "QTRS_DISCORD_EXPECTED_CHANNEL_ID",
+		"DISCORD_WEBHOOK_URL", "LIVE_TRADING_ENABLED", "QTRS_SPOOL_DIR", "QTRS_DELIVERY_BASE_URL",
+		"QTRS_DELIVERY_TOKEN", "QTRS_SLOT_LEDGER_DIR", "QTRS_REVIEWER_BASE_URL", "QTRS_REVIEWER_TOKEN",
+		"TEST_DATABASE_URL", "QTRS_TEST_DB_APPROVED_IDENTITY":
+		return true
+	default:
+		return false
+	}
+}
+
+func loadEnvFile(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("env-file must not be a symlink")
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("env-file must be a regular file")
+	}
+	if st.Mode().Perm() != 0o600 {
+		return fmt.Errorf("env-file mode must be 0600")
+	}
+	if int(st.Sys().(*syscall.Stat_t).Uid) != os.Getuid() {
+		return fmt.Errorf("env-file owner mismatch")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "#") {
+			continue
+		}
+		if !strings.Contains(trim, "=") {
+			return fmt.Errorf("malformed env line")
+		}
+		key, val, _ := strings.Cut(trim, "=")
+		key = strings.TrimSpace(key)
+		if key == "" || strings.ContainsAny(key, " \t") {
+			return fmt.Errorf("malformed env key")
+		}
+		if !envFileAllowedKey(key) {
+			return fmt.Errorf("env key not whitelisted")
+		}
+		if strings.ContainsAny(val, "\n`") || strings.Contains(val, "$(") {
+			return fmt.Errorf("env value rejected")
+		}
+		if err := os.Setenv(key, val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runSlot(args []string) (err error) {
+	var captured strings.Builder
+	defer func() {
+		rc := 0
+		stderr := ""
+		if err != nil {
+			rc = 1
+			stderr = err.Error()
+		}
+		sub := "slot"
+		if len(args) > 0 {
+			sub = "slot " + args[0]
+		}
+		appendSanitizedExecLog(sub, append([]string{"slot"}, args...), rc, captured.String(), stderr)
+	}()
+	if len(args) < 1 {
+		return fmt.Errorf("slot subcommand required")
+	}
+	sub := args[0]
+	flags := args[1:]
+	ledgerDir := ""
+	workflowID := ""
+	asset := ""
+	at := ""
+	owner := ""
+	reportID := ""
+	payloadSHA := ""
+	reason := ""
+	evidence := ""
+	var fence int64
+	haveFence := false
+	lease := time.Minute
+	for i := 0; i < len(flags); i++ {
+		switch flags[i] {
+		case "--ledger-dir":
+			i++; ledgerDir = flags[i]
+		case "--workflow-id":
+			i++; workflowID = flags[i]
+		case "--asset":
+			i++; asset = flags[i]
+		case "--at", "--boundary-utc":
+			i++; at = flags[i]
+		case "--owner":
+			i++; owner = flags[i]
+		case "--fence":
+			i++
+			v, err := strconv.ParseInt(flags[i], 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid --fence")
+			}
+			fence = v
+			haveFence = true
+		case "--report-id":
+			i++; reportID = flags[i]
+		case "--payload-sha256":
+			i++; payloadSHA = flags[i]
+		case "--reason":
+			i++; reason = flags[i]
+		case "--evidence":
+			i++; evidence = flags[i]
+		case "--lease":
+			i++
+			d, err := time.ParseDuration(flags[i])
+			if err != nil {
+				return fmt.Errorf("invalid --lease")
+			}
+			lease = d
+		default:
+			return fmt.Errorf("unknown slot flag %s", flags[i])
+		}
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if ledgerDir == "" {
+		ledgerDir = cfg.SlotLedgerDir
+	}
+	if ledgerDir == "" {
+		return fmt.Errorf("--ledger-dir or QTRS_SLOT_LEDGER_DIR required")
+	}
+	if workflowID == "" || asset == "" {
+		return fmt.Errorf("--workflow-id and --asset required")
+	}
+	var boundary time.Time
+	switch sub {
+	case "claim":
+		if at == "" {
+			boundary, err = delivery.BangkokSlotBoundary(time.Now().UTC())
+		} else {
+			t, e := time.Parse(time.RFC3339, at)
+			if e != nil {
+				return fmt.Errorf("--at must be RFC3339: %w", e)
+			}
+			boundary, err = delivery.BangkokSlotBoundary(t)
+		}
+	default:
+		if at == "" {
+			return fmt.Errorf("--at (claim boundary_utc) required")
+		}
+		boundary, err = time.Parse(time.RFC3339, at)
+		if err != nil {
+			return fmt.Errorf("--at must be RFC3339 UTC boundary: %w", err)
+		}
+		boundary = boundary.UTC()
+	}
+	if err != nil {
+		return err
+	}
+	key := delivery.SlotKey{WorkflowID: workflowID, Asset: asset, BoundaryUTC: boundary}
+	ledger := &delivery.SlotLedger{Dir: ledgerDir}
+	switch sub {
+	case "claim":
+		if owner == "" {
+			return fmt.Errorf("--owner required (use auto for unique invocation nonce)")
+		}
+		if owner == "auto" {
+			id, err := delivery.NewULID()
+			if err != nil {
+				return err
+			}
+			owner = "inv-" + id
+		}
+		rec, err := ledger.Claim(key, owner, lease)
+		if err != nil {
+			return err
+		}
+		return printSlotJSON(rec)
+	case "show":
+		rec, err := ledger.Load(key)
+		if err != nil {
+			return err
+		}
+		return printSlotJSON(rec)
+	case "mark-staged":
+		if owner == "" || !haveFence || reportID == "" {
+			return fmt.Errorf("--owner --fence --report-id required (collection fence)")
+		}
+		payloadSHA = strings.TrimSpace(payloadSHA)
+		if payloadSHA == "" {
+			return fmt.Errorf("--payload-sha256 required (non-empty; must match spool Stage pending)")
+		}
+		spoolDir := cfg.SpoolDir
+		if spoolDir == "" {
+			return fmt.Errorf("QTRS_SPOOL_DIR required for mark-staged spool binding")
+		}
+		spool := &delivery.Spool{Dir: spoolDir}
+		srec, err := spool.Load(reportID)
+		if err != nil {
+			return fmt.Errorf("mark-staged spool missing for report_id=%s: %w", reportID, err)
+		}
+		if srec.State != delivery.SpoolPending {
+			return fmt.Errorf("mark-staged spool state %s not pending", srec.State)
+		}
+		if strings.TrimSpace(srec.PayloadSHA256) != payloadSHA {
+			return fmt.Errorf("mark-staged spool sha mismatch: flag=%s spool=%s", payloadSHA, srec.PayloadSHA256)
+		}
+		if err := ledger.MarkStagedPayload(key, owner, fence, reportID, payloadSHA); err != nil {
+			return err
+		}
+		rec, err := ledger.Load(key)
+		if err != nil {
+			return err
+		}
+		return printSlotJSONCaptured(&captured, rec)
+	case "begin-drain":
+		if owner == "" {
+			return fmt.Errorf("--owner required")
+		}
+		pre, err := ledger.Load(key)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(pre.PayloadSHA256) == "" {
+			return fmt.Errorf("begin-drain refused: missing payload_sha256 binding")
+		}
+		spoolDir := cfg.SpoolDir
+		if spoolDir == "" {
+			return fmt.Errorf("QTRS_SPOOL_DIR required for begin-drain spool binding")
+		}
+		spool := &delivery.Spool{Dir: spoolDir}
+		srec, err := spool.Load(pre.ReportID)
+		if err != nil {
+			return fmt.Errorf("begin-drain spool missing for report_id=%s: %w", pre.ReportID, err)
+		}
+		if strings.TrimSpace(srec.PayloadSHA256) != strings.TrimSpace(pre.PayloadSHA256) {
+			return fmt.Errorf("begin-drain spool sha mismatch: slot=%s spool=%s", pre.PayloadSHA256, srec.PayloadSHA256)
+		}
+		rec, err := ledger.BeginDrain(key, owner)
+		if err != nil {
+			return err
+		}
+		// Returned fence_token is the drain fence (distinct from collection fence).
+		return printSlotJSONCaptured(&captured, rec)
+	case "mark-done":
+		if owner == "" || !haveFence {
+			return fmt.Errorf("--owner --fence required (drain fence from begin-drain)")
+		}
+		if err := ledger.MarkDone(key, owner, fence); err != nil {
+			return err
+		}
+		rec, err := ledger.Load(key)
+		if err != nil {
+			return err
+		}
+		return printSlotJSON(rec)
+	case "mark-failed":
+		if owner == "" || !haveFence || reason == "" {
+			return fmt.Errorf("--owner --fence --reason required (verified stopped collection only)")
+		}
+		if strings.TrimSpace(evidence) == "" {
+			return fmt.Errorf("--evidence required (non-blank)")
+		}
+		if err := ledger.MarkFailed(key, owner, fence, reason, evidence); err != nil {
+			return err
+		}
+		rec, err := ledger.Load(key)
+		if err != nil {
+			return err
+		}
+		return printSlotJSONCaptured(&captured, rec)
+	case "mark-gap":
+		if err := ledger.MarkGap(key); err != nil {
+			return err
+		}
+		rec, err := ledger.Load(key)
+		if err != nil {
+			return err
+		}
+		return printSlotJSON(rec)
+	default:
+		return fmt.Errorf("unknown slot subcommand %s", sub)
+	}
+}
+
+func printSlotJSON(rec *delivery.SlotRecord) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(rec)
+}
+
+var eventIDPattern = regexp.MustCompile(`^v1:sha256:[0-9a-f]{64}$`)
+
+func printRevisionResult(ok bool, failureClass string, results any, errMsg string) {
+	out := map[string]any{
+		"revision_ok": ok,
+	}
+	if results != nil {
+		out["results_json"] = results
+	}
+	if failureClass != "" {
+		out["failure_class"] = failureClass
+	}
+	if errMsg != "" {
+		out["error"] = redactRevisionError(errMsg)
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(out)
+}
+
+func redactRevisionError(s string) string {
+	s = notification.RedactSecrets(s)
+	// Never echo bearer material if a caller somehow included it.
+	s = regexp.MustCompile(`(?i)Bearer\s+\S+`).ReplaceAllString(s, "Bearer [REDACTED]")
+	return s
+}
+
+// validateReviewerOrigin requires scheme+host only (optional port); no userinfo/path/query/fragment.
+func validateReviewerOrigin(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("QTRS_REVIEWER_BASE_URL required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid reviewer base URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("reviewer base URL scheme must be http or https")
+	}
+	if u.Host == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("reviewer base URL must be origin-only")
+	}
+	path := u.EscapedPath()
+	if path != "" && path != "/" {
+		return "", fmt.Errorf("reviewer base URL must be origin-only (no path)")
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+func runReviewRevision(args []string) error {
+	eventID := ""
+	status := ""
+	qualifier := ""
+	haveQual := false
+	featureReady := false
+	haveFR := false
+	reviewedAt := ""
+	clusterID := ""
+	haveCluster := false
+	backfill := false
+	haveBackfill := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--event-id":
+			i++; eventID = args[i]
+		case "--status":
+			i++; status = args[i]
+		case "--qualifier":
+			i++; qualifier = args[i]; haveQual = true
+		case "--feature-ready":
+			i++
+			v, err := strconv.ParseBool(args[i])
+			if err != nil {
+				printRevisionResult(false, "invalid_flag", nil, "invalid --feature-ready")
+				return fmt.Errorf("invalid --feature-ready")
+			}
+			featureReady = v
+			haveFR = true
+		case "--reviewed-at":
+			i++; reviewedAt = args[i]
+		case "--event-cluster-id":
+			i++; clusterID = args[i]; haveCluster = true
+		case "--backfill-excluded":
+			i++
+			v, err := strconv.ParseBool(args[i])
+			if err != nil {
+				printRevisionResult(false, "invalid_flag", nil, "invalid --backfill-excluded")
+				return fmt.Errorf("invalid --backfill-excluded")
+			}
+			backfill = v
+			haveBackfill = true
+		case "--token":
+			printRevisionResult(false, "token_rejected", nil, "--token rejected")
+			return fmt.Errorf("--token rejected: use --env-file / QTRS_REVIEWER_TOKEN only")
+		default:
+			printRevisionResult(false, "unknown_flag", nil, args[i])
+			return fmt.Errorf("unknown review-revision flag %s", args[i])
+		}
+	}
+	if eventID == "" || status == "" || !haveFR {
+		printRevisionResult(false, "missing_required", nil, "--event-id --status --feature-ready required")
+		return fmt.Errorf("--event-id --status --feature-ready required")
+	}
+	if !eventIDPattern.MatchString(eventID) {
+		printRevisionResult(false, "invalid_event_id", nil, "event_id must match v1:sha256:<64 lowercase hex>")
+		return fmt.Errorf("invalid event_id")
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		printRevisionResult(false, "config_error", nil, err.Error())
+		return err
+	}
+	if strings.TrimSpace(cfg.ReviewerToken) == "" {
+		printRevisionResult(false, "missing_token", nil, "QTRS_REVIEWER_TOKEN required")
+		return fmt.Errorf("QTRS_REVIEWER_TOKEN required")
+	}
+	origin, err := validateReviewerOrigin(cfg.ReviewerBaseURL)
+	if err != nil {
+		printRevisionResult(false, "invalid_base_url", nil, err.Error())
+		return err
+	}
+	revURL := origin + "/v1/intel/items/" + url.PathEscape(eventID) + "/revisions"
+	body := map[string]any{
+		"verification_status": status,
+		"feature_ready":       featureReady,
+	}
+	if haveQual {
+		body["verification_qualifier"] = qualifier
+	}
+	if reviewedAt != "" {
+		body["reviewed_at"] = reviewedAt
+	} else {
+		body["reviewed_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	if haveCluster {
+		body["event_cluster_id"] = clusterID
+	}
+	if haveBackfill {
+		body["backfill_excluded"] = backfill
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		printRevisionResult(false, "encode_error", nil, "body encode failed")
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, revURL, bytes.NewReader(raw))
+	if err != nil {
+		printRevisionResult(false, "request_error", nil, "request build failed")
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+cfg.ReviewerToken)
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		class := "transport_error"
+		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "deadline exceeded") || strings.Contains(err.Error(), "Client.Timeout") {
+			class = "timeout"
+		}
+		printRevisionResult(false, class, nil, err.Error())
+		return err
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	result := []map[string]any{{
+		"event_id":    eventID,
+		"http_status": resp.StatusCode,
+	}}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		printRevisionResult(false, "http_error", result, fmt.Sprintf("status=%d", resp.StatusCode))
+		return fmt.Errorf("review-revision failed: status=%d", resp.StatusCode)
+	}
+	_ = respBody
+	printRevisionResult(true, "", result, "")
+	return nil
+}
+
+
+func printSlotJSONCaptured(captured *strings.Builder, rec *delivery.SlotRecord) error {
+	b, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	if captured != nil {
+		captured.Write(b)
+	}
+	_, err = os.Stdout.Write(b)
+	return err
+}
+
+// appendSanitizedExecLog best-effort evidence (NOT a hard gate).
+// Path: <parent(QTRS_SPOOL_DIR)>/logs/qtrs-exec.jsonl mode 0600.
+ // Fields: ts, verb, argv (--env-file value redacted "***"), rc, stdout, stderr (truncated).
+ // Never logs tokens/DSNs/env-file contents/payload bodies.
+ // Attempts Sync after write; I/O errors ignored and must not change command rc/err.
+ // Scope: deliver and slot subcommands only (not migrate/serve/worker/notify).
+func appendSanitizedExecLog(verb string, argv []string, rc int, stdout, stderr string) {
+	cfg, err := loadConfig()
+	if err != nil || cfg.SpoolDir == "" {
+		return
+	}
+	dir := filepath.Join(filepath.Dir(cfg.SpoolDir), "logs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	safe := make([]string, 0, len(argv))
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--env-file" && i+1 < len(argv) {
+			safe = append(safe, a, "***")
+			i++
+			continue
+		}
+		safe = append(safe, a)
+	}
+	trunc := func(s string) string {
+		if len(s) > 400 {
+			return s[:400] + "…(cut)"
+		}
+		return s
+	}
+	line, err := json.Marshal(map[string]any{
+		"ts":     time.Now().UTC().Format(time.RFC3339Nano),
+		"verb":   verb,
+		"argv":   safe,
+		"rc":     rc,
+		"stdout": trunc(stdout),
+		"stderr": trunc(stderr),
+	})
+	if err != nil {
+		return
+	}
+	path := filepath.Join(dir, "qtrs-exec.jsonl")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		_ = f.Close()
+		return
+	}
+	_ = f.Sync()
+	_ = f.Close()
 }

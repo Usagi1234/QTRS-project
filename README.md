@@ -6,7 +6,7 @@ Virtual capital only. **Live trading is disabled.**
 ## Current phase
 **Phase 1 — Go Backend / PostgreSQL / Docker Foundation** is **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P1-001-CLOSE; accepted implementation QTRS-P1-001/r1).  
 Phase 0 documentation/schema acceptance remains **DONE**.  
-**Phase 2 — News Intelligence Ingestion API** is **IMPLEMENTED** / **READY_FOR_REVIEW** (QTRS-P2-001/r2 correction round 1 after r1 Reviewer **FAIL**); Owner acceptance pending after independent Reviewer. Phase 3 is **NOT_AUTHORIZED**.  
+**Phase 2 — News Intelligence Ingestion API** is **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P2-001/r3; Owner APR-004). **Phase 3** is **IN_PROGRESS** under QTRS-P3-001/r1 (source/draft/fake-local only; disposable DB writes, LaunchAgent install, live Discord, and schedule activation remain separately gated). RV-P2-005 is code-remediated pending Reviewer DB verification; RV-P2-006 remains deferred.  
 See `docs/DEVELOPMENT_PROGRESS.md` for status claims and `docs/QTRS_ROADMAP.md` for the Owner-approved Phase 0–12 sequence. Deferred debt: `docs/DEFERRED_FINDINGS.md`.
 
 ## Primary docs

@@ -58,11 +58,39 @@ Deferred debt: RV-P1-001..004 and prior N1/N2/L2 per `docs/DEFERRED_FINDINGS.md`
 - [x] Developer implementation delivered (authenticated ingest, revision API, migration 0002, isolation strengthen, N1/N2/L2 dispositions)
 - [x] Reviewer r1 **FAIL** recorded; Owner-approved r2 correction plan (RV-P2-001..004; defer RV-P2-005/006)
 - [x] Developer QTRS-P2-001/r2 correction delivered (shared isolation guard, canonical schema validation, authority/timing fixes, deferred-debt docs)
-- [ ] Developer QTRS-P2-001/r3 isolation remediation blocked on Owner-approved disposable provisioning + independent safety clearance before DB-writing verification
+- [x] Developer QTRS-P2-001/r3 isolation remediation (APR-003 provision + B1 RemoteAddr patch + PRE-WRITE clearance + DB-writing verification); IMPLEMENTATION_DONE
 - [x] Synthetic fixtures + curl/SQL verification evidence recorded
 - [x] Go tests/vet + Python schema regression
-- [ ] Independent Reviewer verification of r2
-- [ ] Project Owner Phase 2 acceptance
+- [x] Independent Reviewer verification of r2 (FAIL on RV-P2-002 → r3)
+- [x] Independent Reviewer verification of r3 (**PASS**, `ready_for_final=true`, `blocker_count=0`)
+- [x] Project Owner Phase 2 acceptance (APR-004, 2026-12-01T07:32:21.843Z) → DONE / OWNER_APPROVED / CLOSED
 - Scope: authenticated ingest, schema/runtime gates, raw/normalized lineage — see `docs/QTRS_ROADMAP.md`
 
-**Phase 2 status: IMPLEMENTED / READY_FOR_REVIEW** (QTRS-P2-001/r2). Owner acceptance pending. Phase 3 NOT_STARTED / NOT_AUTHORIZED.
+**Phase 2 status: DONE / OWNER_APPROVED / CLOSED** (QTRS-P2-001/r3).
+
+## Phase 3 — OpenBot and Discord Integration (QTRS-P3-001/r1)
+
+- [x] Owner PLAN_READY for QTRS-P3-001/r1 (source/draft/fake-local scope)
+- [x] RV-P2-005 advisory locks + contention mapping (code); disposable concurrent suite gated
+- [x] Migration `0003_notification_outbox.sql` authored (not applied)
+- [x] Notification outbox + fake Discord transport + redaction
+- [x] Delivery CLI, durable spool, slot ledger
+- [x] LaunchAgent plist + controlled wrapper drafts (not installed)
+- [x] News workflow diff proposal (not applied)
+- [ ] Disposable write clearance + migrate 0003 + writing suites
+- [ ] Runtime package approval + LaunchAgent install/drill
+- [ ] Real OpenBot→Backend + Discord acknowledgment
+- [ ] Four-hour schedule activation
+- [ ] Independent Reviewer PASS + Owner Phase 3 acceptance
+
+**Phase 3 status: IN_PROGRESS** (Developer r1 source/draft/fake-local delivered; later gates open).
+- [ ] APR-007 stage1: PRE-WRITE clearance then disposable 0003 + serialized suites (pending Reviewer)
+- [ ] APR-011: fresh PRE-WRITE then single serialized disposable writing attempt
+- [x] APR-013 stage1: source/tests/drafts freeze (slot/spool/adapter/CLI/env-file/v3 candidate); non-DB checks only
+- [ ] APR-013 follow-on: fresh Reviewer PRE-WRITE → one bounded 15432 outbox/acceptance attempt → dual CGO_ENABLED=0 builds
+- [x] APR-014 stage1: bounded T1–T5/PD2/PD4 corrections (STOP at first failure; no success freeze)
+- [ ] APR-014 follow-on (not released): fresh PRE-WRITE → one 15432 attempt → dual workspace builds
+- [x] APR-015 stage1: terminal fence / acquire-before-POST / mark-failed / v5 draft + non-self freeze
+- [x] APR-015 DB attempt STOP (C-W5 gap) recorded; migrate0 only
+- [x] APR-016 stage1: acceptance fixtures+4 DB tests + D-3 failed_owner/evidence (non-DB one-shot; D-1 Owner-accepted limitation)
+- [ ] APR-016 follow-on: fresh Reviewer PRE-WRITE → one 15432 sequence → dual builds

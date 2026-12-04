@@ -90,6 +90,8 @@ type DSNTarget struct {
 }
 
 // ParseDSNTarget parses a PostgreSQL URL or keyword/DSN into a normalized target.
+// Rejects multi-host / TLS-fallback DSNs (len(Fallbacks)>0), any TLSConfig, and
+// unix-socket hosts. Disposable targets must use sslmode=disable over TCP.
 func ParseDSNTarget(dsn string) (DSNTarget, error) {
 	trimmed := strings.TrimSpace(dsn)
 	if trimmed == "" {
@@ -99,7 +101,19 @@ func ParseDSNTarget(dsn string) (DSNTarget, error) {
 	if err != nil {
 		return DSNTarget{}, fmt.Errorf("malformed database DSN")
 	}
-	host := cfg.Host
+	if len(cfg.Fallbacks) > 0 {
+		return DSNTarget{}, fmt.Errorf("database DSN rejects fallback/multi-host targets")
+	}
+	if cfg.TLSConfig != nil {
+		return DSNTarget{}, fmt.Errorf("database DSN requires sslmode=disable (no TLS config)")
+	}
+	host := strings.TrimSpace(cfg.Host)
+	if host == "" {
+		return DSNTarget{}, fmt.Errorf("malformed database DSN: missing host")
+	}
+	if strings.HasPrefix(host, "/") {
+		return DSNTarget{}, fmt.Errorf("database DSN rejects unix-socket hosts")
+	}
 	port := ""
 	if cfg.Port != 0 {
 		port = fmt.Sprintf("%d", cfg.Port)
@@ -210,49 +224,74 @@ func looksProductionName(name string) bool {
 	}
 }
 
-// ConnectedIdentity is the actual server-reported target after connect.
+// ConnectedIdentity is the live database/user after connect (endpoint is separate).
 type ConnectedIdentity struct {
 	Database string
 	User     string
-	Host     string
-	Port     string
 }
 
-// ReadConnectedIdentity queries the live connection for database/user/endpoint.
+// ReadConnectedIdentity queries the live connection for database/user.
+// inet_server_* may appear in diagnostics elsewhere but never authorizes endpoint.
 func ReadConnectedIdentity(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }) (ConnectedIdentity, error) {
 	var dbName, userName string
-	var port *int32
-	var addr *net.IP
-	err := q.QueryRow(ctx, `
-SELECT current_database(), current_user, inet_server_addr(), inet_server_port()
-`).Scan(&dbName, &userName, &addr, &port)
+	err := q.QueryRow(ctx, `SELECT current_database(), current_user`).Scan(&dbName, &userName)
 	if err != nil {
 		return ConnectedIdentity{}, fmt.Errorf("connected identity query failed: %w", err)
-	}
-	host := ""
-	if addr != nil {
-		host = normalizeHost(addr.String())
-	}
-	portStr := ""
-	if port != nil {
-		portStr = fmt.Sprintf("%d", *port)
 	}
 	return ConnectedIdentity{
 		Database: strings.TrimSpace(dbName),
 		User:     strings.TrimSpace(userName),
-		Host:     host,
-		Port:     portStr,
 	}, nil
 }
 
-// VerifyConnected compares the live connection with the approved disposable identity.
-// When PostgreSQL returns a null inet_server_addr (typical for local socket/loopback
-// ambiguity), host/port fall back to the already-approved DSN target values.
+// assertTCPRemoteAddr requires a TCP peer equal to the approved host:port.
+// No DSN host/port fallback: missing/non-TCP addresses fail closed.
+func assertTCPRemoteAddr(addr net.Addr, approved Identity) error {
+	if addr == nil {
+		return fmt.Errorf("live TCP RemoteAddr missing; refusing authorization")
+	}
+	network := strings.ToLower(addr.Network())
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+	default:
+		return fmt.Errorf("live RemoteAddr network %q is not TCP; refusing authorization", addr.Network())
+	}
+	tcp, ok := addr.(*net.TCPAddr)
+	if !ok || tcp == nil {
+		return fmt.Errorf("live RemoteAddr is not *net.TCPAddr; refusing authorization")
+	}
+	host := normalizeHost(tcp.IP.String())
+	port := fmt.Sprintf("%d", tcp.Port)
+	if host != approved.Host || port != approved.Port {
+		return fmt.Errorf("live TCP endpoint %s:%s does not match approved %s:%s", host, port, approved.Host, approved.Port)
+	}
+	return nil
+}
+
+// verifyLiveTCPRemoteAddr reads conn.PgConn().Conn().RemoteAddr() and compares
+// to the approved endpoint. Nil PgConn/Conn/addr fails closed (no DSN fallback).
+func verifyLiveTCPRemoteAddr(conn *pgx.Conn, approved Identity) error {
+	if conn == nil {
+		return fmt.Errorf("nil pgx connection; refusing authorization")
+	}
+	pgConn := conn.PgConn()
+	if pgConn == nil {
+		return fmt.Errorf("nil PgConn; refusing authorization")
+	}
+	netConn := pgConn.Conn()
+	if netConn == nil {
+		return fmt.Errorf("nil net.Conn; refusing authorization")
+	}
+	return assertTCPRemoteAddr(netConn.RemoteAddr(), approved)
+}
+
+// VerifyConnected compares live database/user with the approved disposable identity.
+// Endpoint authorization is performed separately via verifyLiveTCPRemoteAddr.
 func VerifyConnected(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
-}, approved Identity, dsnFallback DSNTarget) error {
+}, approved Identity) error {
 	got, err := ReadConnectedIdentity(ctx, q)
 	if err != nil {
 		return err
@@ -266,33 +305,26 @@ func VerifyConnected(ctx context.Context, q interface {
 	if got.User != approved.User {
 		return fmt.Errorf("connected role %q does not match approved %q", got.User, approved.User)
 	}
-	host := got.Host
-	port := got.Port
-	if host == "" {
-		host = dsnFallback.Host
-	}
-	if port == "" {
-		port = dsnFallback.Port
-	}
-	host = normalizeHost(host)
-	if host != approved.Host || port != approved.Port {
-		return fmt.Errorf("connected endpoint %s:%s does not match approved %s:%s", host, port, approved.Host, approved.Port)
-	}
 	return nil
 }
 
 // AuthorizeConnected enforces database-side disposable authorization.
 // Environment identity alone is insufficient: reserved/template databases, missing
 // or untrusted markers, and runner-owned/writable markers all fail closed.
-func AuthorizeConnected(ctx context.Context, q interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}, approved Identity, dsnFallback DSNTarget) error {
-	if err := VerifyConnected(ctx, q, approved, dsnFallback); err != nil {
+// Live TCP RemoteAddr must match the approved endpoint; dsnFallback is retained for
+// call-site compatibility and must not authorize host/port.
+func AuthorizeConnected(ctx context.Context, conn *pgx.Conn, approved Identity, dsnFallback DSNTarget) error {
+	_ = dsnFallback // intentionally unused for endpoint authorization (no DSN tautology)
+	if err := verifyLiveTCPRemoteAddr(conn, approved); err != nil {
+		// inet_server_* is intentionally not consulted for authorization (diagnostic-only residual).
+		return err
+	}
+	if err := VerifyConnected(ctx, conn, approved); err != nil {
 		return err
 	}
 
 	var isTemplate bool
-	if err := q.QueryRow(ctx, `
+	if err := conn.QueryRow(ctx, `
 SELECT d.datistemplate
 FROM pg_catalog.pg_database d
 WHERE d.datname = current_database()
@@ -304,9 +336,9 @@ WHERE d.datname = current_database()
 	}
 
 	var (
-		markerDB   string
-		markerRole string
-		markerVer  string
+		markerDB    string
+		markerRole  string
+		markerVer   string
 		schemaOwner string
 		tableOwner  string
 		canInsert   bool
@@ -314,7 +346,7 @@ WHERE d.datname = current_database()
 		canDelete   bool
 		canTruncate bool
 	)
-	err := q.QueryRow(ctx, `
+	err := conn.QueryRow(ctx, `
 SELECT
   m.database_name::text,
   m.approved_role::text,
@@ -349,7 +381,7 @@ WHERE ns.nspname = 'qtrs_isolation'
 		return fmt.Errorf("trusted disposable marker role %q does not match approved %q", markerRole, approved.User)
 	}
 	var currentUser string
-	if err := q.QueryRow(ctx, `SELECT current_user`).Scan(&currentUser); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT current_user`).Scan(&currentUser); err != nil {
 		return fmt.Errorf("current_user query failed: %w", err)
 	}
 	if schemaOwner == currentUser || tableOwner == currentUser {
@@ -360,7 +392,7 @@ WHERE ns.nspname = 'qtrs_isolation'
 	}
 
 	var isSuper, createDB, createRole bool
-	if err := q.QueryRow(ctx, `
+	if err := conn.QueryRow(ctx, `
 SELECT r.rolsuper, r.rolcreatedb, r.rolcreaterole
 FROM pg_catalog.pg_roles r
 WHERE r.rolname = current_user

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.qtrs.backend.serve</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/usagi/Library/Application Support/QTRS/bin/qtrs-launch-wrapper.sh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/usagi/Library/Application Support/QTRS</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>QTRS_BINARY</key>
+    <string>/Users/usagi/Library/Application Support/QTRS/bin/qtrs</string>
+    <key>QTRS_WORKDIR</key>
+    <string>/Users/usagi/Library/Application Support/QTRS</string>
+    <key>QTRS_ENV_FILE</key>
+    <string>/Users/usagi/Library/Application Support/QTRS/secrets/qtrs-serve.env</string>
+    <key>QTRS_READY_URL</key>
+    <string>http://127.0.0.1:8080/readyz</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/usagi/Library/Logs/QTRS/qtrs-serve.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/usagi/Library/Logs/QTRS/qtrs-serve.stderr.log</string>
+</dict>
+</plist>

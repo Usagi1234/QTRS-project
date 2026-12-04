@@ -4,9 +4,9 @@ Database: PostgreSQL
 Timestamps: `timestamptz` (UTC storage)  
 Money/prices: `numeric`
 
-**Status:** Bootstrap + Phase 2 intel tables are on disk.  
-**On disk today:** `migrations/sql/0001_phase0_init.sql` (`schema_meta`, `worker_heartbeats`) and `migrations/sql/0002_news_intelligence.sql` (intel raw/report/item/link tables).  
-The migrator also maintains bookkeeping table `schema_migrations` (`version`, `checksum`, `applied_at`). Phase 1 foundation SQL remains unchanged; Phase 2 adds migration 0002 only.
+**Status:** Bootstrap + Phase 2 intel tables + Phase 3 outbox DDL are on disk.  
+**On disk today:** `migrations/sql/0001_phase0_init.sql` (`schema_meta`, `worker_heartbeats`), `migrations/sql/0002_news_intelligence.sql` (intel raw/report/item/link tables), and `migrations/sql/0003_notification_outbox.sql` (durable Discord outbox; **not applied** until authorized migrate).  
+The migrator also maintains bookkeeping table `schema_migrations` (`version`, `checksum`, `applied_at`). Phase 1 foundation SQL and migration 0002 checksums remain unchanged.
 
 ## 1. Existing bootstrap tables
 
@@ -70,9 +70,12 @@ See migration `0002_news_intelligence.sql` for exact DDL. Summary:
 - Virtual ledger with transactional consistency
 - Store FX fields used at account start (`fx_pair=USDTTHB`, rate, as_of, source)
 
-### notification_outbox
-- Unique `event_key`
-- status/attempts/next_attempt_at/sent_at/last_error
+### notification_outbox (Phase 3 — migration 0003)
+- Unique `event_key` (e.g. `discord:item_verified:{event_id}:{revision_no}`)
+- `channel`, `payload_redacted` JSONB (sanitized; no raw bodies/secrets)
+- status/attempts/next_attempt_at/lease_owner/lease_until/fence_token/acknowledgment/message_id/sent_at/last_error
+- Dispatch disabled by default; claim uses `SKIP LOCKED`
+- Acceptance-test rows use `channel=discord_acceptance_test`; before external POST, status→`unknown` with `acknowledgment=acceptance_consumed` and fence bump (existing columns only; no DDL change). Claim skips consumed rows.
 
 ### Deduplication behavior (persistent)
 - Insert path keyed by `event_id` + content hash

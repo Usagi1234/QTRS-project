@@ -49,6 +49,11 @@ func (s *Server) handleIntelReports(w http.ResponseWriter, r *http.Request) {
 
 	result, err := s.intel.IngestAuthenticatedReport(r.Context(), identity, "application/json", body)
 	if err != nil {
+		var ce *intel.ContentionError
+		if errors.As(err, &ce) {
+			writeAPIError(w, http.StatusServiceUnavailable, ce.Code, ce.Message, nil)
+			return
+		}
 		var ve *intel.ValidationError
 		if errors.As(err, &ve) {
 			status := http.StatusUnprocessableEntity
@@ -129,6 +134,11 @@ func (s *Server) handleIntelRevision(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.intel.ApplyReviewerRevision(r.Context(), identity, eventID, req)
 	if err != nil {
+		var ce *intel.ContentionError
+		if errors.As(err, &ce) {
+			writeAPIError(w, http.StatusServiceUnavailable, ce.Code, ce.Message, nil)
+			return
+		}
 		var ve *intel.ValidationError
 		if errors.As(err, &ve) {
 			status := http.StatusUnprocessableEntity
