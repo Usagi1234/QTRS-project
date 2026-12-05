@@ -2,7 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,12 +14,160 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"qtrs/internal/delivery"
 )
+
+type cliLifecycleProbe struct {
+	id  *delivery.ProcessIdentity
+	err error
+}
+
+type cliClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newCLIClock(now time.Time) *cliClock { return &cliClock{now: now.UTC()} }
+func (c *cliClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+func (c *cliClock) Set(now time.Time) {
+	c.mu.Lock()
+	c.now = now.UTC()
+	c.mu.Unlock()
+}
+func (c *cliClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func (p cliLifecycleProbe) ReadIdentity(context.Context) (*delivery.ProcessIdentity, error) {
+	return p.id, p.err
+}
+
+func cliProbe(pid int, boot string) delivery.LifecycleProbe {
+	return cliLifecycleProbe{id: &delivery.ProcessIdentity{
+		PID: pid, PPID: 1, LStartUTC: "Sat Dec 5 07:00:00 2026",
+		Exe: delivery.OpenBotMainExecutable, BootID: boot, DBHolders: []int{pid},
+	}}
+}
+
+func captureStdout(t *testing.T, fn func() error) ([]byte, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	runErr := fn()
+	_ = w.Close()
+	os.Stdout = old
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(r)
+	return buf.Bytes(), runErr
+}
+
+func setupSessionCLI(t *testing.T, now time.Time, probe delivery.LifecycleProbe) (*cliClock, string, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	sessionDir := filepath.Join(root, "session")
+	ledgerDir := filepath.Join(root, "slots")
+	spoolDir := filepath.Join(root, "spool")
+	cfgPath := writeMinimalConfig(t)
+	t.Setenv("QTRS_CONFIG", cfgPath)
+	t.Setenv("QTRS_ASSETS_CONFIG", filepath.Join(repoRoot(t), "configs", "assets.yaml"))
+	t.Setenv("DATABASE_URL", "postgres://qtrs:qtrs@127.0.0.1:5432/qtrs_dev?sslmode=disable")
+	t.Setenv("LIVE_TRADING_ENABLED", "false")
+	t.Setenv("QTRS_SESSION_DIR", sessionDir)
+	t.Setenv("QTRS_SLOT_LEDGER_DIR", ledgerDir)
+	t.Setenv("QTRS_SPOOL_DIR", spoolDir)
+	clock := newCLIClock(now)
+	oldProbeFactory := lifecycleProbeFactory
+	oldStoreFactory := sessionStoreFactory
+	lifecycleProbeFactory = func() delivery.LifecycleProbe { return probe }
+	sessionStoreFactory = func(dir string) *delivery.SessionStore {
+		return &delivery.SessionStore{Dir: dir, Clock: clock}
+	}
+	t.Cleanup(func() {
+		lifecycleProbeFactory = oldProbeFactory
+		sessionStoreFactory = oldStoreFactory
+	})
+	return clock, sessionDir, ledgerDir, spoolDir
+}
+
+func armCLIPermitAuthority(t *testing.T, clock *cliClock, sessionDir string, occurrence time.Time) (*delivery.SessionStore, *delivery.SessionRecord) {
+	t.Helper()
+	token, ok, err := delivery.EvaluateLifecycle(lifecycleProbeFactory(), "")
+	if err != nil || !ok || token == "" {
+		t.Fatalf("lifecycle authority token=%q ok=%v err=%v", token, ok, err)
+	}
+	store := &delivery.SessionStore{Dir: sessionDir, Clock: clock}
+	rec, err := store.Arm(delivery.ArmOptions{
+		SessionID:      "cli-permit-session",
+		AnchorAt:       occurrence,
+		Interval:       4 * time.Hour,
+		Lateness:       delivery.CompiledLateness,
+		MaxItems:       delivery.CompiledMaxItems,
+		LifecycleToken: token,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkOccurrenceAccepted(occurrence); err != nil {
+		t.Fatal(err)
+	}
+	return store, rec
+}
+
+func prepareReplayCLI(t *testing.T, reportID string, payload []byte, maxItems int, permitSessionID ...string) (*cliClock, *delivery.SessionStore, *delivery.PermitStore, string) {
+	t.Helper()
+	at := time.Date(2026, 12, 5, 7, 0, 0, 0, time.UTC)
+	clock, sessionDir, _, spoolDir := setupSessionCLI(t, at, cliProbe(4242, "boot-replay"))
+	armArgs := []string{"arm", "--anchor-at", at.Format(time.RFC3339), "--interval", "1h", "--session-id", "replay-session"}
+	if maxItems > 0 {
+		armArgs = append(armArgs, "--max-items", strconv.Itoa(maxItems))
+	}
+	if _, err := captureStdout(t, func() error { return runSession(armArgs) }); err != nil {
+		t.Fatal(err)
+	}
+	sessions := &delivery.SessionStore{Dir: sessionDir, Clock: clock}
+	session, err := sessions.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sessions.MarkOccurrenceAccepted(at); err != nil {
+		t.Fatal(err)
+	}
+	spool := &delivery.Spool{Dir: spoolDir, Now: clock.Now}
+	staged, err := spool.Stage(reportID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permits := &delivery.PermitStore{SpoolDir: spoolDir, Now: clock.Now}
+	permitSID := session.SessionID
+	if len(permitSessionID) == 1 {
+		permitSID = permitSessionID[0]
+	}
+	if _, err := permits.Issue(delivery.PermitRecord{
+		ReportID: reportID, SessionID: permitSID, OccurrenceUTC: at,
+		FenceToken: 1, LifecycleToken: session.LifecycleToken, Epoch: session.Epoch,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := permits.BindPayloadSHA(reportID, staged.PayloadSHA256); err != nil {
+		t.Fatal(err)
+	}
+	return clock, sessions, permits, spoolDir
+}
 
 func TestExtractEnvFile(t *testing.T) {
 	path, rest, err := extractEnvFile([]string{"--env-file", "/tmp/x.env", "deliver", "--replay"})
@@ -299,13 +451,16 @@ func TestSlotCLIOwnerAutoAndMarkFailed(t *testing.T) {
 }
 
 func TestSlotCLILifecycleJSON(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := writeMinimalConfig(t)
-	t.Setenv("QTRS_CONFIG", cfgPath)
-	t.Setenv("QTRS_ASSETS_CONFIG", filepath.Join(repoRoot(t), "configs", "assets.yaml"))
-	t.Setenv("DATABASE_URL", "postgres://qtrs:qtrs@127.0.0.1:5432/qtrs_dev?sslmode=disable")
-	t.Setenv("LIVE_TRADING_ENABLED", "false")
-	t.Setenv("QTRS_SLOT_LEDGER_DIR", dir)
+	claimAt, err := time.Parse(time.RFC3339, "2026-12-02T04:15:00+07:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	occurrence, err := delivery.BangkokSlotBoundary(claimAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock, sessionDir, _, spoolDir := setupSessionCLI(t, occurrence, cliProbe(4242, "boot-slot-cli"))
+	_, authority := armCLIPermitAuthority(t, clock, sessionDir, occurrence)
 
 	capture := func(fn func() error) (map[string]any, error) {
 		old := os.Stdout
@@ -341,8 +496,6 @@ func TestSlotCLILifecycleJSON(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	spoolDir := t.TempDir()
-	t.Setenv("QTRS_SPOOL_DIR", spoolDir)
 	payload := []byte("{\"schema_version\":\"openbot_intel_report.v1\",\"status\":\"NO_NEW_DATA\",\"items\":[],\"report_id\":\"" + reportID + "\"}")
 	spool := &delivery.Spool{Dir: spoolDir}
 	srec, err := spool.Stage(reportID, payload)
@@ -353,6 +506,13 @@ func TestSlotCLILifecycleJSON(t *testing.T) {
 		t.Fatalf("spool state %s want pending", srec.State)
 	}
 	payloadSHA := srec.PayloadSHA256
+	occ, _ := time.Parse(time.RFC3339, boundary)
+	if _, err := (&delivery.PermitStore{SpoolDir: spoolDir}).Issue(delivery.PermitRecord{
+		ReportID: reportID, SessionID: authority.SessionID, OccurrenceUTC: occ,
+		FenceToken: fence, LifecycleToken: authority.LifecycleToken, Epoch: authority.Epoch,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := capture(func() error {
 		return runSlot([]string{
 			"mark-staged", "--workflow-id", "wf-cli", "--asset", "BTCUSDT", "--at", boundary,
@@ -436,17 +596,17 @@ func repoRoot(t *testing.T) string {
 	return filepath.Clean(filepath.Join(wd, "../.."))
 }
 
-
 func TestCLIMarkStagedRequiresPayloadShaAndPendingSpool(t *testing.T) {
-	dir := t.TempDir()
-	spoolDir := t.TempDir()
-	cfgPath := writeMinimalConfig(t)
-	t.Setenv("QTRS_CONFIG", cfgPath)
-	t.Setenv("QTRS_ASSETS_CONFIG", filepath.Join(repoRoot(t), "configs", "assets.yaml"))
-	t.Setenv("DATABASE_URL", "postgres://qtrs:qtrs@127.0.0.1:5432/qtrs_dev?sslmode=disable")
-	t.Setenv("LIVE_TRADING_ENABLED", "false")
-	t.Setenv("QTRS_SLOT_LEDGER_DIR", dir)
-	t.Setenv("QTRS_SPOOL_DIR", spoolDir)
+	claimAt, err := time.Parse(time.RFC3339, "2026-12-02T04:15:00+07:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	occurrence, err := delivery.BangkokSlotBoundary(claimAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock, sessionDir, _, spoolDir := setupSessionCLI(t, occurrence, cliProbe(4242, "boot-coup"))
+	_, authority := armCLIPermitAuthority(t, clock, sessionDir, occurrence)
 
 	capture := func(fn func() error) (map[string]any, error) {
 		old := os.Stdout
@@ -519,7 +679,14 @@ func TestCLIMarkStagedRequiresPayloadShaAndPendingSpool(t *testing.T) {
 		t.Fatal("expected mark-staged sha mismatch to fail")
 	}
 
-	// Positive: mark-staged with matching pending spool sha
+	// Positive: mark-staged with matching pending spool sha (permit required F-1)
+	occ, _ := time.Parse(time.RFC3339, boundary)
+	if _, err := (&delivery.PermitStore{SpoolDir: spoolDir}).Issue(delivery.PermitRecord{
+		ReportID: reportID, SessionID: authority.SessionID, OccurrenceUTC: occ,
+		FenceToken: fence, LifecycleToken: authority.LifecycleToken, Epoch: authority.Epoch,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := capture(func() error {
 		return runSlot([]string{
 			"mark-staged", "--workflow-id", "wf-cli-coup", "--asset", "BTCUSDT", "--at", boundary,
@@ -549,6 +716,13 @@ func TestCLIMarkStagedRequiresPayloadShaAndPendingSpool(t *testing.T) {
 	b2 := rec2["key"].(map[string]any)["boundary_utc"].(string)
 	s2, err := (&delivery.Spool{Dir: spool2}).Stage(rid2, []byte("{\"schema_version\":\"openbot_intel_report.v1\",\"status\":\"NO_NEW_DATA\",\"items\":[],\"report_id\":\""+rid2+"\"}"))
 	if err != nil {
+		t.Fatal(err)
+	}
+	occ2, _ := time.Parse(time.RFC3339, b2)
+	if _, err := (&delivery.PermitStore{SpoolDir: spool2}).Issue(delivery.PermitRecord{
+		ReportID: rid2, SessionID: authority.SessionID, OccurrenceUTC: occ2,
+		FenceToken: fence2, LifecycleToken: authority.LifecycleToken, Epoch: authority.Epoch,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := capture(func() error {
@@ -606,4 +780,339 @@ func TestExecLogUsesTempSpoolParentNotTmpLogs(t *testing.T) {
 		t.Fatal("test spool must not be /tmp/spool")
 	}
 	t.Setenv("QTRS_SPOOL_DIR", spoolDir)
+}
+
+func TestCLISessionArmShowDisarmUsesLifecycleProbeOnly(t *testing.T) {
+	anchor := time.Date(2026, 12, 5, 7, 0, 0, 0, time.UTC)
+	_, _, _, _ = setupSessionCLI(t, anchor, cliProbe(4242, "boot-a"))
+	if _, err := captureStdout(t, func() error {
+		return runSession([]string{
+			"arm", "--anchor-at", anchor.Format(time.RFC3339), "--interval", "1h",
+			"--session-id", "cli-session",
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := captureStdout(t, func() error { return runSession([]string{"show"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shown delivery.SessionRecord
+	if err := json.Unmarshal(raw, &shown); err != nil {
+		t.Fatal(err)
+	}
+	if !shown.Armed || shown.LifecycleToken == "" || shown.Epoch == 0 {
+		t.Fatalf("shown=%+v", shown)
+	}
+	if _, err := captureStdout(t, func() error { return runSession([]string{"disarm"}) }); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = captureStdout(t, func() error { return runSession([]string{"show"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &shown); err != nil {
+		t.Fatal(err)
+	}
+	if shown.Armed || shown.DisarmedAt == nil {
+		t.Fatalf("disarmed session=%+v", shown)
+	}
+	if err := runSession([]string{
+		"arm", "--anchor-at", anchor.Format(time.RFC3339), "--interval", "1h",
+		"--lifecycle-token", "caller-controlled",
+	}); err == nil || !strings.Contains(err.Error(), "unknown session flag") {
+		t.Fatalf("caller lifecycle flag must be absent: %v", err)
+	}
+}
+
+func TestCLIOccurrenceClaimAuthorityFailuresAndSuccess(t *testing.T) {
+	anchor := time.Date(2026, 12, 5, 7, 0, 0, 0, time.UTC)
+
+	t.Run("wrong_then_success_and_disarmed", func(t *testing.T) {
+		clock, sessionDir, _, _ := setupSessionCLI(t, anchor.Add(2*time.Minute), cliProbe(4242, "boot-a"))
+		if _, err := captureStdout(t, func() error {
+			return runSession([]string{"arm", "--anchor-at", anchor.Format(time.RFC3339), "--interval", "1h"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wrong := anchor.Add(time.Hour).Format(time.RFC3339)
+		if _, err := captureStdout(t, func() error {
+			return runSlot([]string{"claim", "--workflow-id", "wf-occ", "--asset", "BTCUSDT", "--occurrence-utc", wrong, "--owner", "wrong"})
+		}); err == nil || !strings.Contains(err.Error(), "authoritative occurrence") {
+			t.Fatalf("wrong occurrence=%v", err)
+		}
+		raw, err := captureStdout(t, func() error {
+			return runSlot([]string{
+				"claim", "--workflow-id", "wf-occ", "--asset", "BTCUSDT",
+				"--occurrence-utc", anchor.Format(time.RFC3339), "--owner", "right",
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec delivery.SlotRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Key.KeyVersion != "v2" {
+			t.Fatalf("claim key=%+v", rec.Key)
+		}
+		session, err := (&delivery.SessionStore{Dir: sessionDir, Clock: clock}).Load()
+		if err != nil || session.LastOccUTC == nil || !session.LastOccUTC.Equal(anchor) {
+			t.Fatalf("session=%+v err=%v", session, err)
+		}
+		if _, err := captureStdout(t, func() error { return runSession([]string{"disarm"}) }); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(time.Hour)
+		if _, err := captureStdout(t, func() error {
+			return runSlot([]string{
+				"claim", "--workflow-id", "wf-occ", "--asset", "BTCUSDT",
+				"--occurrence-utc", anchor.Add(time.Hour).Format(time.RFC3339), "--owner", "stopped",
+			})
+		}); !errors.Is(err, delivery.ErrSessionNotArmed) {
+			t.Fatalf("disarmed claim=%v", err)
+		}
+	})
+
+	t.Run("late_marks_gap", func(t *testing.T) {
+		_, _, ledgerDir, _ := setupSessionCLI(t, anchor.Add(delivery.CompiledLateness+time.Second), cliProbe(4242, "boot-a"))
+		if _, err := captureStdout(t, func() error {
+			return runSession([]string{"arm", "--anchor-at", anchor.Format(time.RFC3339), "--interval", "1h"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := captureStdout(t, func() error {
+			return runSlot([]string{
+				"claim", "--workflow-id", "wf-late", "--asset", "BTCUSDT",
+				"--occurrence-utc", anchor.Format(time.RFC3339), "--owner", "late",
+			})
+		}); err == nil || !strings.Contains(err.Error(), "lateness_exceeded") {
+			t.Fatalf("late claim=%v", err)
+		}
+		gap, err := (&delivery.SlotLedger{Dir: ledgerDir}).Load(delivery.SlotKeyV2("wf-late", "BTCUSDT", anchor))
+		if err != nil || gap.State != delivery.SlotGap {
+			t.Fatalf("gap=%+v err=%v", gap, err)
+		}
+	})
+
+	t.Run("rewind", func(t *testing.T) {
+		clock, _, _, _ := setupSessionCLI(t, anchor, cliProbe(4242, "boot-a"))
+		if _, err := captureStdout(t, func() error {
+			return runSession([]string{"arm", "--anchor-at", anchor.Format(time.RFC3339), "--interval", "1h"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		clock.Set(anchor.Add(-time.Second))
+		if _, err := captureStdout(t, func() error {
+			return runSlot([]string{
+				"claim", "--workflow-id", "wf-rewind", "--asset", "BTCUSDT",
+				"--occurrence-utc", anchor.Format(time.RFC3339), "--owner", "rewind",
+			})
+		}); !errors.Is(err, delivery.ErrClockRewind) {
+			t.Fatalf("rewind claim=%v", err)
+		}
+	})
+
+	t.Run("lifecycle_mismatch_disarms", func(t *testing.T) {
+		clock, sessionDir, _, _ := setupSessionCLI(t, anchor, cliProbe(4242, "boot-a"))
+		if _, err := captureStdout(t, func() error {
+			return runSession([]string{"arm", "--anchor-at", anchor.Format(time.RFC3339), "--interval", "1h"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lifecycleProbeFactory = func() delivery.LifecycleProbe { return cliProbe(4243, "boot-a") }
+		if _, err := captureStdout(t, func() error {
+			return runSlot([]string{
+				"claim", "--workflow-id", "wf-life", "--asset", "BTCUSDT",
+				"--occurrence-utc", anchor.Format(time.RFC3339), "--owner", "mismatch",
+			})
+		}); !errors.Is(err, delivery.ErrSessionLifecycle) {
+			t.Fatalf("lifecycle mismatch=%v", err)
+		}
+		rec, err := (&delivery.SessionStore{Dir: sessionDir, Clock: clock}).Load()
+		if err != nil || rec.Armed {
+			t.Fatalf("mismatch must disarm: rec=%+v err=%v", rec, err)
+		}
+	})
+
+	t.Run("preanchor_no_gap", func(t *testing.T) {
+		_, _, ledgerDir, _ := setupSessionCLI(t, anchor.Add(-time.Minute), cliProbe(4242, "boot-a"))
+		if _, err := captureStdout(t, func() error {
+			return runSession([]string{"arm", "--anchor-at", anchor.Format(time.RFC3339), "--interval", "1h"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := captureStdout(t, func() error {
+			return runSlot([]string{
+				"claim", "--workflow-id", "wf-early", "--asset", "BTCUSDT",
+				"--occurrence-utc", anchor.Format(time.RFC3339), "--owner", "early",
+			})
+		}); err == nil || !strings.Contains(err.Error(), "not_due") {
+			t.Fatalf("preanchor claim=%v", err)
+		}
+		entries, err := os.ReadDir(ledgerDir)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".json") {
+				t.Fatalf("preanchor wrote gap %s", entry.Name())
+			}
+		}
+	})
+}
+
+func TestCLIArmRejectsForeignHolderAndTwoMains(t *testing.T) {
+	at := time.Date(2026, 12, 5, 7, 0, 0, 0, time.UTC)
+	mainLine := delivery.NormalizePsLine(4242, 1, "Sat Dec 5 07:00:00 2026", delivery.OpenBotMainExecutable)
+	cases := map[string]delivery.LifecycleProbe{
+		"foreign_holder": delivery.ParseSyntheticFixture(
+			mainLine+"\n"+delivery.NormalizePsLine(5000, 1, "Sat Dec 5 07:01:00 2026", "/usr/bin/sqlite3"),
+			delivery.NormalizeLsofHolders([]int{5000}, "sqlite3"), "boot",
+		),
+		"two_mains": delivery.ParseSyntheticFixture(
+			mainLine+"\n"+delivery.NormalizePsLine(4243, 1, "Sat Dec 5 07:01:00 2026", delivery.OpenBotMainExecutable),
+			delivery.NormalizeLsofHolders([]int{4242}, "OpenBot"), "boot",
+		),
+	}
+	for name, probe := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, _, _, _ = setupSessionCLI(t, at, probe)
+			if _, err := captureStdout(t, func() error {
+				return runSession([]string{"arm", "--anchor-at", at.Format(time.RFC3339), "--interval", "1h"})
+			}); !errors.Is(err, delivery.ErrLifecycleDeny) {
+				t.Fatalf("arm=%v", err)
+			}
+		})
+	}
+}
+
+func TestCLIDeliverGateVerdictPermitExpiryAndSessionCap(t *testing.T) {
+	var posts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		posts++
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"status":"accepted"}`))
+	}))
+	defer srv.Close()
+
+	t.Run("missing_and_invalid_verdict", func(t *testing.T) {
+		posts = 0
+		id := "cli-verdict"
+		payload := []byte(`{"report_id":"cli-verdict","status":"OK","items":[{"event_id":"e1"}]}`)
+		_, _, _, spoolDir := prepareReplayCLI(t, id, payload, 5)
+		if _, err := captureStdout(t, func() error {
+			return runDeliver([]string{"--replay", "--report-id", id, "--spool-dir", spoolDir, "--base-url", srv.URL})
+		}); !errors.Is(err, delivery.ErrPreingestRefuse) {
+			t.Fatalf("missing verdict=%v", err)
+		}
+		if posts != 0 {
+			t.Fatalf("missing verdict posted %d times", posts)
+		}
+		refused, err := (&delivery.Spool{Dir: spoolDir}).Load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if refused.State != delivery.SpoolPending {
+			t.Fatalf("refused replay state=%s want pending", refused.State)
+		}
+
+		// A refused replay remains/restores pending; use a fresh ID to cover a second verdict shape.
+		id = "cli-invalid-verdict"
+		payload = []byte(`{"report_id":"cli-invalid-verdict","status":"OK","items":[{"event_id":"e1"}]}`)
+		_, _, _, spoolDir = prepareReplayCLI(t, id, payload, 5)
+		verdict := []byte(`{"report_id":"cli-invalid-verdict","status":"APPROVED","items":[{"event_id":"e1","verification_status":"VERIFIED"}]}`)
+		path := filepath.Join(t.TempDir(), "verdict.json")
+		if err := os.WriteFile(path, verdict, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(verdict)
+		if _, err := captureStdout(t, func() error {
+			return runDeliver([]string{
+				"--replay", "--report-id", id, "--spool-dir", spoolDir, "--base-url", srv.URL,
+				"--verdict", path, "--verdict-sha256", hex.EncodeToString(sum[:]),
+			})
+		}); !errors.Is(err, delivery.ErrPreingestRefuse) {
+			t.Fatalf("invalid verdict=%v", err)
+		}
+		if posts != 0 {
+			t.Fatalf("invalid verdict posted %d times", posts)
+		}
+	})
+
+	t.Run("expired_permit", func(t *testing.T) {
+		posts = 0
+		id := "cli-expired"
+		payload := []byte(`{"report_id":"cli-expired","status":"NO_NEW_DATA","items":[]}`)
+		clock, _, _, spoolDir := prepareReplayCLI(t, id, payload, 5)
+		clock.Advance(delivery.CompiledPermitFinishWindow + time.Second)
+		if _, err := captureStdout(t, func() error {
+			return runDeliver([]string{"--replay", "--report-id", id, "--spool-dir", spoolDir, "--base-url", srv.URL})
+		}); !errors.Is(err, delivery.ErrPreingestRefuse) {
+			t.Fatalf("expired permit=%v", err)
+		}
+		if posts != 0 {
+			t.Fatalf("expired permit posted %d times", posts)
+		}
+	})
+
+	t.Run("stale_rearm", func(t *testing.T) {
+		posts = 0
+		id := "cli-stale"
+		payload := []byte(`{"report_id":"cli-stale","status":"NO_NEW_DATA","items":[]}`)
+		clock, sessions, _, spoolDir := prepareReplayCLI(t, id, payload, 5)
+		if _, err := sessions.Disarm(); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(time.Minute)
+		old, err := sessions.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sessions.Arm(delivery.ArmOptions{
+			SessionID: old.SessionID, AnchorAt: old.AnchorAt, Interval: old.Interval,
+			Lateness: old.Lateness, MaxItems: old.MaxItems, LifecycleToken: old.LifecycleToken,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := captureStdout(t, func() error {
+			return runDeliver([]string{"--replay", "--report-id", id, "--spool-dir", spoolDir, "--base-url", srv.URL})
+		}); !errors.Is(err, delivery.ErrPreingestRefuse) {
+			t.Fatalf("stale permit=%v", err)
+		}
+		if posts != 0 {
+			t.Fatalf("stale permit posted %d times", posts)
+		}
+	})
+
+	t.Run("foreign_permit", func(t *testing.T) {
+		posts = 0
+		id := "cli-foreign"
+		payload := []byte(`{"report_id":"cli-foreign","status":"NO_NEW_DATA","items":[]}`)
+		_, _, _, spoolDir := prepareReplayCLI(t, id, payload, 5, "foreign-session")
+		if _, err := captureStdout(t, func() error {
+			return runDeliver([]string{"--replay", "--report-id", id, "--spool-dir", spoolDir, "--base-url", srv.URL})
+		}); !errors.Is(err, delivery.ErrPreingestRefuse) {
+			t.Fatalf("foreign permit=%v", err)
+		}
+		if posts != 0 {
+			t.Fatalf("foreign permit posted %d times", posts)
+		}
+	})
+
+	t.Run("lowered_session_cap", func(t *testing.T) {
+		posts = 0
+		id := "cli-cap"
+		payload := []byte(`{"report_id":"cli-cap","status":"OK","items":[{"event_id":"e1"},{"event_id":"e2"}]}`)
+		_, _, _, spoolDir := prepareReplayCLI(t, id, payload, 1)
+		if _, err := captureStdout(t, func() error {
+			return runDeliver([]string{"--replay", "--report-id", id, "--spool-dir", spoolDir, "--base-url", srv.URL})
+		}); !errors.Is(err, delivery.ErrPreingestRefuse) {
+			t.Fatalf("session cap=%v", err)
+		}
+		if posts != 0 {
+			t.Fatalf("session cap posted %d times", posts)
+		}
+	})
 }

@@ -67,6 +67,9 @@ type Config struct {
 	DeliveryToken               string `yaml:"-"`
 	SpoolDir                    string `yaml:"-"`
 	SlotLedgerDir               string `yaml:"-"`
+	SessionDir                  string `yaml:"-"`
+	SessionMaxItems             int    `yaml:"-"`
+	SessionLateness             string `yaml:"-"` // duration string, e.g. 15m; ceiling-enforced in delivery
 	ReviewerBaseURL             string `yaml:"-"`
 	ReviewerToken               string `yaml:"-"`
 }
@@ -164,6 +167,18 @@ func (c *Config) applyEnv() error {
 	c.DeliveryToken = os.Getenv("QTRS_DELIVERY_TOKEN")
 	c.SpoolDir = os.Getenv("QTRS_SPOOL_DIR")
 	c.SlotLedgerDir = os.Getenv("QTRS_SLOT_LEDGER_DIR")
+	c.SessionDir = os.Getenv("QTRS_SESSION_DIR")
+	if v := strings.TrimSpace(os.Getenv("QTRS_SESSION_MAX_ITEMS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("QTRS_SESSION_MAX_ITEMS: %w", err)
+		}
+		c.SessionMaxItems = n
+	}
+	c.SessionLateness = strings.TrimSpace(os.Getenv("QTRS_SESSION_LATENESS"))
+	if mode := strings.TrimSpace(os.Getenv("QTRS_PRECHECK_MODE")); strings.EqualFold(mode, "off") {
+		return fmt.Errorf("QTRS_PRECHECK_MODE=off forbidden")
+	}
 	c.ReviewerBaseURL = envOr("QTRS_REVIEWER_BASE_URL", "http://127.0.0.1:8080")
 	c.ReviewerToken = os.Getenv("QTRS_REVIEWER_TOKEN")
 	if v, ok := os.LookupEnv("QTRS_NOTIFICATION_OUTBOX_ENABLED"); ok {

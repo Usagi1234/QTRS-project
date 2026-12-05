@@ -54,6 +54,8 @@ var spoolAllowed = map[string]map[string]bool{
 		SpoolAmbiguous:   true,
 		SpoolFailed:      true,
 		SpoolRetryWait:   true,
+		// N-1: restore prior pending after pre-HTTP gate refusal (never after HTTP).
+		SpoolPending: true,
 	},
 }
 

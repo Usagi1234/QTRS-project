@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -335,5 +336,17 @@ func TestBeginDrainRefuseEmptyPayloadSha(t *testing.T) {
 	}
 	if _, err := led.BeginDrain(key, "d1"); err == nil {
 		t.Fatal("expected begin-drain refusal for empty payload_sha256")
+	}
+}
+
+func TestSlotV1V2FileNamesCannotCollide(t *testing.T) {
+	at := time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)
+	v1 := SlotKey{WorkflowID: "wf", Asset: "BTCUSDT", BoundaryUTC: at}
+	v2 := SlotKeyV2("wf", "BTCUSDT", at)
+	if v1.String() == v2.String() || v1.fileName() == v2.fileName() {
+		t.Fatalf("v1/v2 collision: v1=%q v2=%q", v1.fileName(), v2.fileName())
+	}
+	if !strings.HasPrefix(v2.String(), "v2|") {
+		t.Fatalf("v2 key lacks namespace: %q", v2.String())
 	}
 }

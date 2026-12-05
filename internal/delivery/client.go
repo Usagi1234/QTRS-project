@@ -17,13 +17,13 @@ import (
 
 // DeliveryConfig holds bounded retry defaults for producer POSTs.
 type DeliveryConfig struct {
-	BaseURL       string
-	Token         string
-	Timeout       time.Duration
-	MaxAttempts   int
-	BackoffStart  time.Duration
-	BackoffCap    time.Duration
-	HTTPClient    *http.Client
+	BaseURL      string
+	Token        string
+	Timeout      time.Duration
+	MaxAttempts  int
+	BackoffStart time.Duration
+	BackoffCap   time.Duration
+	HTTPClient   *http.Client
 }
 
 func (c DeliveryConfig) withDefaults() DeliveryConfig {
@@ -67,7 +67,8 @@ type Outcome struct {
 
 // Client posts exact spool bytes to POST /v1/intel/reports.
 type Client struct {
-	Cfg DeliveryConfig
+	Cfg  DeliveryConfig
+	Gate GateOpts // mandatory full gate on every POST attempt (F-1 / C-5)
 }
 
 // DeliverOnce posts payload once without regenerating bytes.
@@ -124,12 +125,100 @@ func (c *Client) DeliverOnce(ctx context.Context, payload []byte) Outcome {
 	return Outcome{Kind: "ambiguous", Status: resp.StatusCode, Ack: &ack, Body: body, Err: fmt.Errorf("unexpected ack status %q", ack.Status)}
 }
 
+// prepareDeliveryGate builds the mandatory full gate from a loaded spool record.
+// Permission failures return without mutating spool state.
+func (c *Client) prepareDeliveryGate(reportID string, loaded *SpoolRecord) (GateOpts, error) {
+	gate := c.Gate
+	if gate.Sessions == nil {
+		return GateOpts{}, ErrSessionNotArmed
+	}
+	session, err := gate.Sessions.Load()
+	if err != nil {
+		return GateOpts{}, err
+	}
+	if err := validateCeilings(session.MaxItems, session.Lateness); err != nil {
+		return GateOpts{}, err
+	}
+	effectiveMax := CompiledMaxItems
+	if gate.MaxItems > 0 && gate.MaxItems < effectiveMax {
+		effectiveMax = gate.MaxItems
+	}
+	if session.MaxItems > 0 && session.MaxItems < effectiveMax {
+		effectiveMax = session.MaxItems
+	}
+	gate.MaxItems = effectiveMax
+	gate.AllowNNDA = true // NND-A Owner choice bound at source grant
+	gate.RequirePermit = true
+	gate.RequirePayloadSHA = true
+	if gate.Permits == nil {
+		return GateOpts{}, ErrPermitMissing
+	}
+	issued, err := gate.Permits.Load(reportID)
+	if err != nil {
+		return GateOpts{}, err
+	}
+	gate.PermitWant.ReportID = reportID
+	gate.PermitWant.PayloadSHA256 = loaded.PayloadSHA256
+	gate.PermitWant.SessionID = issued.SessionID
+	gate.PermitWant.OccurrenceUTC = issued.OccurrenceUTC
+	gate.PermitWant.FenceToken = issued.FenceToken
+	gate.PermitWant.LifecycleToken = issued.LifecycleToken
+	gate.PermitWant.Epoch = issued.Epoch
+	return gate, nil
+}
+
+// restoreAfterGateRefuse returns in_flight → prior pending/retry_wait with LastError.
+// Does not touch ambiguous/HTTP outcomes or another owner's in_flight lease.
+func restoreAfterGateRefuse(spool *Spool, reportID, prior string, gateErr error) error {
+	if prior != SpoolPending && prior != SpoolRetryWait {
+		return fmt.Errorf("cannot restore gate refuse to state %s", prior)
+	}
+	msg := "preingest_refuse"
+	if gateErr != nil {
+		msg = gateErr.Error()
+	}
+	return spool.Transition(reportID, SpoolInFlight, prior, func(r *SpoolRecord) {
+		r.LastError = msg
+	})
+}
+
 // DeliverWithRetry uses unchanged payload bytes across bounded attempts.
-// Atomic AcquireInFlight must succeed before every POST; fence failures never POST.
+// N-1: full gate preflight on Load bytes before Acquire; post-acquire revalidation;
+// gate refusal before HTTP restores prior state. HTTP ambiguous/rejected paths unchanged.
 func (c *Client) DeliverWithRetry(ctx context.Context, spool *Spool, reportID string) (Outcome, error) {
 	cfg := c.Cfg.withDefaults()
 	var last Outcome
 	for attempt := 1; attempt <= cfg.MaxAttempts; attempt++ {
+		loaded, err := spool.Load(reportID)
+		if err != nil {
+			return Outcome{}, err
+		}
+		switch loaded.State {
+		case SpoolAccepted:
+			return Outcome{Kind: "accepted", Status: http.StatusOK}, nil
+		case SpoolRejected, SpoolQuarantined, SpoolAmbiguous, SpoolFailed:
+			return Outcome{}, fmt.Errorf("%w: state=%s", ErrSpoolTerminal, loaded.State)
+		case SpoolInFlight:
+			return Outcome{Kind: "busy", Err: ErrSpoolBusy}, ErrSpoolBusy
+		case SpoolPending, SpoolRetryWait:
+			// proceed to preflight
+		default:
+			return Outcome{}, fmt.Errorf("spool unknown state %s", loaded.State)
+		}
+		prior := loaded.State
+		gate, err := c.prepareDeliveryGate(reportID, loaded)
+		if err != nil {
+			return Outcome{Kind: "rejected", Err: err}, err
+		}
+		payloadPre := append([]byte(nil), loaded.Payload...)
+		if err := RevalidateAcquiredSHA(payloadPre, loaded.PayloadSHA256); err != nil {
+			return Outcome{Kind: "rejected", Err: err}, err
+		}
+		if err := ValidateFullGate(payloadPre, loaded.PayloadSHA256, gate); err != nil {
+			// Pre-acquire refuse: no state mutation.
+			return Outcome{Kind: "rejected", Err: err}, err
+		}
+
 		kind, rec, err := spool.AcquireInFlight(reportID, attempt)
 		switch kind {
 		case "accepted":
@@ -143,7 +232,7 @@ func (c *Client) DeliverWithRetry(ctx context.Context, spool *Spool, reportID st
 			}
 			return Outcome{}, fmt.Errorf("%w: state=%s", ErrSpoolTerminal, st)
 		case "proceed":
-			// acquired
+			// acquired under our ownership
 		default:
 			if err != nil {
 				return Outcome{}, err
@@ -154,6 +243,16 @@ func (c *Client) DeliverWithRetry(ctx context.Context, spool *Spool, reportID st
 			return Outcome{}, err
 		}
 		payload := append([]byte(nil), rec.Payload...)
+		if err := RevalidateAcquiredSHA(payload, rec.PayloadSHA256); err != nil {
+			_ = restoreAfterGateRefuse(spool, reportID, prior, err)
+			return Outcome{Kind: "rejected", Err: err}, err
+		}
+		if err := ValidateFullGate(payload, rec.PayloadSHA256, gate); err != nil {
+			if rerr := restoreAfterGateRefuse(spool, reportID, prior, err); rerr != nil {
+				return Outcome{Kind: "rejected", Err: err}, fmt.Errorf("%v; restore failed: %w", err, rerr)
+			}
+			return Outcome{Kind: "rejected", Err: err}, err
+		}
 		last = c.DeliverOnce(ctx, payload)
 		switch last.Kind {
 		case "accepted", "idempotent":

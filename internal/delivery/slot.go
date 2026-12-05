@@ -25,15 +25,27 @@ const (
 // ErrSlotConflict is a typed recoverable conflict (no auto-reclaim / no overlapping collection).
 var ErrSlotConflict = errors.New("slot_conflict")
 
-// SlotKey identifies a collection slot: workflow + asset + UTC boundary from Asia/Bangkok.
+// SlotKey identifies a collection slot: workflow + asset + UTC boundary.
+// v1 Bangkok paths continue to store BangkokSlotBoundary in BoundaryUTC.
+// SlotKeyV2 / occurrence sessions store the exact occurrence_utc in BoundaryUTC (no Bangkok floor).
 type SlotKey struct {
 	WorkflowID  string    `json:"workflow_id"`
 	Asset       string    `json:"asset"`
 	BoundaryUTC time.Time `json:"boundary_utc"`
+	KeyVersion  string    `json:"key_version,omitempty"`
+}
+
+// SlotKeyV2 builds an occurrence-keyed slot (R2). Does not apply Bangkok floor.
+func SlotKeyV2(workflowID, asset string, occurrenceUTC time.Time) SlotKey {
+	return SlotKey{WorkflowID: workflowID, Asset: asset, BoundaryUTC: occurrenceUTC.UTC(), KeyVersion: "v2"}
 }
 
 func (k SlotKey) String() string {
-	return fmt.Sprintf("%s|%s|%s", k.WorkflowID, k.Asset, k.BoundaryUTC.UTC().Format(time.RFC3339))
+	prefix := ""
+	if k.KeyVersion == "v2" {
+		prefix = "v2|"
+	}
+	return fmt.Sprintf("%s%s|%s|%s", prefix, k.WorkflowID, k.Asset, k.BoundaryUTC.UTC().Format(time.RFC3339))
 }
 
 func (k SlotKey) fileName() string {
@@ -238,7 +250,7 @@ func (l *SlotLedger) findActiveOtherBoundary(key SlotKey) (*SlotRecord, error) {
 		if rec.Key.WorkflowID != key.WorkflowID || rec.Key.Asset != key.Asset {
 			continue
 		}
-		if rec.Key.BoundaryUTC.UTC().Equal(key.BoundaryUTC.UTC()) {
+		if rec.Key.BoundaryUTC.UTC().Equal(key.BoundaryUTC.UTC()) && rec.Key.KeyVersion == key.KeyVersion {
 			continue
 		}
 		if activeCollectionOpen(&rec) {

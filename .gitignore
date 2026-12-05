@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+# root cloud env template (name has no leading dot; .env.* does not match)
+/env.cloud
 
 # Python
 .venv/

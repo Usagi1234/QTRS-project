@@ -2,8 +2,8 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,6 +34,10 @@ import (
 	"qtrs/internal/storage"
 	"qtrs/internal/testdb"
 )
+
+// Test seams only: production has no CLI/environment override for lifecycle or time authority.
+var lifecycleProbeFactory = func() delivery.LifecycleProbe { return &delivery.OSLifecycleProbe{} }
+var sessionStoreFactory = func(dir string) *delivery.SessionStore { return &delivery.SessionStore{Dir: dir} }
 
 func main() {
 	if len(os.Args) < 2 {
@@ -74,6 +78,10 @@ func main() {
 		if err := runSlot(args); err != nil {
 			fatal(err)
 		}
+	case "session":
+		if err := runSession(args); err != nil {
+			fatal(err)
+		}
 	case "review-revision":
 		if err := runReviewRevision(args); err != nil {
 			fatal(err)
@@ -107,10 +115,12 @@ Usage:
   qtrs migrate [--test-db]
   qtrs serve
   qtrs worker --mode research|notify
-  qtrs deliver --upstream <file> --report-id <id> [--spool-dir DIR] [--base-url URL] [--dry-stage] [--expect-sha256 HEX]
-  qtrs deliver --replay --report-id <id> [--spool-dir DIR] [--base-url URL]
+  qtrs deliver --upstream <file> --report-id <id> [--spool-dir DIR] [--base-url URL] [--dry-stage] [--expect-sha256 HEX] [--verdict PATH --verdict-sha256 HEX]
+  qtrs deliver --replay --report-id <id> [--spool-dir DIR] [--base-url URL] [--verdict PATH --verdict-sha256 HEX]
   qtrs slot claim|show|mark-staged|begin-drain|mark-done|mark-gap|mark-failed [flags]
-      (--owner auto|unique-id; --at/--boundary-utc; collection vs drain fence from JSON)
+      (--owner auto|unique-id; --at/--boundary-utc; optional --occurrence-utc for SlotKeyV2+armed session)
+  qtrs session arm|disarm|show [flags]
+      (arm: --anchor-at RFC3339 --interval DUR [--lateness DUR] [--max-items N])
   qtrs review-revision --event-id <v1:sha256:...> --status <status> [flags]
   qtrs notify-dispatch [--once]
   qtrs notify-acceptance-send --event-key <canonical> [--insert-fixed]
@@ -710,6 +720,8 @@ func runDeliver(args []string) (err error) {
 	baseURL := ""
 	reportID := ""
 	expectSHA := ""
+	verdictPath := ""
+	verdictSHA := ""
 	replay := false
 	dryStage := false
 	for i := 0; i < len(args); i++ {
@@ -737,6 +749,16 @@ func runDeliver(args []string) (err error) {
 		case "--expect-sha256":
 			if i+1 < len(args) {
 				expectSHA = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case "--verdict":
+			if i+1 < len(args) {
+				verdictPath = args[i+1]
+				i++
+			}
+		case "--verdict-sha256":
+			if i+1 < len(args) {
+				verdictSHA = strings.TrimSpace(args[i+1])
 				i++
 			}
 		case "--replay":
@@ -771,13 +793,38 @@ func runDeliver(args []string) (err error) {
 	}
 	token := cfg.DeliveryToken
 	spool := &delivery.Spool{Dir: spoolDir}
+	maxItems := cfg.SessionMaxItems
+	if maxItems == 0 {
+		maxItems = delivery.CompiledMaxItems
+	}
+	if _, _, err := delivery.EffectiveCaps(maxItems, delivery.CompiledLateness); err != nil {
+		return err
+	}
+	permits := &delivery.PermitStore{SpoolDir: spoolDir}
+	var sessions *delivery.SessionStore
+	if cfg.SessionDir != "" {
+		sessions = sessionStoreFactory(cfg.SessionDir)
+	}
+	gate := delivery.GateOpts{
+		MaxItems:          maxItems,
+		AllowNNDA:         true,
+		VerdictPath:       verdictPath,
+		VerdictSHA256:     verdictSHA,
+		Permits:           permits,
+		RequirePermit:     true,
+		RequirePayloadSHA: true,
+		PermitWant:        delivery.PermitRecord{ReportID: reportID},
+		Sessions:          sessions,
+		LifecycleProbe:    lifecycleProbeFactory(),
+	}
 
 	if replay {
 		rec, err := spool.Load(reportID)
 		if err != nil {
 			return err
 		}
-		client := &delivery.Client{Cfg: delivery.DeliveryConfig{BaseURL: baseURL, Token: token}}
+		gate.PermitWant.PayloadSHA256 = rec.PayloadSHA256
+		client := &delivery.Client{Cfg: delivery.DeliveryConfig{BaseURL: baseURL, Token: token}, Gate: gate}
 		out, err := client.DeliverWithRetry(context.Background(), spool, rec.ReportID)
 		if err != nil {
 			return err
@@ -825,6 +872,12 @@ func runDeliver(args []string) (err error) {
 	if built.ReportID != reportID {
 		return fmt.Errorf("report_id mismatch: flag=%s payload=%s", reportID, built.ReportID)
 	}
+	// Dry-stage: schema+count+report_id only (no verdict/permit POST gate).
+	if dryStage {
+		if err := delivery.ValidateFullGate(built.Payload, "", delivery.GateOpts{MaxItems: maxItems, DryStage: true}); err != nil {
+			return err
+		}
+	}
 	rec, err := spool.Stage(built.ReportID, built.Payload)
 	if err != nil {
 		return err
@@ -835,7 +888,9 @@ func runDeliver(args []string) (err error) {
 	if dryStage {
 		return nil
 	}
-	client := &delivery.Client{Cfg: delivery.DeliveryConfig{BaseURL: baseURL, Token: token}}
+	gate.PermitWant.ReportID = built.ReportID
+	gate.PermitWant.PayloadSHA256 = rec.PayloadSHA256
+	client := &delivery.Client{Cfg: delivery.DeliveryConfig{BaseURL: baseURL, Token: token}, Gate: gate}
 	out, err := client.DeliverWithRetry(context.Background(), spool, built.ReportID)
 	if err != nil {
 		return err
@@ -887,7 +942,8 @@ func envFileAllowedKey(k string) bool {
 		"QTRS_NOTIFICATION_OUTBOX_ENABLED", "QTRS_NOTIFICATION_DISPATCH_ENABLED",
 		"QTRS_NOTIFICATION_DISPATCH_ALLOW_EVENT_KEY", "QTRS_DISCORD_EXPECTED_CHANNEL_ID",
 		"DISCORD_WEBHOOK_URL", "LIVE_TRADING_ENABLED", "QTRS_SPOOL_DIR", "QTRS_DELIVERY_BASE_URL",
-		"QTRS_DELIVERY_TOKEN", "QTRS_SLOT_LEDGER_DIR", "QTRS_REVIEWER_BASE_URL", "QTRS_REVIEWER_TOKEN",
+		"QTRS_DELIVERY_TOKEN", "QTRS_SLOT_LEDGER_DIR", "QTRS_SESSION_DIR", "QTRS_SESSION_MAX_ITEMS",
+		"QTRS_SESSION_LATENESS", "QTRS_REVIEWER_BASE_URL", "QTRS_REVIEWER_TOKEN",
 		"TEST_DATABASE_URL", "QTRS_TEST_DB_APPROVED_IDENTITY":
 		return true
 	default:
@@ -966,6 +1022,7 @@ func runSlot(args []string) (err error) {
 	workflowID := ""
 	asset := ""
 	at := ""
+	occurrenceUTC := ""
 	owner := ""
 	reportID := ""
 	payloadSHA := ""
@@ -977,15 +1034,23 @@ func runSlot(args []string) (err error) {
 	for i := 0; i < len(flags); i++ {
 		switch flags[i] {
 		case "--ledger-dir":
-			i++; ledgerDir = flags[i]
+			i++
+			ledgerDir = flags[i]
 		case "--workflow-id":
-			i++; workflowID = flags[i]
+			i++
+			workflowID = flags[i]
 		case "--asset":
-			i++; asset = flags[i]
+			i++
+			asset = flags[i]
 		case "--at", "--boundary-utc":
-			i++; at = flags[i]
+			i++
+			at = flags[i]
+		case "--occurrence-utc":
+			i++
+			occurrenceUTC = flags[i]
 		case "--owner":
-			i++; owner = flags[i]
+			i++
+			owner = flags[i]
 		case "--fence":
 			i++
 			v, err := strconv.ParseInt(flags[i], 10, 64)
@@ -995,13 +1060,17 @@ func runSlot(args []string) (err error) {
 			fence = v
 			haveFence = true
 		case "--report-id":
-			i++; reportID = flags[i]
+			i++
+			reportID = flags[i]
 		case "--payload-sha256":
-			i++; payloadSHA = flags[i]
+			i++
+			payloadSHA = flags[i]
 		case "--reason":
-			i++; reason = flags[i]
+			i++
+			reason = flags[i]
 		case "--evidence":
-			i++; evidence = flags[i]
+			i++
+			evidence = flags[i]
 		case "--lease":
 			i++
 			d, err := time.ParseDuration(flags[i])
@@ -1027,9 +1096,16 @@ func runSlot(args []string) (err error) {
 		return fmt.Errorf("--workflow-id and --asset required")
 	}
 	var boundary time.Time
+	useOccurrence := strings.TrimSpace(occurrenceUTC) != ""
 	switch sub {
 	case "claim":
-		if at == "" {
+		if useOccurrence {
+			t, e := time.Parse(time.RFC3339, occurrenceUTC)
+			if e != nil {
+				return fmt.Errorf("--occurrence-utc must be RFC3339: %w", e)
+			}
+			boundary = t.UTC()
+		} else if at == "" {
 			boundary, err = delivery.BangkokSlotBoundary(time.Now().UTC())
 		} else {
 			t, e := time.Parse(time.RFC3339, at)
@@ -1039,19 +1115,32 @@ func runSlot(args []string) (err error) {
 			boundary, err = delivery.BangkokSlotBoundary(t)
 		}
 	default:
-		if at == "" {
-			return fmt.Errorf("--at (claim boundary_utc) required")
+		if useOccurrence {
+			t, e := time.Parse(time.RFC3339, occurrenceUTC)
+			if e != nil {
+				return fmt.Errorf("--occurrence-utc must be RFC3339: %w", e)
+			}
+			boundary = t.UTC()
+		} else {
+			if at == "" {
+				return fmt.Errorf("--at (claim boundary_utc) required")
+			}
+			boundary, err = time.Parse(time.RFC3339, at)
+			if err != nil {
+				return fmt.Errorf("--at must be RFC3339 UTC boundary: %w", err)
+			}
+			boundary = boundary.UTC()
 		}
-		boundary, err = time.Parse(time.RFC3339, at)
-		if err != nil {
-			return fmt.Errorf("--at must be RFC3339 UTC boundary: %w", err)
-		}
-		boundary = boundary.UTC()
 	}
 	if err != nil {
 		return err
 	}
-	key := delivery.SlotKey{WorkflowID: workflowID, Asset: asset, BoundaryUTC: boundary}
+	var key delivery.SlotKey
+	if useOccurrence {
+		key = delivery.SlotKeyV2(workflowID, asset, boundary)
+	} else {
+		key = delivery.SlotKey{WorkflowID: workflowID, Asset: asset, BoundaryUTC: boundary}
+	}
 	ledger := &delivery.SlotLedger{Dir: ledgerDir}
 	switch sub {
 	case "claim":
@@ -1064,6 +1153,31 @@ func runSlot(args []string) (err error) {
 				return err
 			}
 			owner = "inv-" + id
+		}
+		if useOccurrence {
+			sessionDir := cfg.SessionDir
+			if sessionDir == "" {
+				return fmt.Errorf("QTRS_SESSION_DIR required for --occurrence-utc claim")
+			}
+			spoolDir := cfg.SpoolDir
+			if spoolDir == "" {
+				return fmt.Errorf("QTRS_SPOOL_DIR required to issue permit on occurrence claim")
+			}
+			store := sessionStoreFactory(sessionDir)
+			rec, _, err := store.ClaimOccurrence(delivery.OccurrenceClaimOptions{
+				Probe:      lifecycleProbeFactory(),
+				CallerUTC:  boundary,
+				WorkflowID: workflowID,
+				Asset:      asset,
+				Owner:      owner,
+				Lease:      lease,
+				Ledger:     ledger,
+				Permits:    &delivery.PermitStore{SpoolDir: spoolDir, Now: store.Now},
+			})
+			if err != nil {
+				return err
+			}
+			return printSlotJSON(rec)
 		}
 		rec, err := ledger.Claim(key, owner, lease)
 		if err != nil {
@@ -1099,6 +1213,34 @@ func runSlot(args []string) (err error) {
 		if strings.TrimSpace(srec.PayloadSHA256) != payloadSHA {
 			return fmt.Errorf("mark-staged spool sha mismatch: flag=%s spool=%s", payloadSHA, srec.PayloadSHA256)
 		}
+		// F-1: mark-staged ALWAYS requires permit; L-2: live session/expiry/lifecycle before bind.
+		// F-3: payload sha bound once at mark-staged (requirePayloadBound=false until BindPayloadSHA).
+		ps := &delivery.PermitStore{SpoolDir: spoolDir}
+		issued, err := ps.Load(reportID)
+		if err != nil {
+			return fmt.Errorf("mark-staged permit required: %w", err)
+		}
+		sessionDir := cfg.SessionDir
+		if sessionDir == "" {
+			return fmt.Errorf("QTRS_SESSION_DIR required for mark-staged permit validation")
+		}
+		want := delivery.PermitRecord{
+			ReportID:       reportID,
+			SessionID:      issued.SessionID,
+			OccurrenceUTC:  issued.OccurrenceUTC,
+			FenceToken:     issued.FenceToken,
+			LifecycleToken: issued.LifecycleToken,
+			Epoch:          issued.Epoch,
+		}
+		if _, err := ps.RequirePermit(want, false, delivery.PermitValidation{
+			Sessions: sessionStoreFactory(sessionDir),
+			Probe:    lifecycleProbeFactory(),
+		}); err != nil {
+			return fmt.Errorf("mark-staged permit validation: %w", err)
+		}
+		if _, err := ps.BindPayloadSHA(reportID, payloadSHA); err != nil {
+			return err
+		}
 		if err := ledger.MarkStagedPayload(key, owner, fence, reportID, payloadSHA); err != nil {
 			return err
 		}
@@ -1129,6 +1271,29 @@ func runSlot(args []string) (err error) {
 		}
 		if strings.TrimSpace(srec.PayloadSHA256) != strings.TrimSpace(pre.PayloadSHA256) {
 			return fmt.Errorf("begin-drain spool sha mismatch: slot=%s spool=%s", pre.PayloadSHA256, srec.PayloadSHA256)
+		}
+		ps := &delivery.PermitStore{SpoolDir: spoolDir}
+		issued, err := ps.Load(pre.ReportID)
+		if err != nil {
+			return fmt.Errorf("begin-drain permit required: %w", err)
+		}
+		sessionDir := cfg.SessionDir
+		if sessionDir == "" {
+			return fmt.Errorf("QTRS_SESSION_DIR required for begin-drain permit validation")
+		}
+		if _, err := ps.RequirePermit(delivery.PermitRecord{
+			ReportID:       pre.ReportID,
+			PayloadSHA256:  pre.PayloadSHA256,
+			SessionID:      issued.SessionID,
+			OccurrenceUTC:  issued.OccurrenceUTC,
+			FenceToken:     issued.FenceToken,
+			LifecycleToken: issued.LifecycleToken,
+			Epoch:          issued.Epoch,
+		}, true, delivery.PermitValidation{
+			Sessions: sessionStoreFactory(sessionDir),
+			Probe:    lifecycleProbeFactory(),
+		}); err != nil {
+			return fmt.Errorf("begin-drain permit validation: %w", err)
 		}
 		rec, err := ledger.BeginDrain(key, owner)
 		if err != nil {
@@ -1174,6 +1339,132 @@ func runSlot(args []string) (err error) {
 		return printSlotJSON(rec)
 	default:
 		return fmt.Errorf("unknown slot subcommand %s", sub)
+	}
+}
+
+func runSession(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("session subcommand required: arm|disarm|show")
+	}
+	sub := args[0]
+	flags := args[1:]
+	anchorAt := ""
+	interval := ""
+	lateness := ""
+	maxItems := 0
+	sessionID := ""
+	for i := 0; i < len(flags); i++ {
+		switch flags[i] {
+		case "--anchor-at":
+			i++
+			anchorAt = flags[i]
+		case "--interval":
+			i++
+			interval = flags[i]
+		case "--lateness":
+			i++
+			lateness = flags[i]
+		case "--max-items":
+			i++
+			n, err := strconv.Atoi(flags[i])
+			if err != nil {
+				return fmt.Errorf("invalid --max-items")
+			}
+			maxItems = n
+		case "--session-id":
+			i++
+			sessionID = flags[i]
+		default:
+			return fmt.Errorf("unknown session flag %s", flags[i])
+		}
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if err := delivery.RefuseRaiseConfig(maxItems, 0, os.Getenv("QTRS_PRECHECK_MODE")); err != nil && maxItems > 0 {
+		return err
+	}
+	sessionDir := cfg.SessionDir
+	if sessionDir == "" {
+		return fmt.Errorf("QTRS_SESSION_DIR required")
+	}
+	if cfg.SessionMaxItems > delivery.CompiledMaxItems {
+		return delivery.RefuseRaiseConfig(cfg.SessionMaxItems, 0, "")
+	}
+	store := sessionStoreFactory(sessionDir)
+	switch sub {
+	case "arm":
+		if anchorAt == "" || interval == "" {
+			return fmt.Errorf("--anchor-at and --interval required")
+		}
+		at, err := time.Parse(time.RFC3339, anchorAt)
+		if err != nil {
+			return fmt.Errorf("--anchor-at must be RFC3339: %w", err)
+		}
+		iv, err := time.ParseDuration(interval)
+		if err != nil {
+			return fmt.Errorf("invalid --interval")
+		}
+		var late time.Duration
+		if lateness != "" {
+			late, err = time.ParseDuration(lateness)
+			if err != nil {
+				return fmt.Errorf("invalid --lateness")
+			}
+		} else if cfg.SessionLateness != "" {
+			late, err = time.ParseDuration(cfg.SessionLateness)
+			if err != nil {
+				return fmt.Errorf("QTRS_SESSION_LATENESS: %w", err)
+			}
+		} else {
+			late = delivery.CompiledLateness
+		}
+		if maxItems == 0 {
+			maxItems = cfg.SessionMaxItems
+		}
+		if maxItems == 0 {
+			maxItems = delivery.CompiledMaxItems
+		}
+		tok, ok, err := delivery.EvaluateLifecycle(lifecycleProbeFactory(), "")
+		if err != nil {
+			return fmt.Errorf("lifecycle snapshot failed: %w", err)
+		}
+		if !ok || tok == "" {
+			return fmt.Errorf("lifecycle snapshot empty")
+		}
+		rec, err := store.Arm(delivery.ArmOptions{
+			SessionID:      sessionID,
+			AnchorAt:       at,
+			Interval:       iv,
+			Lateness:       late,
+			MaxItems:       maxItems,
+			LifecycleToken: tok,
+		})
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(rec)
+	case "disarm":
+		rec, err := store.Disarm()
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(rec)
+	case "show":
+		rec, err := store.Load()
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(rec)
+	default:
+		return fmt.Errorf("unknown session subcommand %s", sub)
 	}
 }
 
@@ -1248,11 +1539,15 @@ func runReviewRevision(args []string) error {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--event-id":
-			i++; eventID = args[i]
+			i++
+			eventID = args[i]
 		case "--status":
-			i++; status = args[i]
+			i++
+			status = args[i]
 		case "--qualifier":
-			i++; qualifier = args[i]; haveQual = true
+			i++
+			qualifier = args[i]
+			haveQual = true
 		case "--feature-ready":
 			i++
 			v, err := strconv.ParseBool(args[i])
@@ -1263,9 +1558,12 @@ func runReviewRevision(args []string) error {
 			featureReady = v
 			haveFR = true
 		case "--reviewed-at":
-			i++; reviewedAt = args[i]
+			i++
+			reviewedAt = args[i]
 		case "--event-cluster-id":
-			i++; clusterID = args[i]; haveCluster = true
+			i++
+			clusterID = args[i]
+			haveCluster = true
 		case "--backfill-excluded":
 			i++
 			v, err := strconv.ParseBool(args[i])
@@ -1363,7 +1661,6 @@ func runReviewRevision(args []string) error {
 	return nil
 }
 
-
 func printSlotJSONCaptured(captured *strings.Builder, rec *delivery.SlotRecord) error {
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -1379,10 +1676,10 @@ func printSlotJSONCaptured(captured *strings.Builder, rec *delivery.SlotRecord) 
 
 // appendSanitizedExecLog best-effort evidence (NOT a hard gate).
 // Path: <parent(QTRS_SPOOL_DIR)>/logs/qtrs-exec.jsonl mode 0600.
- // Fields: ts, verb, argv (--env-file value redacted "***"), rc, stdout, stderr (truncated).
- // Never logs tokens/DSNs/env-file contents/payload bodies.
- // Attempts Sync after write; I/O errors ignored and must not change command rc/err.
- // Scope: deliver and slot subcommands only (not migrate/serve/worker/notify).
+// Fields: ts, verb, argv (--env-file value redacted "***"), rc, stdout, stderr (truncated).
+// Never logs tokens/DSNs/env-file contents/payload bodies.
+// Attempts Sync after write; I/O errors ignored and must not change command rc/err.
+// Scope: deliver and slot subcommands only (not migrate/serve/worker/notify).
 func appendSanitizedExecLog(verb string, argv []string, rc int, stdout, stderr string) {
 	cfg, err := loadConfig()
 	if err != nil || cfg.SpoolDir == "" {
