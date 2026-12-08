@@ -322,6 +322,57 @@ func (l *SlotLedger) Claim(key SlotKey, owner string, lease time.Duration) (*Slo
 	return out, err
 }
 
+// MarkCollecting atomically consumes a claimed handoff exactly once (single-use).
+//
+// Stage 1b of QTRS-P3-GO-SCHEDULER-DESIGN-001 R2: when the scheduler claims an
+// occurrence before sending a signed webhook delivery, the graph verifier must CONSUME
+// that handoff as its first action instead of merely reading it. Because SlotCollecting
+// is otherwise never written, a read-only verifier predicate of state==claimed stays
+// true for the whole collection window, so a replayed delivery carrying the legitimate
+// report_id/lease_owner/fence_token would verify again and start a second paid run.
+// This transition closes that window: the first delivery wins, every later one is
+// refused here with ErrSlotConflict.
+//
+// The lease owner, lease deadline and fence token are intentionally left unchanged, so
+// MarkStagedPayload and MarkFailed continue to work on the same collection fence.
+func (l *SlotLedger) MarkCollecting(key SlotKey, owner string, fence int64, reportID string) (*SlotRecord, error) {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return nil, fmt.Errorf("owner required (lease owner from claim)")
+	}
+	var out *SlotRecord
+	err := l.withSlotLock(key, func() error {
+		rec, err := l.loadUnlocked(key)
+		if err != nil {
+			return err
+		}
+		if rec.CollectionTerminal {
+			return slotConflict(fmt.Sprintf("slot already terminal %s (report_id=%s)", rec.State, rec.ReportID))
+		}
+		if rec.State == SlotCollecting {
+			return slotConflict(fmt.Sprintf("handoff_already_consumed report_id=%s owner=%s", rec.ReportID, rec.LeaseOwner))
+		}
+		if rec.State != SlotClaimed {
+			return slotConflict(fmt.Sprintf("slot state %s cannot mark-collecting (need claimed)", rec.State))
+		}
+		if rec.LeaseOwner != owner || rec.FenceToken != fence {
+			return fmt.Errorf("slot fence mismatch")
+		}
+		if reportID = strings.TrimSpace(reportID); reportID != "" && rec.ReportID != reportID {
+			return fmt.Errorf("report_id mismatch: claimed=%s handoff=%s", rec.ReportID, reportID)
+		}
+		rec.State = SlotCollecting
+		rec.UpdatedAt = l.now()
+		if err := l.writeAtomic(rec); err != nil {
+			return err
+		}
+		cp := *rec
+		out = &cp
+		return nil
+	})
+	return out, err
+}
+
 // MarkStaged is removed as a zero-sha entrypoint. Call MarkStagedPayload with a non-empty payloadSHA256.
 func (l *SlotLedger) MarkStaged(key SlotKey, owner string, fence int64, reportID string) error {
 	return fmt.Errorf("MarkStaged without payload_sha256 is forbidden; use MarkStagedPayload")

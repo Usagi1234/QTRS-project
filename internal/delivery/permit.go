@@ -204,6 +204,15 @@ func (p *PermitStore) BindPayloadSHA(reportID, payloadSHA string) (*PermitRecord
 type PermitValidation struct {
 	Sessions *SessionStore
 	Probe    LifecycleProbe
+
+	// RequireArmed demands rec.Armed == true with NO Stop-finish exception.
+	//
+	// The Stop-finish exception below exists so that work already BEGUN may finish, which
+	// is correct for mark-staged and begin-drain. A FIRST consume (mark-collecting) BEGINS
+	// work, so it must be strictly stricter: an occurrence handed off before a Stop must
+	// not start a collection on a session the Owner has already stopped. The zero value is
+	// false, so every existing caller keeps its current behaviour unchanged.
+	RequireArmed bool
 }
 
 // RequirePermit loads and validates immutable binding fields. When delivery
@@ -260,14 +269,14 @@ func (p *PermitStore) RequirePermit(want PermitRecord, requirePayloadBound bool,
 			want.Epoch == 0 || want.LifecycleToken == "" {
 			return nil, fmt.Errorf("%w: complete session_id, occurrence, fence, epoch, and lifecycle binding required", ErrPermitMismatch)
 		}
-		if err := validation[0].Sessions.validatePermitForDelivery(out, validation[0].Probe); err != nil {
+		if err := validation[0].Sessions.validatePermitForDelivery(out, validation[0].Probe, validation[0].RequireArmed); err != nil {
 			return nil, err
 		}
 	}
 	return out, err
 }
 
-func (s *SessionStore) validatePermitForDelivery(permit *PermitRecord, probe LifecycleProbe) error {
+func (s *SessionStore) validatePermitForDelivery(permit *PermitRecord, probe LifecycleProbe, requireArmed bool) error {
 	return s.withLock(func() error {
 		rec, err := s.loadUnlocked()
 		if err != nil {
@@ -293,6 +302,13 @@ func (s *SessionStore) validatePermitForDelivery(permit *PermitRecord, probe Lif
 			return fmt.Errorf("%w: deadline=%s now=%s", ErrPermitExpired, deadline.Format(time.RFC3339), now.Format(time.RFC3339))
 		}
 		if !rec.Armed {
+			// A FIRST consume may never ride the Stop-finish exception: permits are issued
+			// at claim time, so an unconsumed handoff always satisfies
+			// IssuedUTC <= DisarmedAt and would otherwise start new work on a stopped
+			// session.
+			if requireArmed {
+				return fmt.Errorf("%w: session is not armed; a first consume requires an armed session (no Stop-finish exception)", ErrPermitMismatch)
+			}
 			if rec.DisarmedAt == nil || rec.DisarmedAt.Before(permit.IssuedUTC) {
 				return fmt.Errorf("%w: session disarmed without valid Stop-finish state", ErrPermitMismatch)
 			}

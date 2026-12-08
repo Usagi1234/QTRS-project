@@ -30,6 +30,7 @@ import (
 	"qtrs/internal/intel"
 	"qtrs/internal/logging"
 	"qtrs/internal/notification"
+	qschedule "qtrs/internal/schedule"
 	"qtrs/internal/scheduler"
 	"qtrs/internal/storage"
 	"qtrs/internal/testdb"
@@ -74,12 +75,20 @@ func main() {
 		if err := runDeliver(args); err != nil {
 			fatal(err)
 		}
+	case "event-id":
+		if err := runEventID(args); err != nil {
+			fatal(err)
+		}
 	case "slot":
 		if err := runSlot(args); err != nil {
 			fatal(err)
 		}
 	case "session":
 		if err := runSession(args); err != nil {
+			fatal(err)
+		}
+	case "schedule":
+		if err := runSchedule(args); err != nil {
 			fatal(err)
 		}
 	case "review-revision":
@@ -117,10 +126,19 @@ Usage:
   qtrs worker --mode research|notify
   qtrs deliver --upstream <file> --report-id <id> [--spool-dir DIR] [--base-url URL] [--dry-stage] [--expect-sha256 HEX] [--verdict PATH --verdict-sha256 HEX]
   qtrs deliver --replay --report-id <id> [--spool-dir DIR] [--base-url URL] [--verdict PATH --verdict-sha256 HEX]
-  qtrs slot claim|show|mark-staged|begin-drain|mark-done|mark-gap|mark-failed [flags]
+  qtrs event-id --upstream <file> [--out <file>]
+      (offline DATA_CONTRACT §7.4 derivation: event_id is computed, never producer-authored.
+       Without --out it only reports and exits non-zero on any mismatch; --out refuses to overwrite.)
+  qtrs slot claim|show|mark-collecting|mark-staged|begin-drain|mark-done|mark-gap|mark-failed [flags]
       (--owner auto|unique-id; --at/--boundary-utc; optional --occurrence-utc for SlotKeyV2+armed session)
+      (mark-collecting: single-use consume of a pre-claimed handoff; --owner --fence required)
   qtrs session arm|disarm|show [flags]
       (arm: --anchor-at RFC3339 --interval DUR [--lateness DUR] [--max-items N])
+  qtrs schedule --workflow-id ID --asset SYM --interval DUR --secret-file PATH --route-url-file PATH
+      --producer-env-file PATH
+      [--anchor-at RFC3339] [--lateness DUR] [--max-attempts N] [--consumer-single-use] [--run-id ID]
+      (--producer-env-file is required: a signing secret aliasing the producer env file is refused)
+      (Owner-started foreground deterministic timer; never a daemon, never auto-started)
   qtrs review-revision --event-id <v1:sha256:...> --status <status> [flags]
   qtrs notify-dispatch [--once]
   qtrs notify-acceptance-send --event-key <canonical> [--insert-fixed]
@@ -1190,6 +1208,82 @@ func runSlot(args []string) (err error) {
 			return err
 		}
 		return printSlotJSON(rec)
+	case "mark-collecting":
+		// Stage 1b single-use consume, with the authority gate a FIRST consume requires.
+		//
+		// This is the graph verifier's single state-touching action: it validates, then
+		// consumes atomically, then re-validates. The earlier note that it must be called
+		// "as its FIRST action, before any other check" is SUPERSEDED and was wrong -
+		// epoch, armed state and live lifecycle must be established BEFORE the ledger
+		// transition, not after it.
+		//
+		// LINEARIZATION, stated honestly and NOT claimed to be atomic with the session:
+		// the three steps acquire their locks SEQUENTIALLY and never nested (permit then
+		// session, released; then the slot lock; then permit then session again), so no
+		// cross-store lock nesting and no lock-order inversion against mark-staged is
+		// introduced. The consequence is a point-in-time limit: a Stop or an OpenBot
+		// restart that lands AFTER the final validation cannot be detected here.
+		//   - pre-validation refusal  => no ledger consume and no permit write at all
+		//                                (a lifecycle denial may itself persist a disarm,
+		//                                which is the authority's own protective write).
+		//   - post-consume refusal    => the occurrence is DELIBERATELY LEFT in collecting
+		//                                for Owner recovery. Nothing is undone, no
+		//                                mark-failed, no re-claim, and no collection may
+		//                                proceed.
+		if owner == "" || !haveFence {
+			return fmt.Errorf("--owner --fence required (lease owner and collection fence from the claim)")
+		}
+		if !useOccurrence {
+			return fmt.Errorf("--occurrence-utc required (SlotKeyV2 handoff consume)")
+		}
+		if reportID == "" {
+			return fmt.Errorf("--report-id required (handoff identity cross-check; a consume without it is not single-use)")
+		}
+		if cfg.SpoolDir == "" {
+			return fmt.Errorf("QTRS_SPOOL_DIR required for handoff permit validation")
+		}
+		if cfg.SessionDir == "" {
+			return fmt.Errorf("QTRS_SESSION_DIR required for handoff permit validation")
+		}
+		ps := &delivery.PermitStore{SpoolDir: cfg.SpoolDir}
+		issued, err := ps.Load(reportID)
+		if err != nil {
+			return fmt.Errorf("handoff permit required (fail closed): %w", err)
+		}
+		// Cross-check the CALLER's asserted identity (from the signed handoff) against the
+		// permit the claim issued. The permit supplies session_id, epoch and the lifecycle
+		// token; the caller must already agree on occurrence and fence.
+		if issued.FenceToken != fence {
+			return fmt.Errorf("handoff fence mismatch: permit=%d flag=%d", issued.FenceToken, fence)
+		}
+		if !issued.OccurrenceUTC.UTC().Equal(key.BoundaryUTC.UTC()) {
+			return fmt.Errorf("handoff occurrence mismatch: permit=%s flag=%s",
+				issued.OccurrenceUTC.UTC().Format(time.RFC3339), key.BoundaryUTC.UTC().Format(time.RFC3339))
+		}
+		want := delivery.PermitRecord{
+			ReportID:       reportID,
+			SessionID:      issued.SessionID,
+			OccurrenceUTC:  issued.OccurrenceUTC,
+			FenceToken:     fence,
+			LifecycleToken: issued.LifecycleToken,
+			Epoch:          issued.Epoch,
+		}
+		validation := delivery.PermitValidation{
+			Sessions:     sessionStoreFactory(cfg.SessionDir),
+			Probe:        lifecycleProbeFactory(),
+			RequireArmed: true, // a first consume gets NO Stop-finish exception
+		}
+		if _, err := ps.RequirePermit(want, false, validation); err != nil {
+			return fmt.Errorf("handoff pre-consume validation (nothing consumed): %w", err)
+		}
+		rec, err := ledger.MarkCollecting(key, owner, fence, reportID)
+		if err != nil {
+			return err
+		}
+		if _, err := ps.RequirePermit(want, false, validation); err != nil {
+			return fmt.Errorf("handoff post-consume re-validation failed; occurrence left in collecting for Owner recovery, nothing undone, no collection may proceed: %w", err)
+		}
+		return printSlotJSONCaptured(&captured, rec)
 	case "mark-staged":
 		if owner == "" || !haveFence || reportID == "" {
 			return fmt.Errorf("--owner --fence --report-id required (collection fence)")
@@ -1727,4 +1821,170 @@ func appendSanitizedExecLog(verb string, argv []string, rc int, stdout, stderr s
 	}
 	_ = f.Sync()
 	_ = f.Close()
+}
+
+// runSchedule is the Owner-started, foreground deterministic occurrence timer.
+//
+// It is deliberately NOT a daemon, NOT a LaunchAgent and NOT auto-started: that is what
+// preserves "reboot requires a manual Start". No model is involved in timekeeping,
+// waiting or status. The route URL and the signing secret are read from files (never
+// from argv), the secret file must be 0600 and scheduler-only, and the scheduler never
+// creates either file.
+func runSchedule(args []string) error {
+	workflowID := ""
+	asset := ""
+	anchorAt := ""
+	interval := 4 * time.Hour
+	lateness := delivery.CompiledLateness
+	secretFile := ""
+	routeURLFile := ""
+	producerEnvFile := ""
+	runID := ""
+	maxAttempts := 3
+	consumerSingleUse := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--workflow-id":
+			i++
+			workflowID = args[i]
+		case "--asset":
+			i++
+			asset = args[i]
+		case "--anchor-at":
+			i++
+			anchorAt = args[i]
+		case "--interval":
+			i++
+			d, err := time.ParseDuration(args[i])
+			if err != nil {
+				return fmt.Errorf("invalid --interval")
+			}
+			interval = d
+		case "--lateness":
+			i++
+			d, err := time.ParseDuration(args[i])
+			if err != nil {
+				return fmt.Errorf("invalid --lateness")
+			}
+			lateness = d
+		case "--secret-file":
+			i++
+			secretFile = args[i]
+		case "--producer-env-file":
+			i++
+			// Metadata-only exclusion: the scheduler refuses a signing secret that
+			// resolves to this file or any alias of it. Its contents are never read.
+			producerEnvFile = args[i]
+		case "--route-url-file":
+			i++
+			routeURLFile = args[i]
+		case "--run-id":
+			i++
+			runID = args[i]
+		case "--max-attempts":
+			i++
+			n, err := strconv.Atoi(args[i])
+			if err != nil {
+				return fmt.Errorf("invalid --max-attempts")
+			}
+			maxAttempts = n
+		case "--consumer-single-use":
+			consumerSingleUse = true
+		default:
+			return fmt.Errorf("unknown schedule flag %s", args[i])
+		}
+	}
+	if workflowID == "" || asset == "" {
+		return fmt.Errorf("--workflow-id and --asset required")
+	}
+	if strings.TrimSpace(secretFile) == "" || strings.TrimSpace(routeURLFile) == "" {
+		return fmt.Errorf("--secret-file and --route-url-file required (fail closed; the scheduler creates neither)")
+	}
+	// The producer-env exclusion is MANDATORY and is checked before the signing secret is
+	// read and before any lock, claim or network action: a scheduler run must always
+	// declare the producer CLI env file so a secret that aliases it can be refused. No
+	// producer path is hardcoded or defaulted anywhere - the value is supplied per
+	// installation, and a blank value is a fail-closed error rather than "no exclusion".
+	if strings.TrimSpace(producerEnvFile) == "" {
+		return fmt.Errorf("--producer-env-file required (fail closed): the scheduler-only signing secret must be checked against the producer CLI env file, and no producer path is assumed by default")
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if cfg.SessionDir == "" {
+		return fmt.Errorf("QTRS_SESSION_DIR required")
+	}
+	if cfg.SlotLedgerDir == "" {
+		return fmt.Errorf("QTRS_SLOT_LEDGER_DIR required")
+	}
+	if cfg.SpoolDir == "" {
+		return fmt.Errorf("QTRS_SPOOL_DIR required (permits are issued at claim time)")
+	}
+	anchor := time.Now().UTC().Truncate(time.Minute)
+	if anchorAt != "" {
+		at, perr := time.Parse(time.RFC3339, anchorAt)
+		if perr != nil {
+			return fmt.Errorf("--anchor-at must be RFC3339: %w", perr)
+		}
+		anchor = at.UTC()
+	}
+	secret, err := qschedule.LoadSecret(secretFile, producerEnvFile)
+	if err != nil {
+		return err
+	}
+	rawURL, err := os.ReadFile(routeURLFile)
+	if err != nil {
+		return fmt.Errorf("route url file unreadable (fail closed): %w", err)
+	}
+	routeURL := strings.TrimSpace(string(rawURL))
+	if routeURL == "" {
+		return fmt.Errorf("route url file is empty (fail closed)")
+	}
+	if runID == "" {
+		id, idErr := delivery.NewULID()
+		if idErr != nil {
+			return idErr
+		}
+		runID = "sched-" + id
+	}
+
+	lock, err := qschedule.AcquireSingleton(cfg.SessionDir, qschedule.SingletonDiagnostics{SchedulerID: runID})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Release() }()
+
+	store := sessionStoreFactory(cfg.SessionDir)
+	ledger := &delivery.SlotLedger{Dir: cfg.SlotLedgerDir}
+	loop := &qschedule.Loop{
+		Clock:  delivery.SystemClock{},
+		Waiter: qschedule.RealWaiter{},
+		Port: &qschedule.DeliveryPort{
+			Sessions:   store,
+			Ledger:     ledger,
+			Permits:    &delivery.PermitStore{SpoolDir: cfg.SpoolDir, Now: store.Now},
+			Probe:      lifecycleProbeFactory(),
+			WorkflowID: workflowID,
+			Asset:      asset,
+			Lease:      time.Minute,
+		},
+		Sender: &qschedule.HTTPSender{},
+		Out:    os.Stdout,
+		Opts: qschedule.Options{
+			Anchor:            anchor,
+			Interval:          interval,
+			Lateness:          lateness,
+			WorkflowID:        workflowID,
+			Asset:             asset,
+			RouteURL:          routeURL,
+			Secret:            secret,
+			RunID:             runID,
+			MaxAttempts:       maxAttempts,
+			ConsumerSingleUse: consumerSingleUse,
+		},
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return loop.Run(ctx)
 }

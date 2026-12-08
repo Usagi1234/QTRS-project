@@ -759,3 +759,252 @@ SELECT status, attempts FROM notification_outbox WHERE event_key=$1`,
 		t.Fatalf("acceptance mutated status=%s/%s attempts=%d/%d", beforeStatus, afterStatus, beforeAttempts, afterAttempts)
 	}
 }
+
+// TestPersistedRetryDurabilityAndIdempotency drives the REAL Dispatcher and
+// HTTPDiscordTransport against a LOCAL fault-injecting httptest endpoint over a
+// real notification_outbox row, and asserts the persisted transitions plus
+// idempotency under one controlled single retry.
+//
+// Deliberately local-only: no external service is contacted, no second remote
+// message is sent, and no production row is touched. It runs under the existing
+// Phase-2 isolated-pool guard (openOutboxTestPool) and SKIPS when the approved
+// test-DB identity is absent. Time is injected through Outbox.Now, so backoff
+// windows need no wall-clock wait; leg 3 is the one exception and sleeps ~400ms
+// of real time inside its handler to force a client timeout.
+//
+// Scope note: this proves sender-plus-store behaviour. Remote delivery is
+// at-least-once — leg 3 deliberately creates an uncertain HTTP outcome (the
+// handler completes after the client gives up) and the production policy then
+// retries that row, which against a real endpoint would be a second delivery.
+// Terminal re-claim prevention and event_key dedupe are properties of OUR store
+// and prove nothing about receiver-side dedup or exactly-once remote effects.
+func TestPersistedRetryDurabilityAndIdempotency(t *testing.T) {
+	ctx, cancel, pool, approved, fallback := openOutboxTestPool(t)
+	defer cancel()
+	defer pool.Close()
+	truncateOutbox(t, ctx, pool, approved, fallback)
+
+	clock := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	o := &Outbox{Pool: pool, Enabled: true, MaxAttempts: 4, Now: func() time.Time { return clock }}
+
+	enqueue := func(eventID string) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := o.EnqueueEligibleRevision(ctx, tx, verifiedItem(eventID), 1); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type rowState struct {
+		status    string
+		attempts  int
+		nextAt    time.Time
+		lastErr   string
+		messageID string
+	}
+	readRow := func() rowState {
+		var st rowState
+		var lastErr, msgID *string
+		if err := pool.QueryRow(ctx, `
+SELECT status, attempts, next_attempt_at, last_error, message_id
+FROM notification_outbox ORDER BY id LIMIT 1`).Scan(&st.status, &st.attempts, &st.nextAt, &lastErr, &msgID); err != nil {
+			t.Fatal(err)
+		}
+		if lastErr != nil {
+			st.lastErr = *lastErr
+		}
+		if msgID != nil {
+			st.messageID = *msgID
+		}
+		return st
+	}
+	countRows := func() int {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM notification_outbox`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// --- Fault-injecting LOCAL endpoint. mode is switched by the test only.
+	var mu sync.Mutex
+	mode := "429"
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		m := mode
+		hits++
+		mu.Unlock()
+		switch m {
+		case "429":
+			w.Header().Set("Retry-After", "7")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"retry_after":7}`))
+		case "500":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "timeout":
+			time.Sleep(400 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"late","channel_id":"c-fault"}`))
+		default: // "ok" — always the SAME delivery id, i.e. a duplicate-id responder
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"m-dup-1","channel_id":"c-fault"}`))
+		}
+	}))
+	defer srv.Close()
+	setMode := func(m string) {
+		mu.Lock()
+		mode = m
+		mu.Unlock()
+	}
+	hitCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return hits
+	}
+
+	client := srv.Client()
+	client.Timeout = 150 * time.Millisecond // makes the "timeout" mode deterministic
+	tr := &HTTPDiscordTransport{WebhookURL: srv.URL, ExpectedChannelID: "c-fault", Client: client}
+	d := &Dispatcher{Outbox: o, Transport: tr, Owner: "test-retry", BatchSize: 1, Enabled: true}
+
+	// ---------- Leg 1: 429 classified retryable and durably rescheduled.
+	// The injected Retry-After is parsed into SendResult.RetryAfter by
+	// transport.go but intentionally discarded by dispatcher.go:52 (`_ =
+	// res.RetryAfter`); MarkRetry schedules purely from NextBackoff. So this leg
+	// neither asserts nor could assert that Retry-After is honoured.
+	enqueue("v1:sha256:" + strings.Repeat("b", 64))
+	if n, err := d.RunOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("leg1 claimed=%d err=%v", n, err)
+	}
+	st := readRow()
+	if st.status != StatusPending {
+		t.Fatalf("leg1 status=%s want=%s", st.status, StatusPending)
+	}
+	if st.attempts != 1 {
+		t.Fatalf("leg1 attempts=%d want=1", st.attempts)
+	}
+	if !st.nextAt.After(clock) {
+		t.Fatalf("leg1 next_attempt_at=%v not after clock=%v", st.nextAt, clock)
+	}
+	// last_error must survive in the row so a failure stays diagnosable. No
+	// redaction claim is made here: this endpoint is 127.0.0.1, so no
+	// credential-shaped text can reach the column and such an assertion could
+	// not fail. Redaction is proved against the real redactor by
+	// TestLastErrorRedactionOnSecretBearingErrors (errString / truncateErr).
+	if strings.TrimSpace(st.lastErr) == "" {
+		t.Fatal("leg1 last_error empty; failures must be recorded")
+	}
+	firstNext := st.nextAt
+
+	// Not re-claimable before next_attempt_at: the backoff is honoured by the claim query.
+	if n, err := d.RunOnce(ctx); err != nil || n != 0 {
+		t.Fatalf("leg1 premature claim=%d err=%v (row must wait for next_attempt_at)", n, err)
+	}
+	if got := readRow().attempts; got != 1 {
+		t.Fatalf("leg1 attempts changed to %d by a premature run", got)
+	}
+
+	// ---------- Leg 2: 5xx also retryable; backoff window advances again.
+	setMode("500")
+	clock = firstNext.Add(time.Second)
+	if n, err := d.RunOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("leg2 claimed=%d err=%v", n, err)
+	}
+	st = readRow()
+	if st.status != StatusPending || st.attempts != 2 {
+		t.Fatalf("leg2 status=%s attempts=%d want=pending/2", st.status, st.attempts)
+	}
+	if !st.nextAt.After(clock) || !st.nextAt.After(firstNext) {
+		t.Fatalf("leg2 next_attempt_at=%v did not advance (clock=%v prev=%v)", st.nextAt, clock, firstNext)
+	}
+
+	// ---------- Leg 3: a transport timeout is retryable, not a silent drop.
+	setMode("timeout")
+	clock = st.nextAt.Add(time.Second)
+	if n, err := d.RunOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("leg3 claimed=%d err=%v", n, err)
+	}
+	st = readRow()
+	if st.status != StatusPending || st.attempts != 3 {
+		t.Fatalf("leg3 status=%s attempts=%d want=pending/3", st.status, st.attempts)
+	}
+
+	// ---------- Leg 4: at MaxAttempts the row stops retrying forever.
+	setMode("500")
+	clock = st.nextAt.Add(time.Second)
+	if n, err := d.RunOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("leg4 claimed=%d err=%v", n, err)
+	}
+	st = readRow()
+	if st.attempts != 4 {
+		t.Fatalf("leg4 attempts=%d want=4", st.attempts)
+	}
+	if st.status != StatusDead {
+		t.Fatalf("leg4 status=%s want=%s at MaxAttempts", st.status, StatusDead)
+	}
+	clock = st.nextAt.Add(24 * time.Hour)
+	if n, err := d.RunOnce(ctx); err != nil || n != 0 {
+		t.Fatalf("leg4 dead row reclaimed=%d err=%v", n, err)
+	}
+	if countRows() != 1 {
+		t.Fatalf("retry legs created %d rows; one logical event must stay one row", countRows())
+	}
+
+	// ---------- Leg 5: success, then ONE controlled single retry — no duplicate effect.
+	truncateOutbox(t, ctx, pool, approved, fallback)
+	setMode("ok")
+	clock = time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)
+	item := verifiedItem("v1:sha256:" + strings.Repeat("c", 64))
+	enqueue(item.EventID)
+	before := hitCount()
+	if n, err := d.RunOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("leg5 claimed=%d err=%v", n, err)
+	}
+	st = readRow()
+	if st.status != StatusSent {
+		t.Fatalf("leg5 status=%s want=%s", st.status, StatusSent)
+	}
+	if st.messageID == "" {
+		t.Fatal("leg5 sent row has empty message_id")
+	}
+	if got := hitCount() - before; got != 1 {
+		t.Fatalf("leg5 made %d local POSTs, want exactly 1", got)
+	}
+
+	// The one controlled retry: a terminal row must not be claimed again, so the
+	// duplicate-id responder cannot be reached a second time.
+	clock = clock.Add(72 * time.Hour)
+	if n, err := d.RunOnce(ctx); err != nil || n != 0 {
+		t.Fatalf("leg5 terminal row reclaimed=%d err=%v", n, err)
+	}
+	if got := hitCount() - before; got != 1 {
+		t.Fatalf("leg5 controlled retry produced %d POSTs, want 1", got)
+	}
+
+	// Idempotency by construction: re-enqueueing the SAME logical event is deduped
+	// by notification_outbox_event_key_unique, so no second effect can be created.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.EnqueueEligibleRevision(ctx, tx, item, 1); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("re-enqueue of the same event must be deduped, not error: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if countRows() != 1 {
+		t.Fatalf("re-enqueue produced %d rows; want 1 (event_key dedup)", countRows())
+	}
+	if final := readRow(); final.status != StatusSent || final.messageID != st.messageID {
+		t.Fatalf("re-enqueue disturbed the terminal row: status=%s message_id=%q", final.status, final.messageID)
+	}
+}

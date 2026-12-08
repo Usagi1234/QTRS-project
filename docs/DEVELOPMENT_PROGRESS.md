@@ -12,7 +12,7 @@ This file is the **status source of truth**.
 | 0 | Project Planning, Documentation, Schema Validation | **DONE** (QTRS-P0-CLOSE): Reviewer R2 **PASS** (R-1 RESOLVED); Chief Analyst **READY_FOR_PHASE_1**; Owner conditional acceptance recorded; N1/N2/L2 remain deferred |
 | 1 | Go Backend / PostgreSQL / Docker Foundation | **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P1-001-CLOSE): Owner accepted QTRS-P1-001/r1; Reviewer **PASS**; RV-P1-001..004 deferred |
 | 2 | News Intelligence + Authenticated Ingest | **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P2-001/r3; Owner APR-004 acceptance 2026-12-01T07:32:21.843Z; Chief Analyst **READY_FOR_OWNER**; final Reviewer **PASS** `ready_for_final=true` `blocker_count=0`; RV-P2-002 **RESOLVED**; RV-P2-005 code-remediated in P3-001/r1 pending Reviewer DB verify; RV-P2-006 remains **DEFERRED**) |
-| 3 | OpenBot + Discord Integration | **IN_PROGRESS** (QTRS-P3-001/r1 Developer implementation: source + draft ops + fake/local tests; disposable writes / runtime / Discord / schedule remain gated) |
+| 3 | OpenBot + Discord Integration | **NOT_READY** / **PAUSED** (Owner-authorized pause 2026-12-07; not accepted, not closed). Proven: canonical `event_id` derivation + offline tests + side-by-side CLI + applied workflow rev 66; one real Discord delivery with verified destination; retry/idempotency tests. **Never proven:** live Chief join, C3 production drain, `deliver --replay` ingest, `review-revision`. Earlier status for this row was IN_PROGRESS under QTRS-P3-001/r1 |
 | 4–12 | Market data → optional live | Not started (see `QTRS_ROADMAP.md`) |
 
 ## This Developer pass (identity + review fixes)
@@ -223,7 +223,7 @@ Developer delivered:
 - Deferred RV-P1-001, RV-P1-003, RV-P1-004, RV-P2-005, RV-P2-006 remain open per `docs/DEFERRED_FINDINGS.md`
 - RV-P1-004 / uncommitted r3 identity: next separately Owner-authorized commit (hash-based identity meanwhile)
 - Separate Owner decision for disposable test-instance lifecycle/cleanup
-- Phase 3 remains **NOT_STARTED** / **NOT_AUTHORIZED** (M2 spans Phase 2–3; Phase 2 closed does not complete all of M2)
+- Phase 3 remains **NOT_STARTED** / **NOT_AUTHORIZED** (M2 spans Phase 2–3; Phase 2 closed does not complete all of M2) — *historical statement as of this entry; superseded 2026-12-07 by **NOT_READY / PAUSED**. M2 is still incomplete.*
 
 ## APR-007 stage1 correction (no DB writes) — 2026-12-01T19:27:12Z
 - Bounded source corrections: serve-integrated dispatcher (default OFF), acceptance one-attempt consume fence, strict Discord ack/destination, wrapper 0600/owner hardening, private runtime drafts under ops/runtime-draft, slot payload_sha256 field.
@@ -255,3 +255,66 @@ Developer delivered:
 - D-1: **OWNER_ACCEPTED_EVIDENCE_LIMITATION** (not recovered/RESOLVED). D-3: MarkFailed persists `failed_owner` + required evidence; CLI `--evidence` non-blank.
 - Acceptance fixtures → `CanonicalAcceptanceBudgetEventKey`; +4 guarded DB tests (canonical success, concurrent one-winner, noncanonical refusal, pending excluded from ClaimBatch+AllowKey).
 - Non-DB one-shot only this stage; DB SKIPs counted separately. STOP at IMPLEMENTATION_DONE_FOR_PREWRITE (no 15432/dualbuild).
+
+## QTRS-P3-EVENT-ID-FINAL-001 root cause + correction — 2026-12-07
+- **Root cause (proven offline, not inferred):** the pipeline let the LLM Researcher **author** `event_id`. Backend derivation is contract-correct; the producer's digest was wrong. Retained input of failed run `8c817e87-111e-4b8a-a4a6-e286ade86cb0` / report `01M970P6JJTB9BX6GKXSPXM2X3`: claimed `cc5497c3…`, derived per §7.4 `7dc6a3e0…`. A sweep of **480 enumerated** §7.4 normalization variants (asset, source_key, url_or_empty, published_at_or_day, title_normalized, ensure_ascii, separators) reproduced the claimed digest **zero** times ⇒ not a normalization disagreement **within that enumerated space**. The sweep is **not exhaustive** over all possible functions, and the **generating process of the claimed digest is not established and was not investigated**. The same producer emitted a correct digest on 2026-12-06 (`01M95HPX…` MATCH) ⇒ non-deterministic producer, not a broken backend.
+- **DATA_CONTRACT §7.4 unchanged.** `intel.ComputeEventID` cross-checked against an independent implementation of §7.4's pinned Python `json.dumps(sort_keys=True, separators=(',',':'), ensure_ascii=False)` form — identical digest.
+- **Fix:** new offline verb `qtrs event-id --upstream <in> [--out <out>]` derives identity deterministically. No network/DB/spool/slot/session effect; refuses missing §7.4 identity inputs instead of inventing; refuses to overwrite `--out`; leaves the producer file intact as evidence. **No validation weakened** — `deliver` still verifies and still quarantines a mismatch.
+- **Tests (executed, non-DB):** `go test ./cmd/qtrs/... ./internal/intel/... -count=1` → both packages **ok**; `go vet` clean. New pinned vector `fixtures/news/event_id_mismatch_run8c817e87.upstream.json` (`fa8fe5e6…`, byte-identical to the retained artefact) drives an end-to-end offline reproduction: before = `quarantined_local` / `event_id_mismatch`, after derivation = passes the real adapter with `report_id` unchanged. Negative test pins that the producer-authored digest is **still rejected**.
+- **Not applied:** the workflow node correction (canonical-ID giver must call `event-id` before `deliver --dry-stage`). OpenBot's native gate refuses workflow edits outside a person-started turn; exact candidate text prepared for Owner application. Schedule OFF, no backend restart, no commit/push, no Phase 4, no E2E execution.
+
+## QTRS-P3-PAUSE-P4-PLAN-001/r1 — formal Phase 3 pause record — 2026-12-07
+**Phase 3: NOT_READY / PAUSED under Owner-authorized pause. Not accepted. Not closed.** Documentation-only task: no
+source, schema, runtime, workflow, schedule or database change.
+
+### Present state, read-only verified
+- Schedule **OFF**; producer session `01M97V0RR8GWRYXQWZSJ4JGA64` **disarmed** at `2026-12-07T08:49:55.193883Z`,
+  `last_occurrence_utc = null`; **no** `qtrs schedule` process (key-filtered state read only — no verb that prints
+  secrets was used).
+- Preserved: all source; applied workflow revision **66**; both binaries (`qtrs` `c2819a2b…`,
+  `qtrs-eventid-r2-20261207` `a3e9cd04…`); the retained producer payload `fa8fe5e6…`; every prior receipt, the slot
+  ledger, `logs/qtrs-exec.jsonl` and the verdict artefacts.
+
+### Completed and proven
+1. **Deterministic `event_id` derivation.** Root cause of the ingest failure proven from retained inputs: the graph
+   let the LLM producer *author* the digest. Backend derivation conforms to DATA_CONTRACT §7.4 (contract unchanged,
+   cross-checked against an independent implementation of its pinned form). Correction: offline verb
+   `qtrs event-id`, which derives rather than trusts, refuses incomplete identity inputs and weakens no validation.
+2. **Offline tests executed:** `go build`, `go vet` clean, `go test ./cmd/... ./internal/...` → all packages ok;
+   139 PASS / 12 SKIP / 0 FAIL across `cmd/qtrs` + `internal/intel` + `internal/delivery` (skips: 9 DB/clearance,
+   2 fixture-gate, 1 OS-lifecycle). Pinned regression vector reproduces the failure and its fix end to end through
+   the real adapter.
+3. **Side-by-side CLI installed** without overwriting the running binary or restarting the backend; verb parity
+   proven against the previous binary.
+4. **Workflow revision 66 applied** — exactly one node changed, 74 nodes / 78 edges unchanged, edge set identical,
+   applied text byte-identical to the reviewed candidate.
+5. **Discord delivery (valid reused evidence, but ATTESTED — not independently queried):** one real terminal message
+   with a verified destination (`message_id` present, exact expected channel, `?wait=true` forced), semantic payload
+   equality, one POST and no retry. **Evidence class:** these figures rest on **Developer-attested receipts,
+   structurally corroborated by the transport contract** — the transport unconditionally appends `wait=true` and
+   records `sent`/`http-ok` only on a non-empty message id **and** an exact `ExpectedChannelID` match, which makes
+   the attested row state non-producible by a bodiless 204 or a mismatched channel. They were **not independently
+   queried**: no DB access was authorized, no raw GET/dispatch transcript was retained, and the stored row was never
+   observed by anyone but the Developer.
+6. **Retry, terminal status and store idempotency: fully executed evidence** — tests ran against the real dispatcher
+   and a real persisted row. This item needs no attestation caveat.
+
+### Never proven — the open exit-gate item
+**Real news ingested end to end has NOT been demonstrated.** The live Chief identity-provenance join, the C3
+production drain (`mark-staged` → `begin-drain` → `deliver --replay` → `mark-done`), the `deliver --replay` ingest
+write and `review-revision` have **never executed successfully in any run**. A native workflow run status of `done`
+must not be read as an end-to-end PASS. Independent phase review PASS is likewise outstanding.
+
+### Recorded separately: the 2026-12-07 timing incident and the stopped attempt
+Distinct from the Phase 3 result and **not** evidence about the pipeline. Under an E2E card the Developer derived the
+anchor `T` from its own tool clock after failing to obtain authoritative Owner message metadata, which the card had
+forbidden; the authoritative Owner timestamp was `2026-12-07T08:35:36.438Z`, so the approved preflight deadline and
+occurrence had already passed before the session was armed at `08:48:09.480639Z`. On the Chief Analyst's stop
+directive the attempt was stopped in the approved order — disarm `08:49:55.193883Z`, then SIGTERM to the scheduler
+PID at `08:50:00Z`, no surviving process. **Outcome: no occurrence fired, no handoff POST, no slot claim, no slot
+ledger entry, no spool write, no DB write, no Discord request, no publication-approval click.** The card is treated
+as expired unused; no rescheduling was proposed.
+
+### Pending Owner decisions
+Resuming Phase 3; the Phase 4 / roadmap / cloud proposal in `docs/PHASE4_MARKET_DATA_PROPOSAL.md`; and the
+token-bearing artefact handling in `docs/TOKEN_ARTEFACT_HANDLING_PROPOSAL.md`. All three are **unapproved**.

@@ -1116,3 +1116,256 @@ func TestCLIDeliverGateVerdictPermitExpiryAndSessionCap(t *testing.T) {
 		}
 	})
 }
+
+// The mark-collecting verb is the graph verifier's single-use consume. It requires the
+// SlotKeyV2 occurrence plus the lease owner and collection fence, and the second call
+// for the same handoff is refused.
+// INTEGRATION-CLOSEOUT item B. The handoff consume now carries the authority gate a
+// FIRST consume requires: a mandatory --report-id, then validate -> atomic consume ->
+// re-validate, with rec.Armed == true demanded unconditionally. Socket-free, DB-free,
+// credential-free: synthetic t.TempDir() state with an injected clock and probe.
+func TestSlotCLIMarkCollectingSingleUse(t *testing.T) {
+	occ := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	clock, sessionDir, ledgerDir, _ := setupSessionCLI(t, occ.Add(time.Minute), cliProbe(4242, "boot-consume-cli"))
+	armCLIPermitAuthority(t, clock, sessionDir, occ)
+	c := claimForConsume(t, occ)
+	occS := occ.Format(time.RFC3339)
+
+	base := []string{"mark-collecting", "--workflow-id", consumeWorkflowID, "--asset", "BTCUSDT"}
+	with := func(extra ...string) []string { return append(append([]string{}, base...), extra...) }
+
+	if err := runSlot(with("--occurrence-utc", occS, "--owner", c.owner)); err == nil {
+		t.Fatal("missing --fence must fail")
+	}
+	if err := runSlot(with("--owner", c.owner, "--fence", c.fence)); err == nil {
+		t.Fatal("missing --occurrence-utc must fail")
+	}
+	// --report-id is now MANDATORY: without it the identity cross-check is absent.
+	err := runSlot(with("--occurrence-utc", occS, "--owner", c.owner, "--fence", c.fence))
+	if err == nil || !strings.Contains(err.Error(), "--report-id required") {
+		t.Fatalf("missing --report-id must fail closed, got %v", err)
+	}
+	// A wrong report-id must not consume anything.
+	if err := runSlot(with("--occurrence-utc", occS, "--owner", c.owner, "--fence", c.fence,
+		"--report-id", "not-the-handoff-report")); err == nil {
+		t.Fatal("a mismatched --report-id must fail")
+	}
+	// Wrong fence and wrong occurrence.
+	if err := runSlot(with("--occurrence-utc", occS, "--owner", c.owner, "--fence", "999999",
+		"--report-id", c.reportID)); err == nil {
+		t.Fatal("a mismatched --fence must fail")
+	}
+	if err := runSlot(with("--occurrence-utc", occ.Add(4*time.Hour).Format(time.RFC3339),
+		"--owner", c.owner, "--fence", c.fence, "--report-id", c.reportID)); err == nil {
+		t.Fatal("a wrong occurrence must fail")
+	}
+	// Nothing above may have consumed the handoff.
+	assertSlotState(t, ledgerDir, consumeWorkflowID, occ, delivery.SlotClaimed)
+
+	rec := mustConsume(t, with("--occurrence-utc", occS, "--owner", c.owner, "--fence", c.fence,
+		"--report-id", c.reportID))
+	if rec["state"] != "collecting" {
+		t.Fatalf("state=%v want collecting", rec["state"])
+	}
+
+	// Single use.
+	err = runSlot(with("--occurrence-utc", occS, "--owner", c.owner, "--fence", c.fence,
+		"--report-id", c.reportID))
+	if err == nil || !strings.Contains(err.Error(), "handoff_already_consumed") {
+		t.Fatalf("second consume=%v want handoff_already_consumed", err)
+	}
+}
+
+// H-2 regression at the CLI: an occurrence handed off BEFORE a Stop must not start a
+// collection. The Stop-finish exception is correct for verbs that FINISH work and must
+// never admit a FIRST consume.
+func TestSlotCLIMarkCollectingRefusesAfterStop(t *testing.T) {
+	occ := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	clock, sessionDir, ledgerDir, _ := setupSessionCLI(t, occ.Add(time.Minute), cliProbe(4242, "boot-consume-stop"))
+	store, _ := armCLIPermitAuthority(t, clock, sessionDir, occ)
+	c := claimForConsume(t, occ)
+
+	clock.Set(occ.Add(2 * time.Minute))
+	if _, err := store.Disarm(); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runSlot([]string{"mark-collecting", "--workflow-id", consumeWorkflowID, "--asset", "BTCUSDT",
+		"--occurrence-utc", occ.Format(time.RFC3339), "--owner", c.owner, "--fence", c.fence,
+		"--report-id", c.reportID})
+	if err == nil {
+		t.Fatal("a first consume after Stop must be refused")
+	}
+	if !strings.Contains(err.Error(), "pre-consume validation") || !strings.Contains(err.Error(), "not armed") {
+		t.Fatalf("refusal must name the pre-consume armed check, got %v", err)
+	}
+	// A pre-validation refusal consumes nothing: the slot is untouched.
+	assertSlotState(t, ledgerDir, consumeWorkflowID, occ, delivery.SlotClaimed)
+}
+
+// A stale lifecycle token while the session is still ARMED must be refused before the
+// consume. The restart is modelled by changing the probe identity: nothing is restarted.
+func TestSlotCLIMarkCollectingRefusesStaleLifecycleWhileArmed(t *testing.T) {
+	occ := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	probe := cliProbe(4242, "boot-consume-stale")
+	clock, sessionDir, ledgerDir, _ := setupSessionCLI(t, occ.Add(time.Minute), probe)
+	store, _ := armCLIPermitAuthority(t, clock, sessionDir, occ)
+	c := claimForConsume(t, occ)
+
+	rec, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Armed {
+		t.Fatal("the session must still be armed for this case to mean anything")
+	}
+	// A different live OpenBot identity => a different lifecycle token.
+	lifecycleProbeFactory = func() delivery.LifecycleProbe { return cliProbe(5151, "boot-consume-stale") }
+
+	err = runSlot([]string{"mark-collecting", "--workflow-id", consumeWorkflowID, "--asset", "BTCUSDT",
+		"--occurrence-utc", occ.Format(time.RFC3339), "--owner", c.owner, "--fence", c.fence,
+		"--report-id", c.reportID})
+	if err == nil {
+		t.Fatal("a stale lifecycle token must be refused even while armed")
+	}
+	if !strings.Contains(err.Error(), "pre-consume validation") {
+		t.Fatalf("refusal must come from the pre-consume gate, got %v", err)
+	}
+	assertSlotState(t, ledgerDir, consumeWorkflowID, occ, delivery.SlotClaimed)
+}
+
+const consumeWorkflowID = "wf-consume"
+
+type consumeClaim struct {
+	reportID string
+	owner    string
+	fence    string
+}
+
+// claimForConsume performs the claim through the CLI, so the permit the consume validates
+// is the one a real claim issues.
+func claimForConsume(t *testing.T, occ time.Time) consumeClaim {
+	t.Helper()
+	rec := mustConsume(t, []string{"claim", "--workflow-id", consumeWorkflowID, "--asset", "BTCUSDT",
+		"--occurrence-utc", occ.Format(time.RFC3339), "--owner", "auto"})
+	if rec["state"] != "claimed" {
+		t.Fatalf("claim state=%v", rec["state"])
+	}
+	return consumeClaim{
+		reportID: rec["report_id"].(string),
+		owner:    rec["lease_owner"].(string),
+		fence:    strconv.FormatInt(int64(rec["fence_token"].(float64)), 10),
+	}
+}
+
+// mustConsume runs a slot subcommand and decodes its JSON stdout.
+func mustConsume(t *testing.T, args []string) map[string]any {
+	t.Helper()
+	old := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	err := runSlot(args)
+	_ = w.Close()
+	os.Stdout = old
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(r)
+	if err != nil {
+		t.Fatalf("args=%v err=%v out=%q", args, err, buf.String())
+	}
+	var rec map[string]any
+	if jerr := json.Unmarshal(buf.Bytes(), &rec); jerr != nil {
+		t.Fatalf("output=%q err=%v", buf.String(), jerr)
+	}
+	return rec
+}
+
+func assertSlotState(t *testing.T, ledgerDir, workflowID string, occ time.Time, want string) {
+	t.Helper()
+	ledger := &delivery.SlotLedger{Dir: ledgerDir}
+	rec, err := ledger.Load(delivery.SlotKeyV2(workflowID, "BTCUSDT", occ))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.State != want {
+		t.Fatalf("slot state=%s want %s (a refusal must not consume)", rec.State, want)
+	}
+}
+
+// The schedule verb refuses a run whose producer-env exclusion is missing or blank, and
+// it does so BEFORE reading the signing secret and before any lock, claim or network
+// action. Socket-free and runtime-free: every path below returns an error during flag
+// validation or during secret validation, so no listener, session, ledger or permit is
+// ever touched. All files are synthetic TempDir fixtures; no real secret or producer
+// file is read.
+func TestScheduleCLIRequiresProducerEnvExclusionBeforeSecretRead(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := writeMinimalConfig(t)
+	t.Setenv("QTRS_CONFIG", cfgPath)
+	t.Setenv("QTRS_ASSETS_CONFIG", filepath.Join(repoRoot(t), "configs", "assets.yaml"))
+	t.Setenv("DATABASE_URL", "postgres://qtrs:qtrs@127.0.0.1:5432/qtrs_dev?sslmode=disable")
+	t.Setenv("LIVE_TRADING_ENABLED", "false")
+	t.Setenv("QTRS_SESSION_DIR", filepath.Join(dir, "session"))
+	t.Setenv("QTRS_SLOT_LEDGER_DIR", filepath.Join(dir, "ledger"))
+	t.Setenv("QTRS_SPOOL_DIR", filepath.Join(dir, "spool"))
+
+	// A path that does NOT exist: if the producer check were ordered after the secret
+	// read, the error would be about an unavailable secret instead.
+	absentSecret := filepath.Join(dir, "absent-secret")
+	routeFile := filepath.Join(dir, "route.url")
+	if err := os.WriteFile(routeFile, []byte("https://relay.invalid/v1/webhooks/synthetic\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseArgs := []string{
+		"--workflow-id", "wf-cli-sched", "--asset", "BTCUSDT", "--interval", "4h",
+		"--secret-file", absentSecret, "--route-url-file", routeFile,
+	}
+
+	// (a) flag omitted entirely
+	err := runSchedule(baseArgs)
+	if err == nil || !strings.Contains(err.Error(), "--producer-env-file required") {
+		t.Fatalf("missing --producer-env-file must fail closed, got %v", err)
+	}
+	// (b) flag present but blank
+	err = runSchedule(append(append([]string{}, baseArgs...), "--producer-env-file", "   "))
+	if err == nil || !strings.Contains(err.Error(), "--producer-env-file required") {
+		t.Fatalf("blank --producer-env-file must fail closed, got %v", err)
+	}
+	// Neither rejection may have created any runtime state.
+	for _, sub := range []string{"session", "ledger", "spool"} {
+		if _, statErr := os.Stat(filepath.Join(dir, sub)); statErr == nil {
+			t.Fatalf("flag rejection must not create %s state", sub)
+		}
+	}
+
+	// (c) secret and producer env are the SAME synthetic file: refused as an alias.
+	same := filepath.Join(dir, "qtrs-producer-cli.env")
+	if err := os.WriteFile(same, []byte("SYNTHETIC_FIXTURE_NOT_A_SECRET_VALUE_0123456789\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = runSchedule([]string{
+		"--workflow-id", "wf-cli-sched", "--asset", "BTCUSDT", "--interval", "4h",
+		"--secret-file", same, "--route-url-file", routeFile, "--producer-env-file", same,
+	})
+	if err == nil || !strings.Contains(err.Error(), "excluded file") {
+		t.Fatalf("a secret aliasing the producer env file must be refused, got %v", err)
+	}
+
+	// (d) DISTINCT synthetic files: the exclusion no longer triggers, and the run is
+	// refused for an unrelated, later reason. This proves the exclusion does not reject
+	// a legitimate separate scheduler secret. The loop is never started: the secret here
+	// is deliberately too short, so validation fails before any lock or network action.
+	distinct := filepath.Join(dir, "scheduler-webhook.secret")
+	if err := os.WriteFile(distinct, []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = runSchedule([]string{
+		"--workflow-id", "wf-cli-sched", "--asset", "BTCUSDT", "--interval", "4h",
+		"--secret-file", distinct, "--route-url-file", routeFile, "--producer-env-file", same,
+	})
+	if err == nil || strings.Contains(err.Error(), "excluded file") {
+		t.Fatalf("distinct files must not be treated as aliases, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "shorter than") {
+		t.Fatalf("expected the later secret-length refusal, got %v", err)
+	}
+}

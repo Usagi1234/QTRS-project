@@ -88,6 +88,7 @@ Canonical field list, enums, and JSON Schema: `DATA_CONTRACT.md` §7 and `schema
 - Slot claim allocates durable `report_id` before fetch/analysis; duplicate/staged/done paths must not re-collect.
 - `qtrs deliver --replay` posts exact spool bytes only; `--token` argv is rejected; secrets via `--env-file` (0600/owner/whitelist).
 - `qtrs review-revision` posts only RevisionRequest keys; Reviewer origin from `QTRS_REVIEWER_BASE_URL`.
+- `qtrs event-id --upstream <file> [--out <file>]` derives every item's `event_id` per DATA_CONTRACT §7.4 offline (no network, no DB, no spool/slot mutation). `event_id` is a **derived** value: a producer must never author the digest, and an LLM cannot compute SHA-256 by inspection. Without `--out` the verb only reports and exits non-zero on any mismatch; `--out` writes a corrected copy (0600, refuses to overwrite) and leaves the producer file untouched as evidence. It refuses when §7.4 identity inputs are missing instead of hashing a partial payload, and it is **not** a validation bypass — `qtrs deliver` still verifies identity afterwards and still quarantines a mismatch.
 - Candidate news workflow **v3** is draft-only under agent workspace; native publication Approval remains the publication gate.
 
 ## 5. Collaboration limits

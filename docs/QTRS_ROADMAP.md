@@ -10,7 +10,7 @@
 |---|---|---|
 | M0 | 0 Planning, docs, schema validation | **DONE** (QTRS-P0-CLOSE) |
 | M1 | 1 Foundation (Go / PostgreSQL / Docker) | **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P1-001-CLOSE; accepted implementation QTRS-P1-001/r1) |
-| M2 | 2–3 News ingest + OpenBot/Discord | Phase 2 **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P2-001/r3); Phase 3 **NOT_STARTED** / **NOT_AUTHORIZED** (M2 incomplete until Phase 3) |
+| M2 | 2–3 News ingest + OpenBot/Discord | Phase 2 **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P2-001/r3); Phase 3 **NOT_READY** / **PAUSED** (Owner-authorized pause 2026-12-07; historically recorded as NOT_STARTED / NOT_AUTHORIZED before Phase 3 work was authorized). **M2 remains incomplete**: Phase 3 is neither accepted nor closed |
 | M3 | 4–5 Market data + features/labels | Not started |
 | M4 | 6–9 Backtest, ML, news features, validation | Not started |
 | M5 | 10–11 Dashboard + paper trading | Not started |
@@ -71,7 +71,19 @@ Operationalize agent delivery and notifications:
 - Prospective news collection start (trusted capture times from Phase 2)
 - Owner-approved scheduling only (OpenBot routines / Owner-visible schedules — not hidden provider cron)
 
-**Exit gate:** durable outbox delivery, redaction rules enforced, prospective collection running under approved schedule, independent phase review PASS.
+**Exit gate (UNCHANGED):** durable outbox delivery, redaction rules enforced, prospective collection running under approved schedule, independent phase review PASS.
+
+**Present status (2026-12-07, Owner-authorized pause): Phase 3 is NOT_READY / PAUSED — not accepted, not closed.**
+Source, applied workflow revision 66, the side-by-side CLI and all prior evidence are preserved; Schedule **OFF** and
+the producer session **disarmed**. Partially satisfied, with the evidence classes kept distinct: durable outbox delivery
+and redaction rest on **Developer-attested receipts, structurally corroborated by the transport contract** (the
+transport always appends `wait=true` and records `sent`/`http-ok` only on a non-empty `message_id` **and** an exact
+expected-channel match, so the attested row state is not producible by a bodiless 204 or a mismatched channel) — but
+they were **not independently queried**: no DB access was authorized and no raw request/response transcript was
+retained. Retry/idempotency is **fully executed evidence** (tests ran against a real persisted row). **Not satisfied:**
+real news ingested end to end — the Chief join, the C3 production drain, `deliver --replay` ingest and
+`review-revision` have **never** been proven in a live run. Details: `docs/DEVELOPMENT_PROGRESS.md`. Any resumption
+requires separate Owner authorization.
 
 ## Phase 4 — Historical and Real-time Market Data Collection
 Historical + REST + closed-candle WebSocket for BTCUSDT 15m/1h.  
@@ -124,7 +136,15 @@ Separate program only after **new explicit Owner approval**, legal/account check
 3. Strengthen test database isolation (RV-P1-002) before valuable/production-like datasets — addressed for the disposable APR-003 target under r3; inherited deferred debt remains as recorded
 
 ## After Phase 2 closeout (QTRS-P2-001/r3 / APR-004)
-1. Phase 3 remains **NOT_STARTED** / **NOT_AUTHORIZED** until separate Owner authorization
+1. Phase 3 required separate Owner authorization — it was subsequently authorized, worked on, and is now
+   **NOT_READY / PAUSED** as of 2026-12-07 (neither accepted nor closed)
 2. Treat RV-P2-005 / RV-P2-006 (and inherited deferred findings) as deferred debt only — not authorization to remediate
 3. Disposable test-instance lifecycle/cleanup and any git commit/push require separate Owner decisions
-4. Do not treat M2 as complete while Phase 3 is unauthorized
+4. Do not treat M2 as complete while Phase 3 is unaccepted
+
+## After the Phase 3 pause (2026-12-07)
+1. Phase 3 stays **NOT_READY / PAUSED**; resuming it needs separate Owner authorization
+2. A **proposal** exists to allow Phase 4 to start without Phase 3 acceptance, and to widen Phase 4 to two symbols
+   on Neon/cloud: `docs/PHASE4_MARKET_DATA_PROPOSAL.md`, status **PROPOSED / IMPLEMENTATION_NOT_AUTHORIZED**.
+   **Nothing in that proposal is approved**: this roadmap's dependency order, asset scope (BTCUSDT the only **enabled** symbol; a disabled ETHUSDT entry pre-exists, no SOLUSDT entry),
+   architecture and provider choices stand unchanged until the Owner decides.
