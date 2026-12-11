@@ -1,0 +1,70 @@
+# QTRS-P4-001 bounded one-day backfill — EXAMPLE configuration.
+#
+# This file is an example for review. It authorizes nothing:
+#   * storage.writes_enabled is false, so no row can be written;
+#   * no database DSN appears here, and none ever may — the target is supplied
+#     at invocation from a secure file, and the Owner permit names it;
+#   * the day itself is NOT chosen here. The Owner picks the exact UTC day at
+#     final execution approval, and it is passed as -from/-to on the command
+#     line, bound by the permit.
+#
+# A configuration alone is never authorization: a bounded Neon write requires
+# an Owner execution permit whose config_sha256 equals the SHA-256 of the file
+# actually in force, whose window equals the requested window, and whose
+# target fingerprint equals the connected target.
+
+config_version: "p4-bounded-1day-example"
+
+identity:
+  exchange: binance
+  market_type: futures_usdm
+  symbol: BTCUSDT
+  contract_type: PERPETUAL
+  # Public production market data only; Demo is never price history.
+  environment: production_public
+
+collection:
+  native_timeframe: 1m
+  # All four derived timeframes. With persist_aggregates true these are stored,
+  # which is what makes the one-day row count 4,410 rather than 3,996:
+  # open interest is aggregated to the same timeframes as the candles.
+  aggregate_timeframes: [5m, 15m, 1h, 4h]
+  persist_aggregates: true
+  trade_candles: true
+  mark_candles: true
+  funding_events: true
+  open_interest: true
+
+backfill:
+  # These horizons are NOT how the bounded runner picks its window: it uses the
+  # explicit -from/-to pair only. They are kept consistent with a one-day run
+  # so that no stale 25-day or 90-day default can be read as an intention.
+  candle_days: 1
+  open_interest_days: 1
+  open_interest_period: 5m
+  funding_days: 1
+  # Rows per KLINE request. The open-interest endpoint has its own, smaller
+  # maximum and is never given this value: pass -oi-limit, or let the runner
+  # use the recorded endpoint maximum.
+  batch_limit: 1000
+  request_spacing_ms: 250
+
+cadence:
+  poll_interval: 1m
+  # A window is only read once it has fully elapsed, plus this margin.
+  finality_margin: 60s
+  # Pace, not a run cap: the per-run ceilings live in the permit's budget.
+  max_requests_per_minute: 60
+
+storage:
+  # OFF. A bounded Neon write additionally requires an Owner permit.
+  writes_enabled: false
+  allowed_target_class: approved_disposable_test
+
+limits:
+  http_timeout: 25s
+  max_response_bytes: 16777216
+  max_retries: 2
+  # Local backoff ceiling only. A longer server Retry-After hint is honoured in
+  # full, or the run stops when the hint cannot fit the remaining deadline.
+  max_backoff: 30s

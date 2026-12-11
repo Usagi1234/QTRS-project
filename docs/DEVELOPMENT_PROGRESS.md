@@ -13,7 +13,8 @@ This file is the **status source of truth**.
 | 1 | Go Backend / PostgreSQL / Docker Foundation | **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P1-001-CLOSE): Owner accepted QTRS-P1-001/r1; Reviewer **PASS**; RV-P1-001..004 deferred |
 | 2 | News Intelligence + Authenticated Ingest | **DONE** / **OWNER_APPROVED** / **CLOSED** (QTRS-P2-001/r3; Owner APR-004 acceptance 2026-12-01T07:32:21.843Z; Chief Analyst **READY_FOR_OWNER**; final Reviewer **PASS** `ready_for_final=true` `blocker_count=0`; RV-P2-002 **RESOLVED**; RV-P2-005 code-remediated in P3-001/r1 pending Reviewer DB verify; RV-P2-006 remains **DEFERRED**) |
 | 3 | OpenBot + Discord Integration | **NOT_READY** / **PAUSED** (Owner-authorized pause 2026-12-07; not accepted, not closed). Proven: canonical `event_id` derivation + offline tests + side-by-side CLI + applied workflow rev 66; one real Discord delivery with verified destination; retry/idempotency tests. **Never proven:** live Chief join, C3 production drain, `deliver --replay` ingest, `review-revision`. Earlier status for this row was IN_PROGRESS under QTRS-P3-001/r1 |
-| 4–12 | Market data → optional live | Not started (see `QTRS_ROADMAP.md`) |
+| 4 | Historical and Real-time Market Data Collection | **REST FOUNDATION SUBSET OWNER-ACCEPTED** (2026-12-08, reviewed CONDITIONAL_PASS subset only); **Phase 4 itself NOT accepted, NOT closed**. r2 delivered the config-consuming collector, writers and point-in-time readers for all four series plus four derived timeframes, serialized monotonic watermarks, a pool-bound write guard and a pre-SQL precision gate; **91 tests PASS / 0 FAIL / 0 SKIP** including 9 DB integration tests. Migration `0004` (reviewed r2 text) is **applied to the Neon direct endpoint — schema only, 0 data rows**, then stopped by design. **Deferred:** archive ingest **PAUSED** (P4-DEF-001); closed-candle WebSocket **DEFERRED but MANDATORY before Automated Demo Trading** (P4-DEF-002). **Still unapproved:** any data write, any backfill, write-enable, native Windows test |
+| 5–12 | Features → optional live | Not started (see `QTRS_ROADMAP.md`) |
 
 ## This Developer pass (identity + review fixes)
 - Adopted Owner Developer identity (English technical docs/reports)
@@ -318,3 +319,293 @@ as expired unused; no rescheduling was proposed.
 ### Pending Owner decisions
 Resuming Phase 3; the Phase 4 / roadmap / cloud proposal in `docs/PHASE4_MARKET_DATA_PROPOSAL.md`; and the
 token-bearing artefact handling in `docs/TOKEN_ARTEFACT_HANDLING_PROPOSAL.md`. All three are **unapproved**.
+
+## QTRS-P4-001/r1 — Phase 4 market-data implementation — 2026-12-08
+
+Owner-authorized implementation round. Scope: Binance **USDⓈ-M BTCUSDT PERPETUAL** public market data
+only. Design and contract: `docs/PHASE4_MARKET_DATA_DESIGN.md`. Neither accepted nor closed; independent
+review outstanding.
+
+### Implemented
+- `internal/market` — identity and scope enforcement (`BTCUSDT`/`PERPETUAL` constants; Demo rejected as
+  price history; a public client type with **no credential field at all**), exact decimal arithmetic
+  (`Dec` on `math/big`, no `float64` on any price or quantity), UTC timeframes with **exclusive close**
+  and one-time normalization of Binance's inclusive `open+interval-1ms`, complete-window-only
+  aggregation with recorded gap reasons, bounded public REST client, atomic checkpoints, write-guarded
+  store with append-only corrections, row/storage estimator, isolated configuration.
+- `migrations/sql/0004_market_data.sql` — additive only; 0001–0003 untouched and their checksums pinned
+  by a test. Trade and mark candles in **separate** tables; the mark table has **no volume column**;
+  open-interest observations and aggregates are separate and carry an explicit unit; funding `settled` vs
+  `estimated` distinct; watermarks, gaps and batch provenance; no `float`/`real`/`money` column anywhere.
+- `cmd/qtrs-market` — separate binary importing only `market`, `storage` and `testdb`; verbs
+  `probe-public`, `estimate`, `aggregate-file`, `neon-verify`, `migration-plan`, `version`.
+- `configs/market_futures.yaml` — isolated; write pipeline **off**; cannot widen scope.
+
+### Tests executed
+`go vet ./internal/market/ ./cmd/qtrs-market/` clean; `go test ./internal/market/ -count=1 -v` →
+**64 tests: 57 PASS / 0 FAIL / 7 SKIP**. The 7 skips are the DB integration tests, skipped by the existing
+isolation guard with *"integration isolation incomplete: require DATABASE_URL, TEST_DATABASE_URL, and
+QTRS_TEST_DB_APPROVED_IDENTITY"* — the clearance variable exists but is **empty**, so no approved
+disposable identity is recorded. The guard was **not** weakened and no identity was self-derived.
+Consequence: **migration 0004 has not been applied to any database and its SQL is unvalidated by
+execution.** Cross-builds `CGO_ENABLED=0 GOOS=windows GOARCH=amd64|arm64` both OK; `cmd/qtrs` still
+fails to cross-compile (`syscall.Flock` in `internal/delivery`) — pre-existing and out of scope.
+
+### Measured public coverage (2026-12-08, 7 requests, weight 3, no credentials)
+1m trade and 1m mark klines **available at −90 days**; open interest 5m **refused at −30 days**
+(HTTP 400 code −1130) and **available at −25 days**; funding intervals **observed** 28 799–28 800 s with
+no 8 h schedule assumed; public `REQUEST_WEIGHT` ceiling **2400/min** — the Demo's 6000/min must not be
+reused as a production budget. Evidence: `artifacts/QTRS-P4-001/r1/public_availability.json`.
+
+### Neon read-only verification
+Direct non-pooler endpoint, TLS `verify-full`, bounded: the application's own `AfterConnect`
+**`SET TIME ZONE 'UTC'` works** (`SHOW timezone` = `UTC`, inside and outside a `BEGIN READ ONLY`
+transaction), while startup runtime parameters are silently ignored on this target and are therefore
+treated as unreliable. `market_*` tables present: **0**. DDL, DML, migrations and `ensureTable` calls:
+**0 each**. No persistent `ALTER ROLE`/`ALTER DATABASE`. Evidence:
+`artifacts/QTRS-P4-001/r1/neon_set_utc_readonly.json`.
+
+### Backfill estimate (arithmetic, not measured usage)
+90 days: 129,600 trade + 129,600 mark = **259,200** 1m rows; persisted 5m/15m/1h/4h = **74,520**;
+open interest 5m × 25 days = 7,200; **grand total 340,920** rows; storage band **100–197 MiB** under six
+stated assumptions. Funding event count **unknown** until the schedule is observed. No monetary cost and
+no Neon compute figure is asserted.
+
+### Not done / not authorized
+No Neon migration, no data write of any kind, no 90-day backfill, no new local development database, no
+commit or push, no deletion, no dependency installation. No trading path exists; the Demo account's
+`canTrade = false` remains an **unresolved execution prerequisite of unknown cause**, deliberately not
+diagnosed. Phase 3 stays **NOT_READY / PAUSED** with the schedule **OFF**; no news, workflow, session,
+binary, slot or token artefact was touched. `AGENTS.md` unchanged.
+
+### Pending Owner decisions
+1. Record the disposable-target clearance so the written DB tests can run and migration 0004 can be
+   proved to apply. 2. Apply 0004 to Neon, **DDL only**. 3. Enable writes for one named target and run a
+bounded first slice (proposed: 7 days of 1m trade candles) to measure real row size, index growth and
+WAL. 4. Only then the full 90-day backfill. Also outstanding from before: resuming Phase 3, and the
+token-artefact handling proposal.
+
+## QTRS-P4-001/r2 — correction round after independent review round 1 — 2026-12-08
+
+Review round 1 returned **FAIL against the r1 claim** (sound foundation, but no runtime collection,
+persistence for one of four series, and zero executed database coverage) plus one false receipt
+statement. One consolidated correction round; final Reviewer round 2 outstanding. Full detail:
+`docs/PHASE4_MARKET_DATA_DESIGN.md` §13a.
+
+### Fixed
+- **D-1 runtime collection.** New `internal/market/collector.go` plus `qtrs-market backfill|sync|collect`
+  consume every shipped configuration value end to end and echo the effective values. Two semantics
+  corrected on the way: `max_requests_per_minute` is a **pace** (a run cap only when explicitly passed),
+  and aggregation uses a carry-over buffer so a window spanning two fetch batches is produced once and
+  only when complete.
+- **D-2 all four series.** Writers and point-in-time readers for trade candles, mark candles, actual
+  funding events, open-interest observations and derived open-interest aggregates, each committing in
+  its own transaction. Mark candles still have no volume anywhere; mixed open-interest units are refused.
+- **D-4 serialization.** Advisory lock per (series, stream), series row created inside the batch
+  transaction, watermark read `FOR UPDATE`, conditional forward-only upsert. A concurrency test proves
+  the watermark cannot move backwards and that no committed row is lost. A further defect found while
+  testing is fixed: a forward jump is allowed only when recorded gaps fully cover the skipped span, so
+  one recorded gap no longer freezes a stream and an unexplained hole is still refused.
+- **D-5 guard.** The target class is derived from the pool the store actually holds, and the first write
+  additionally requires `internal/testdb.AuthorizeConnected` (unmodified) on that pool. Negative tests
+  for a mislabelled Neon pool, a dev pool, unknown/TLS/multi-host/socket targets, an empty clearance
+  and a nil pool all execute **outside** the gated integration tests.
+- **D-7 precision.** `FitsNumeric`/`SQLNumeric`/`SQLFundingRate` reject anything `NUMERIC(38,12)` or
+  `NUMERIC(38,18)` would round or overflow, before SQL. 13-decimal quantities are refused, trailing
+  zeros are insignificant, aggregate overflow errors instead of wrapping.
+- **D-8 seam.** The base-URL override is unexported, test-only and loopback-only.
+- **D-9 timing.** One `correctionInstant` per transaction (database clock, never before the causing
+  observation) shared by the superseded row and the correction entry; the r1 probe timestamp is
+  corrected to `2026-12-08T07:12:38.851804Z`.
+- **Receipt provenance corrected.** The repository **is** a git repository. Observed `HEAD`
+  `6c2cda660cf3b0d134c04d482df2333ac5c82907` before and after this round, `origin/main` equal
+  (`rev-list --left-right --count` = `0 0`); the commit of 04:50:48Z predates the Phase 4 files. I ran no
+  `git commit` and no `git push`. The r1 statement "not a git repository" was wrong; the original
+  receipt is preserved unchanged and superseded by a versioned correction.
+
+### Executed (r2)
+`gofmt -l` clean; `go vet ./internal/market/ ./cmd/qtrs-market/` clean;
+`go test ./internal/market/ -count=1 -p 1 -v` → **91 PASS / 0 FAIL / 0 SKIP** (99 with subtests),
+including the **nine DB integration tests**; a second consecutive run is also green, proving per-run
+fixture isolation and idempotent re-application. Windows cross-builds `CGO_ENABLED=0` amd64 and arm64
+both OK; native Windows still **untested**. One bounded real-network dry run exercised all four streams
+in 4 requests with writes off, and a guard-refusal run proved a local dev target is refused with 0
+requests issued.
+
+### Integration target (created under explicit Owner authorization)
+New isolated local target only, nothing existing reset, reused or deleted: database
+`qtrs_p4_test_disposable_r2` (from `template0`) and role `qtrs_p4_test_runner_r2`
+(`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`) on `127.0.0.1:5433`, with a provisioner-owned
+`qtrs_isolation.disposable_marker` (`qtrs-disposable-v1`) the runner can only `SELECT`. Password from
+`crypto/rand`; only a locally computed SCRAM-SHA-256 verifier was sent to the server, so the plaintext
+is in no log, argv or artefact. The DSN is stored `0600` inside a `0700` directory outside the
+repository and the receipt records the path only. On that target all four migrations are applied
+(`0001`–`0003` unmodified plus `0004`), with 10 `market_*` tables, 23 indexes and 0 inexact numeric
+columns. Verified untouched: `qtrs_dev` and `qtrs_test` hold 0 `market_*` tables, the older
+`qtrs_test_disposable` is unchanged, and Neon received no DDL and no write.
+
+### Known limitation carried forward (pre-existing, out of scope)
+`go build ./...` and `go vet ./...` still fail on stray `.go` copies inside the retained Phase 3
+evidence freeze (`artifacts/QTRS-P3-001/r1/evidence-freeze-…/before_copies`), so the project's own
+`./...` CI cannot run. No Phase 3 artefact was modified, renamed or deleted; Phase 4 verification uses
+target-scoped commands. Repairing it is an Owner decision because the files are evidence.
+
+## QTRS-P4-001 — Owner acceptance of the REST subset + Neon schema migration — 2026-12-08
+
+Documentation plus one approved migration. **No source, SQL, configuration or guard change**, and no
+test re-run: the r2 code and its manifest are frozen and previously passing results are reused.
+
+### Acceptance recorded, precisely
+The Owner accepted **only the reviewed CONDITIONAL_PASS REST foundation subset**. **Phase 4 is not
+accepted and not closed.** Phase 3 stays **NOT_READY / PAUSED** and **M2 stays incomplete**. Archive
+ingest is **PAUSED**; the closed-candle WebSocket is **DEFERRED but a mandatory gate before Automated
+Demo Trading** — not optional, not deleted from the plan. Both are entered in
+`docs/DEFERRED_FINDINGS.md` (P4-DEF-001, P4-DEF-002), together with the pre-existing `./...` CI block
+(P4-DEF-003). Proposed criteria for eventually closing Phase 4 are recorded in `docs/QTRS_ROADMAP.md`
+as **proposals pending Owner decision**; they authorize, schedule and activate nothing.
+
+### Neon migration — executed, verified, then stopped
+`0004_market_data.sql` (SHA-256 `fc6c4803…75bdf0`) applied to the Owner's **direct** Neon endpoint under
+TLS verify-full, with the hash verified before reading and again immediately before execution, and with
+`0001`–`0003` confirmed already applied with matching checksums (none re-applied, no `ensureTable`
+bootstrap). A session advisory lock in its own namespace was taken **before** the precheck. One explicit
+transaction carried 25 statements plus the single `schema_migrations` row and committed in 0.97 s.
+
+Post-commit, read-only: **10** `market_*` tables, **23** indexes, **81** CHECKs, **6** FKs, **10** PKs,
+**19** `NUMERIC(38,12)`, **1** `NUMERIC(38,18)`, **45** `TIMESTAMPTZ`, **0** inexact numerics, **0**
+plain `TIMESTAMP`, **0** volume-shaped columns on the mark table, **0 rows in every market table** and
+**no `market_series` insert**. `schema_migrations` went 3 → 4 with every prior row byte-identical.
+Pre-existing tables: same set, bounded row counts unchanged (limit 200,000 per table), no row payload
+read. A re-run correctly detected the approved checksum and performed a **NO-OP**.
+
+Mutation accounting (counted, not assumed): 1 DDL transaction, 1 commit, 1 rollback (the read-only
+preflight), 1 `schema_migrations` row, 0 other DML, 0 DROP/ALTER of pre-existing objects, 0 persistent
+role or database settings, 0 market data rows, 0 old migrations applied, 0 `ensureTable` calls, 0
+collector runs. Server: PostgreSQL 18.7, session timezone UTC via the application `SET`.
+
+**Deliberately stopped before data writes.** `writes_enabled` is still `false`, the guard still refuses
+Neon regardless, and the collector was never started.
+
+### One-day backfill — proposal only
+`docs/PHASE4_BACKFILL_1DAY_PLAN.md`: one complete UTC day, arithmetic verified independently as
+1,440 trade 1m + 1,440 mark 1m + ≤288 OI 5m + 828 persisted aggregates = **3,996** logical rows plus an
+**unknown** funding count (taken from actual API events, never assumed), ≈6 venue requests, gap/dedupe
+and resume procedures, and before/after size metrics. **Nothing downloaded, nothing written**, and the
+90-day storage band stays arithmetic until such a slice is approved and measured.
+
+## QTRS-P4-001/BOUNDED-RUNNER/r1 — bounded guard + fixed-window runner — 2026-12-08
+
+Authorized subtask inside Phase 4 (not a new phase). Development and isolated local DB tests only:
+**no Neon connection, no Neon write, no market backfill, no trading**. Independent review of this new
+scope is outstanding; nothing here is a Phase 4 PASS or a data-writes-ready statement.
+
+### Added
+- `internal/market/window.go` — `FixedWindow`: an explicit UTC `[from, to)` that must be aligned,
+  completely elapsed and at most one UTC day, with containment checks for records, bars, gaps and
+  checkpoints.
+- `internal/market/endpoint_weights.go` — per-endpoint maximum limits and weight tiers, every row
+  marked **unverified** and therefore pre-charged at its worst case; open interest keeps its own
+  smaller maximum so it can never inherit the kline batch limit.
+- `internal/market/budget.go` — a ledger that counts logical calls, HTTP attempts, retries and
+  pre-charged weight separately, enforces row/revision/metadata/query/batch/time ceilings before any
+  work, treats a zero ceiling as invalid, honours `Retry-After` in full or stops, and refuses an
+  ambiguous continuation instead of resetting caps.
+- `internal/market/permit.go` — `ExecutionPermit`, the only thing that can authorize a bounded Neon
+  write; it binds target fingerprint, window, configuration hash, applied-migration checksum, budgets,
+  streams and manual invocation. It cannot be expressed in configuration.
+- `internal/market/store_bounded.go` — the `neon_bounded_permit` class, its database-side proof
+  (connected identity, approved migration checksum, complete market schema, exclusive session advisory
+  lock in its own namespace), per-transaction binding to the permit, gap-only persistence, gap
+  resolution, and a vetted-class error sanitizer that never echoes `err.Error()`.
+- `internal/market/runner.go` — the bounded runner for all four series over the fixed window, with
+  structured availability instead of silent empty batches.
+- `cmd/qtrs-market bounded-backfill` (`-mode plan|execute|replay`) and
+  `configs/market_backfill_1day.example.yaml` (writes OFF, no DSN, no chosen day).
+
+### Changed
+- `public_client.go`: attempt/weight/retry hooks at the HTTP Do attempt, endpoint limit validation, and
+  a `Retry-After` that is no longer shortened by the local backoff cap.
+- `store.go`: permit-aware classification (default deny unchanged), replay batches that never move a
+  watermark, and per-transaction permit binding.
+- `collector.go`: `BatchSink` now requires explicit gap-only and gap-resolution methods.
+
+### Executed
+`gofmt` clean, `go vet ./internal/market/ ./cmd/qtrs-market/` clean, Windows cross-builds amd64 and
+arm64 OK (**native Windows still untested**), and
+`go test ./internal/market/ -count=1 -p 1 -v` → **136 run: 128 top-level PASS + 8 subtests, 0 FAIL,
+0 SKIP**, including DB integration tests on the approved disposable target only. Local target after the
+run: all fixture rows removed by the per-run cleanup, the 6 pre-existing `market_series` identity rows
+preserved, 4 migrations applied, 0 watermark rows. The project-wide `./...` build remains blocked by
+the retained Phase 3 evidence (P4-DEF-003), unchanged and out of scope.
+
+### Disposition of the review findings
+NMD-01 implemented (permit-bound class, default deny preserved, `internal/testdb` untouched);
+NMD-02 implemented (fixed window, per-endpoint limits, enforced ceilings, replay, continuation rules);
+NMD-03 corrected in docs and in code (**4,410** logical rows, **10** series identities, audit rows
+counted separately); NMD-04 implemented (sourced-but-unverified weight table, conservative pre-charge,
+attempt/retry counting, `Retry-After` honoured or stop, no 0.25 % claim); NMD-05 and NMD-06 addressed
+in the new code paths (deferred release instead of an exit path, vetted error classes); NMD-07
+implemented (gap-only batches, refusal gaps, gap resolution, funding absence explicitly not a gap).
+
+## QTRS-P4-001/BOUNDED-RUNNER/r2 — consolidated correction after review round 1 FAIL — 2026-12-09
+
+Independent review of the bounded-runner scope returned **FAIL** with 7 HIGH and 2 MEDIUM findings
+(BR-01 … BR-09): ten independent property probes failed, two of them against the authorized local
+disposable database. This is the one authorized consolidated correction round. Development and local
+tests only: **no Neon connection, no Neon write, no DDL, no migration rerun, no public or Demo request,
+no real backfill, no real permit**. Final targeted review is outstanding; this is not a Phase 4 PASS and
+not a data-writes-ready statement.
+
+### Fixed
+- **BR-01 durable, fail-closed accounting.** New `internal/market/journal.go`: an owner-only journal
+  whose path is derived from the run identity, created with `O_EXCL`, updated by fsync + atomic rename
+  with every error checked, single-writer via a portable lock file. Usage is persisted **before** the
+  work it pays for; corrupt, foreign, stale and negative records are refused; cumulative elapsed time
+  is restored so a restart gets no fresh wall clock; a record with work in flight is crash-suspect and
+  **fails closed** (crash resume is explicitly unsupported); a cleanly closed run cannot execute again.
+  `-usage-out` is optional and non-authoritative.
+- **BR-02 atomic ceilings.** Reservations now hold capacity in flight, so overlapping reservations
+  cannot spend the same allowance. The **actual** effect is re-checked inside the writing transaction
+  before commit, so a correction against a zero revision ceiling rolls the batch back. Statements are
+  counted as issued (including BEGIN/COMMIT) by a counting transaction wrapper rather than by a
+  formula, and a rollback refunds nothing it spent. Identity, watermark, audit, gap and
+  gap-resolution rows are all budgeted.
+- **BR-03 exact permit binding.** One read of the configuration is both parsed and hashed. Batch ids
+  carry a structured run field compared exactly (no prefix match). `ReplayAllowed`,
+  `PersistAggregates`, the stream set and the exact budget fingerprint are consulted, and every row,
+  event, observation, aggregate, gap and gap-resolution payload is validated against the approved
+  window inside the write path.
+- **BR-04 prevalidation and live session.** Static permit/config/window/target and TLS checks run
+  **before dialing**: direct Neon only, certificate verification on with the hostname pinned to the
+  approved host, no fallback, exact case-sensitive database and role. `OpenBoundedPool` applies the
+  connect and statement deadlines before the first operation. Every bounded write runs on the proven
+  locked connection and re-verifies that it still holds the exclusive key. The migration proof now
+  checks the applied checksum **and** the live schema shape.
+- **BR-05 weight per attempt.** Weight is reserved at every HTTP attempt, including retries, failed
+  attempts and preflight/replay traffic; a retry is refused when the remaining weight cannot pay for
+  it. The unverified table is labelled a conservative model, not a measured cost.
+- **BR-06 collector regression.** The existing backfill/sync/collect path now clamps the open-interest
+  request to the endpoint maximum instead of forwarding the shared kline `batch_limit`, with a
+  regression that drives the **real** `PublicClient` over loopback.
+- **BR-07 scoped gap resolution.** Resolution is bound to stream, series kind and timeframe and
+  requires the supporting stored row, runs inside the repairing transaction under its budget, and
+  surfaces errors. A trade/1m arrival can no longer resolve an open-interest/5m gap; successful
+  open-interest ingest resolves its own gaps; no gap row is ever deleted.
+- **BR-08 arithmetic and wording.** The planner now computes 6 nominal first-pass requests, 42 model
+  weight and up to 12 watermark rows (10 candle-series + funding + open-interest anchors) from the
+  configured limits. Execution completion is separated from coverage completion; a full funding page is
+  reported as possibly truncated with completeness UNKNOWN; the write-enabled configuration hash is
+  explicitly not the example's hash.
+- **BR-09 end-to-end sanitization.** `SafeErrorMessage` renders every report and CLI message as a
+  vetted class, SQLSTATE or package sentinel, with typed detection preserved for `errors.Is`. Store
+  write paths wrap driver errors through the sanitizer.
+
+### Executed
+`gofmt` clean; `go vet ./internal/market/ ./cmd/qtrs-market/` clean; Windows cross-builds amd64 and
+arm64 OK (**native Windows still untested**); `go test ./internal/market/ -count=1 -p 1 -v` →
+**159 run: 151 top-level PASS + 8 subtests, 0 FAIL, 0 SKIP**. That includes the **ten adopted Reviewer
+property probes** (`reviewer_adopted_test.go`, provenance recorded in the file) which all failed against
+r1 and now pass with their original assertions, plus new journal/crash-point, atomic-budget,
+lock-ownership and integrated-sanitization tests. Local target after the run: every market table **0
+rows**, the **6** pre-existing `market_series` identities and **4** `schema_migrations` untouched, no
+`TRUNCATE`, no `DROP`, no deletion of prior rows.

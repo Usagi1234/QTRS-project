@@ -86,8 +86,48 @@ real news ingested end to end — the Chief join, the C3 production drain, `deli
 requires separate Owner authorization.
 
 ## Phase 4 — Historical and Real-time Market Data Collection
-Historical + REST + closed-candle WebSocket for BTCUSDT 15m/1h.  
-**Exit gate:** idempotent import, explained gaps, replay fixtures match, restart gap-fill works; no open-candle prediction inputs.
+**Authorized scope (Owner authorization relayed 2026-12-08, task QTRS-P4-001/r1):** Binance **USDⓈ-M
+BTCUSDT PERPETUAL only** — no SOLUSDT, no second asset, no multi-asset infrastructure. Public production
+market data only; the Demo environment is an execution plane and is never a source of price history.
+Collected: 1m trade OHLCV and 1m mark-price candles over 90 days, funding from **actual exchange events**
+(no fixed 8 h assumption), and 5m open interest only as far back as the venue actually serves it
+(**measured: 25 days accepted, 30 days refused with HTTP 400 code −1130**). Derived timeframes
+5m/15m/1h/4h, UTC-aligned, from finalized complete windows only. Design and contract:
+`docs/PHASE4_MARKET_DATA_DESIGN.md`.
+
+**Exit gate:** idempotent import, explained gaps, replay fixtures match, restart gap-fill works; no
+open-candle prediction inputs; exact decimal prices/quantities; mark candles never treated as traded
+volume; Neon migration and data writes performed only under their own separate Owner approvals.
+
+**Status 2026-12-08:** the **REST foundation subset is explicitly Owner-accepted** (the reviewed
+CONDITIONAL_PASS subset only). **Phase 4 as a whole is NOT accepted and NOT closed.** Migration
+`0004_market_data.sql` (reviewed r2 text) is **applied to the Neon direct endpoint, schema only**, with
+**zero market data rows written**. 15m/1h remain target research cadences and are produced as derived
+timeframes.
+
+**Owner decisions recorded with that acceptance:**
+- **Archive ingest (`data.binance.vision`): PAUSED.** Not implemented, not cancelled — `docs/DEFERRED_FINDINGS.md` P4-DEF-001.
+- **Closed-candle WebSocket: DEFERRED but MANDATORY before Automated Demo Trading.** Not optional and
+  not deleted from the plan — P4-DEF-002.
+- Data writes remain unauthorized: the collector stays off, `writes_enabled` is false and the write
+  guard still refuses Neon.
+
+**PROPOSED (pending Owner decision — nothing here is approved) — acceptance criteria to close Phase 4:**
+1. WebSocket closed-candle ingest implemented and proven, as the stated pre-condition for Automated
+   Demo Trading.
+2. A bounded, Owner-approved first backfill actually written and measured, replacing the arithmetic
+   storage band with measurement — the one-day plan in `docs/PHASE4_BACKFILL_1DAY_PLAN.md` is a
+   **proposal only**.
+3. Gap, dedupe and resume integrity demonstrated against stored data rather than fixtures.
+4. Final independent review PASS on the whole phase, not only the REST subset.
+These are **proposed criteria for the Owner to accept, amend or reject**; no later phase is authorized,
+scheduled or activated by recording them.
+
+*Superseded plan (retained for history):* "Historical + REST + closed-candle WebSocket for BTCUSDT
+15m/1h" — **superseded** by the Futures scope above. Spot BTCUSDT remains the asset registry's only
+enabled symbol and `configs/research.yaml` still declares the Spot research asset; the Futures identity
+lives in the isolated `configs/market_futures.yaml` and does not alter either file. The WebSocket part of
+the original plan is **not yet implemented** (bounded public REST only so far).
 
 ## Phase 5 — Technical Indicators and Feature Engineering
 Indicators and labels with leakage controls; overlapping-horizon purge/embargo.  
@@ -119,7 +159,10 @@ Next.js health/prediction/experiment views and GO/NO-GO presentation surfaces.
 Separate program only after **new explicit Owner approval**, legal/account checks, and hard safety controls. Live trading remains disabled until then.
 
 ## Fixed research bounds
-- BTC/USDT Spot
+- BTC/USDT Spot — **conflict flagged, not resolved (2026-12-08):** Phase 4 is now authorized for
+  BTCUSDT **USDⓈ-M PERPETUAL** public market data, while Phases 6 and 11 and this bound still say Spot.
+  Changing a fixed research bound is an Owner decision, so this line is left as written and the
+  divergence is recorded for the Owner to settle before Phase 5/6 work begins.
 - Signal cadence 15m; primary horizon 1h; additional research horizons 15m and 4h
 - Virtual capital 1,000 THB
 - Live trading disabled until Phase 12 + separate approval
@@ -144,7 +187,19 @@ Separate program only after **new explicit Owner approval**, legal/account check
 
 ## After the Phase 3 pause (2026-12-07)
 1. Phase 3 stays **NOT_READY / PAUSED**; resuming it needs separate Owner authorization
-2. A **proposal** exists to allow Phase 4 to start without Phase 3 acceptance, and to widen Phase 4 to two symbols
-   on Neon/cloud: `docs/PHASE4_MARKET_DATA_PROPOSAL.md`, status **PROPOSED / IMPLEMENTATION_NOT_AUTHORIZED**.
-   **Nothing in that proposal is approved**: this roadmap's dependency order, asset scope (BTCUSDT the only **enabled** symbol; a disabled ETHUSDT entry pre-exists, no SOLUSDT entry),
-   architecture and provider choices stand unchanged until the Owner decides.
+2. `docs/PHASE4_MARKET_DATA_PROPOSAL.md` proposed starting Phase 4 without Phase 3 acceptance and widening it
+   to two symbols on Neon/cloud. The Owner has since decided **in part** (2026-12-08): Phase 4 may start
+   while Phase 3 stays paused, and the asset scope is **BTCUSDT only** — the two-symbol/SOLUSDT widening
+   was **not approved** and remains out of scope. Treat the proposal as **partially superseded** by the
+   Phase 4 section above and by `docs/PHASE4_MARKET_DATA_DESIGN.md`; anything in it beyond that scope
+   (migration, data writes, AI consumption, Discord control) is still unapproved.
+3. Later-phase ideas appearing in Phase 4 documents are **proposals only** and do not authorize themselves.
+
+## After the Phase 4 REST-subset acceptance (2026-12-08)
+1. **Accepted:** the reviewed REST foundation subset only. **Phase 4 stays open**; Phase 3 stays
+   **NOT_READY / PAUSED** and **M2 remains incomplete** — neither is changed by this acceptance.
+2. **Approved and done:** the `0004` schema migration on the Neon direct endpoint, **DDL only**. The
+   approval stopped there by design: **no market data write is authorized**.
+3. **Still unapproved:** enabling the write pipeline, any backfill (including the proposed one-day
+   slice), the WebSocket implementation, archive ingest, and anything touching orders, cancels,
+   leverage, margin, live or paper trading. `canTrade = false` remains unresolved and undiagnosed.
