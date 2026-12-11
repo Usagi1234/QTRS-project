@@ -304,6 +304,11 @@ func TestDeadlineAndDBReservationAccounting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve: %v", err)
 	}
+	for i := 0; i < 3; i++ {
+		if err := l.ChargeIssuedStatement("exec"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	rsv.Release(3)
 	u := l.Snapshot()
 	if u.DataRows != 0 || u.MetadataRows != 0 {
@@ -322,6 +327,9 @@ func TestDeadlineAndDBReservationAccounting(t *testing.T) {
 	u = l.Snapshot()
 	if u.DataRows != 7 || u.RevisionRows != 1 || u.MetadataRows != 2 {
 		t.Fatalf("committed usage = %+v", u)
+	}
+	if u.Queries != 3 {
+		t.Fatalf("queries = %d: a commit must not charge queries again", u.Queries)
 	}
 	if u.EstimatedBytes != int64(8)*b.BytesPerDataRow+int64(2)*b.BytesPerMetadataRow {
 		t.Fatalf("estimated bytes = %d", u.EstimatedBytes)
@@ -516,7 +524,13 @@ func TestBatchBindingRefusesEverythingOutsideThePermit(t *testing.T) {
 	p := validPermit(t, w, sha, fp)
 	p.ReplayAllowed = true
 	p.PersistAggregates = true
-	s := &Store{opts: StoreOptions{Permit: p, ConfigSHA256: sha, Window: w}}
+	// An active ledger carrying exactly the approved budget is now required
+	// for any bounded write to bind (review finding BR-03).
+	ledger, err := NewLedger(p.Budget, p.RunID, w, nil, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Store{opts: StoreOptions{Permit: p, ConfigSHA256: sha, Window: w, Ledger: ledger}}
 
 	id := tradeSeries(TF1m.Code, ProvenanceNative)
 	good := Batch{ID: BatchIDFor(p.RunID, "trade", TF1m.Code, 1, false), Series: id, Stream: StreamTradeCandles,
@@ -548,6 +562,25 @@ func TestBatchBindingRefusesEverythingOutsideThePermit(t *testing.T) {
 	noPermit := &Store{opts: StoreOptions{}}
 	if err := noPermit.bindBatchToPermit(good); !errors.Is(err, ErrNoPermit) {
 		t.Fatal("binding without a permit must report ErrNoPermit")
+	}
+	// A permit without an active ledger, and a reservation from a FOREIGN
+	// ledger, are both refused.
+	noLedger := &Store{opts: StoreOptions{Permit: p, ConfigSHA256: sha, Window: w}}
+	if err := noLedger.bindBatchToPermit(good); !errors.Is(err, ErrBatchOutsidePermit) {
+		t.Fatalf("a missing active ledger must be refused, got %v", err)
+	}
+	foreign, err := NewLedger(p.Budget, p.RunID, w, nil, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsv, err := foreign.ReserveDB(DBPlan{DataRows: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withForeign := good
+	withForeign.Reserve = rsv
+	if err := s.bindBatchToPermit(withForeign); !errors.Is(err, ErrBatchOutsidePermit) {
+		t.Fatalf("a reservation from another ledger must be refused, got %v", err)
 	}
 }
 

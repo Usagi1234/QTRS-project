@@ -86,6 +86,12 @@ type RunnerResult struct {
 	JournalPath string `json:"journal_path,omitempty"`
 	// JournalFirstUse is true when this process created the record.
 	JournalFirstUse bool `json:"journal_first_use"`
+	// JournalDurabilityFailed reports a latched journal write/fsync/close
+	// failure. A run with this set is never COMPLETED.
+	JournalDurabilityFailed bool `json:"journal_durability_failed"`
+	// JournalInFlight reports durable reservations still recorded as in
+	// flight, which means manual recovery is required.
+	JournalInFlight bool `json:"journal_in_flight"`
 	// CoverageComplete is true only when EVERY enabled stream reported a
 	// complete window. Review finding BR-08: an overall COMPLETED outcome
 	// describes execution, never source coverage.
@@ -237,8 +243,17 @@ func NewBoundedRunner(cfg RunnerConfig) (*BoundedRunner, error) {
 		if !cfg.Permit.ReplayAllowed && cfg.Mode == ModeReplay {
 			return nil, ErrReplayNotPermitted
 		}
+		// Reconcile the ACTUAL runtime choices with the manifest before any
+		// work, not only later at the write boundary (review finding BR-03).
+		if err := reconcileRuntimeToPermit(cfg); err != nil {
+			return nil, err
+		}
 	}
-	journal, firstUse, err := OpenJournal(cfg.JournalDir, identity, time.Now())
+	phase := PhaseExecute
+	if cfg.Mode == ModeReplay {
+		phase = PhaseReplay
+	}
+	journal, firstUse, err := OpenJournal(cfg.JournalDir, identity, phase, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -268,6 +283,47 @@ func NewBoundedRunner(cfg RunnerConfig) (*BoundedRunner, error) {
 	ledger.AttachJournal(journal)
 	r.ledger = ledger
 	return r, nil
+}
+
+// reconcileRuntimeToPermit refuses a run whose actual configured streams or
+// aggregate choice differ from the approved manifest, and whose budget is not
+// the approved one.
+func reconcileRuntimeToPermit(cfg RunnerConfig) error {
+	p := cfg.Permit
+	for _, s := range enabledStreams(cfg.Cfg) {
+		if !p.CoversStream(s) {
+			return fmt.Errorf("%w: configuration enables stream %q, which the permit does not cover",
+				ErrPermitMismatch, s)
+		}
+	}
+	for _, s := range p.Streams {
+		if !streamEnabled(cfg.Cfg, s) {
+			return fmt.Errorf("%w: the permit covers stream %q, which the configuration does not enable",
+				ErrPermitMismatch, s)
+		}
+	}
+	if cfg.Cfg.Collection.PersistAggregates != p.PersistAggregates {
+		return fmt.Errorf("%w: configuration persist_aggregates=%t, permit=%t",
+			ErrPermitMismatch, cfg.Cfg.Collection.PersistAggregates, p.PersistAggregates)
+	}
+	if BudgetFingerprint(cfg.Budget) != BudgetFingerprint(p.Budget) {
+		return fmt.Errorf("%w: the budget in force is not the approved one", ErrPermitMismatch)
+	}
+	return nil
+}
+
+func streamEnabled(cfg *FuturesConfig, s StreamKind) bool {
+	switch s {
+	case StreamTradeCandles:
+		return cfg.Collection.TradeCandles
+	case StreamMarkCandles:
+		return cfg.Collection.MarkCandles
+	case StreamFunding:
+		return cfg.Collection.FundingEvents
+	case StreamOpenInterest:
+		return cfg.Collection.OpenInterest
+	}
+	return false
 }
 
 // enabledStreams lists the streams the configuration turns on, so the journal
@@ -312,6 +368,14 @@ func (r *BoundedRunner) FirstUse() bool { return r.firstUse }
 func (r *BoundedRunner) Finish(completed bool) error {
 	if r.journal == nil {
 		return nil
+	}
+	// A latched durability failure means the phase may NOT be marked clean.
+	if derr := r.ledger.DurabilityError(); derr != nil {
+		relErr := r.journal.Release()
+		if relErr != nil {
+			return relErr
+		}
+		return derr
 	}
 	var closeErr error
 	if completed {
@@ -368,7 +432,24 @@ type WindowRowEstimate struct {
 	NominalLogicalRequests int            `json:"nominal_first_pass_logical_requests"`
 	ModelReservedWeight    int            `json:"model_reserved_weight_unverified_table"`
 	WeightModelNote        string         `json:"weight_model_note"`
-	MetadataNote           string         `json:"metadata_note"`
+	// MaxPlannedBatchRows is the largest single-batch reservation this plan
+	// will request, so max_batch_rows can be set feasibly (review finding
+	// BR-08: a 1440-row batch did not fit the proposed 1500 cap).
+	MaxPlannedBatchRows int    `json:"max_planned_batch_rows"`
+	MetadataNote        string `json:"metadata_note"`
+}
+
+// largestBatchPlan is the biggest reservation one batch can ask for: its data
+// rows plus the fixed metadata rows (identity, watermark, audit).
+func (e WindowRowEstimate) largestBatchPlan(klineLimit, barsInWindow int) int {
+	rows := klineLimit
+	if barsInWindow > 0 && barsInWindow < rows {
+		rows = barsInWindow
+	}
+	if rows <= 0 {
+		rows = barsInWindow
+	}
+	return rows + 3
 }
 
 // nominalRequestModel computes the first-pass logical request count for the
@@ -484,6 +565,7 @@ func (r *BoundedRunner) EstimateRows() WindowRowEstimate {
 	est.WeightModelNote = "Logical first-pass requests and the weight the recorded (UNVERIFIED) table " +
 		"would pre-charge at worst case. Retries, preflights and replay traffic are additional, and " +
 		"neither figure is a measured venue cost or a headroom guarantee."
+	est.MaxPlannedBatchRows = est.largestBatchPlan(r.cfg.KlineLimit, w.ExpectedBars(TF1m))
 	est.MetadataNote = "Identity, watermark, audit (one per applied batch, including derived-aggregate batches), " +
 		"gap and correction rows are counted separately from logical data rows and are NOT bounded by one audit " +
 		"row per HTTP request."
@@ -506,19 +588,28 @@ func (r *BoundedRunner) Run(ctx context.Context) (RunnerResult, error) {
 		res.StopCause = SafeErrorMessage(ErrCollectorNoSink)
 		return res, ErrCollectorNoSink
 	}
-	writeErr := r.cfg.Sink.WritesAuthorized(ctx)
+
+	// A whole-run deadline from the REMAINING cumulative allowance, so a
+	// restart cannot restart the clock (review finding BR-04). It is applied
+	// BEFORE the authorization proof, which runs inside this context.
+	remaining := r.ledger.Remaining(time.Now())
+	if remaining <= 0 {
+		res.Outcome = "STOPPED"
+		res.StopCause = SafeErrorMessage(fmt.Errorf("%w: wall_clock allowance already spent", ErrBudgetExceeded))
+		return res, fmt.Errorf("%w: wall_clock allowance already spent", ErrBudgetExceeded)
+	}
+	runCtx, cancel := context.WithTimeout(ctx, remaining)
+	defer cancel()
+
+	// Attach the ledger to the HTTP client BEFORE any request can be issued,
+	// so attempts, retries and weight are charged at the transport.
+	r.instrumentClient()
+
+	writeErr := r.cfg.Sink.WritesAuthorized(runCtx)
 	res.WritesAuthorized = writeErr == nil
 	if store, ok := r.cfg.Sink.(*Store); ok {
 		res.TargetClass = store.TargetClass()
 	}
-
-	// A whole-run deadline, so no stream can run past the wall-clock ceiling.
-	// It is measured in REAL elapsed time, independent of any injected clock,
-	// because that is what a wall-clock ceiling means.
-	runCtx, cancel := context.WithTimeout(ctx, r.cfg.Budget.WallClock)
-	defer cancel()
-
-	r.instrumentClient()
 
 	var firstErr error
 	note := func(err error) {
@@ -569,6 +660,16 @@ func (r *BoundedRunner) Run(ctx context.Context) (RunnerResult, error) {
 			"availability and summarized by coverage_complete; a COMPLETED run can still have "+
 			"partial coverage.")
 	res.EndedUTC = r.cfg.Now().Format(time.RFC3339Nano)
+	// Durable accounting must be intact before anything is called completed
+	// (review finding BR-01: settlement failures were discarded).
+	if derr := r.ledger.DurabilityError(); derr != nil {
+		if firstErr == nil {
+			firstErr = derr
+		}
+		rec := r.journal.Record()
+		res.JournalDurabilityFailed = true
+		res.JournalInFlight = !rec.InFlight.isZero()
+	}
 	switch {
 	case firstErr != nil:
 		res.Outcome = "STOPPED"
@@ -934,8 +1035,8 @@ func (r *BoundedRunner) applyTrade(ctx context.Context, id SeriesIdentity, candl
 		ResolveGapOpens: resolveOpens,
 	}
 	return r.applyWithBudget(ctx, &b,
-		DBPlan{DataRows: len(candles), MetadataRows: len(gaps) + len(resolveOpens) + 3,
-			Queries: len(candles)*4 + len(gaps) + len(resolveOpens)*2 + 8}, st,
+		DBPlan{DataRows: len(candles), MetadataRows: len(gaps) + 3,
+			Queries: len(candles)*4 + len(gaps) + 8}, st,
 		func() (ApplyResult, error) {
 			return r.cfg.Sink.ApplyTradeBatch(ctx, b, candles, gaps, r.cfg.Client.WeightHeaders())
 		})
@@ -952,8 +1053,8 @@ func (r *BoundedRunner) applyMark(ctx context.Context, id SeriesIdentity, candle
 		ResolveGapOpens: resolveOpens,
 	}
 	return r.applyWithBudget(ctx, &b,
-		DBPlan{DataRows: len(candles), MetadataRows: len(gaps) + len(resolveOpens) + 3,
-			Queries: len(candles)*4 + len(gaps) + len(resolveOpens)*2 + 8}, st,
+		DBPlan{DataRows: len(candles), MetadataRows: len(gaps) + 3,
+			Queries: len(candles)*4 + len(gaps) + 8}, st,
 		func() (ApplyResult, error) {
 			return r.cfg.Sink.ApplyMarkBatch(ctx, b, candles, gaps, r.cfg.Client.WeightHeaders())
 		})
@@ -1241,8 +1342,8 @@ func (r *BoundedRunner) runOpenInterest(ctx context.Context) (StreamStats, error
 	}
 	if err := r.applyWithBudget(ctx, &b,
 		DBPlan{DataRows: len(obs) + len(aggs),
-			MetadataRows: len(gaps) + len(oiResolve) + 3,
-			Queries:      (len(obs)+len(aggs))*4 + len(gaps) + len(oiResolve)*2 + 8}, &st,
+			MetadataRows: len(gaps) + 3,
+			Queries:      (len(obs)+len(aggs))*4 + len(gaps) + 8}, &st,
 		func() (ApplyResult, error) {
 			return r.cfg.Sink.ApplyOpenInterestBatch(ctx, b, obs, aggs, gaps, r.cfg.Client.WeightHeaders())
 		}); err != nil {
@@ -1280,7 +1381,8 @@ func (r *BoundedRunner) runFunding(ctx context.Context) (StreamStats, error) {
 		return st, ferr
 	}
 	st.Fetched += len(events)
-	if len(events) >= r.cfg.FundingLimit {
+	fundingPageFull := len(events) >= r.cfg.FundingLimit
+	if fundingPageFull {
 		// A full page may be truncated and this endpoint's pagination
 		// behaviour was not established, so completeness stays UNKNOWN.
 		avail.Note += fmt.Sprintf("; the venue returned a FULL page (%d = requested limit), so truncation "+
@@ -1297,7 +1399,13 @@ func (r *BoundedRunner) runFunding(ctx context.Context) (StreamStats, error) {
 	}
 	kept = ObserveFundingIntervals(kept)
 	avail.Present = len(kept)
-	avail.Complete = true // completeness is defined by the venue, not by us
+	// Completeness is defined by the venue, EXCEPT when the page came back
+	// full: then truncation cannot be excluded and coverage stays UNKNOWN
+	// (review finding BR-08: this line unconditionally set Complete=true and
+	// overwrote the full-page finding).
+	if !fundingPageFull {
+		avail.Complete = true
+	}
 	if len(kept) == 0 {
 		avail.Note += "; no settlement occurred inside this window according to the venue"
 		return st, nil

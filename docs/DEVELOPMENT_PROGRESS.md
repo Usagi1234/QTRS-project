@@ -609,3 +609,241 @@ r1 and now pass with their original assertions, plus new journal/crash-point, at
 lock-ownership and integrated-sanitization tests. Local target after the run: every market table **0
 rows**, the **6** pre-existing `market_series` identities and **4** `schema_migrations` untouched, no
 `TRUNCATE`, no `DROP`, no deletion of prior rows.
+
+## QTRS-P4-001/BOUNDED-RUNNER/r3 — correction after the FINAL review returned FAIL — 2026-12-11
+
+The final targeted review (round 2/2) found the ten original properties passing but **seven additional
+properties failing**, and — decisively — that the delivered CLI was still the pre-correction binary:
+its hash was identical to r1's. **That was my error:** the r2 patch to `cmd/qtrs-market/main.go`
+silently failed to apply, and I recorded the file as modified without verifying the hash had changed.
+The Owner authorized one further correction cycle ("ทำต่อได้เลย"). Baseline recorded, not attributed:
+working tree clean at `HEAD 838e0ed667cc3a4a6858587db5582573ac2a9b6f` (previous review saw
+`6c2cda66`); intervening commits are not mine to explain.
+
+### Fixed in r3
+- **BR-04 — the integration that was missing.** `cmd/qtrs-market` now really wires the lifecycle:
+  `-journal-dir` exists and is required for execute/replay; one immutable config read supplies both the
+  parsed configuration and its hash (`LoadFuturesConfigBytes`); the permit, window, configuration hash,
+  expiry and target are validated **before any dial** (`permit.Authorize` + `PrevalidateBoundedTarget`);
+  `OpenBoundedPool` applies connect/statement bounds before the first operation and re-checks the
+  permit and budget fingerprint; the authoritative ledger is attached to the Store (`SetLedger`); and
+  `runner.Finish` plus `ReleaseBounded` run from a `defer` on every path. Connected database and role
+  are compared **exactly**. Five new tests drive the **actual compiled binary**.
+- **BR-01 — lifecycle and durability.** One approval now covers one execute plus **one** approved
+  replay sharing the same run, window, journal and cumulative allowance; a repeat execute or a second
+  replay is refused. Journal settlement, close and **directory-fsync** failures are propagated and
+  **latched**: such a run cannot report `COMPLETED`, and the report exposes
+  `journal_durability_failed` and `journal_in_flight`. Crash ambiguity still fails closed, nothing is
+  auto-resumed, and no journal or partial data is deleted — recovery is a disclosed manual gate.
+- **BR-02 — ceilings that actually bind.** `CheckActual` now **reserves** the growth it observes until
+  commit, so two reservations cannot both grow into the same allowance. Every statement is charged
+  **before it is issued** and refused when the allowance is spent, including the authorization proof,
+  the lock-ownership check, BEGIN and COMMIT; cleanup statements are never refused but are recorded,
+  with any overspend disclosed. Standalone gap resolution reserves its **metadata rows**, and
+  correction audit rows are counted in the metadata effect.
+- **BR-03 — complete binding.** Derived payloads (open-interest aggregates travelling on a native
+  anchor) are checked against `PersistAggregates` **independently** of the batch header; a batch
+  reservation must belong to the **active** ledger, which may not be nil; and the configured streams
+  and aggregate choice are reconciled with the manifest before any work.
+- **BR-08 — feasibility and completeness.** A full funding page no longer has its `Complete=false`
+  overwritten. The planner reports `max_planned_batch_rows` (**1,003** at kline limit 1000), and the
+  proposed ceilings were corrected to fit it (`max_batch_rows` 3,200, `metadata_rows` 6,000,
+  `queries` 60,000). Plan revision 4 records this.
+- **BR-09 — sanitization at the real boundary.** `main` prints only vetted classes; flag-parse failures
+  are reported as a class and never echo the offending value; a new `SafeError` type carries
+  already-vetted text through the boundary. A compiled-CLI test feeds a canary and asserts it never
+  appears.
+- **Test provenance (review §2).** The common test opener no longer calls `Migrator.Up`; it asserts the
+  applied `0004` version and checksum **read-only**, and the former idempotency test is now a read-only
+  structural assertion (0004's idempotency stays evidenced by its own migration receipt).
+
+### Executed
+`gofmt` clean; `go vet ./internal/market/ ./cmd/qtrs-market/` clean; Windows cross-builds amd64 and
+arm64 OK (**native Windows still untested**);
+`go test ./internal/market/ ./cmd/qtrs-market/ -count=1 -p 1 -v` → **171 run: 163 top-level PASS +
+8 subtests, 0 FAIL, 0 SKIP**, including all **ten** original probes, all **seven** additional probes
+(adopted verbatim with provenance) and **five compiled-CLI integration tests**. Local target after the
+run: every market table **0 rows**, the **6** pre-existing identities and **4** migrations untouched,
+with **no migration executed by the suite**.
+
+## QTRS-P4-001 / SIMPLE-REST / r1 — Simple REST Backfill CLI (REPLACEMENT)
+
+Owner-approved **replacement**, not a repair of the bounded runner. The Owner cancelled the
+persistent approval ledger, the custom permit file, the cross-run budget, the complex journal and the
+replay authorization. The bounded runner's **review findings remain open and historical — nothing in
+them is fixed or passing**. Its exact source, configuration and tests were frozen byte for byte in a
+non-repository Developer archive (manifest SHA-256 recorded in the r1 report) before the entrypoint
+changed, and nothing was deleted or reset.
+
+- **Retired fail-closed.** `bounded-backfill -mode execute|replay` refuses **before** any
+  configuration read, secret read, network call or database connection, with **no force or legacy
+  flag**; `-mode plan` stays (offline arithmetic only). Old tests that asserted the cancelled
+  properties are marked **NOT_APPLICABLE** in place, keeping their bytes and provenance, and the
+  applicable target, window, transaction, secret, limit and gap regressions are retained.
+- **New command `simple-backfill`.** One explicit UTC window `[-from,-to)`; the default is an
+  **OFFLINE PLAN** with no database, no network and no secret read. `-execute` is **operator intent,
+  not Owner approval** — the operational DataWrites gate stays outside the CLI. No permit file, no
+  journal, no persisted run budget, no new service and no DDL.
+- **Proven single connection.** One hashed configuration buffer (provenance, not authority); whole
+  invocation, window and positive caps validated, plus an **exact** static host/port/database/role
+  allowlist and Neon direct-endpoint TLS `verify-full`, all **before any dial**; whole-run context
+  started before the dial; exact connected identity comparison, `SET SESSION TIME ZONE 'UTC'` with a
+  `SHOW` assertion; **read-only** `0004` version/hash validation (no `Up`, no `ensureTable`); one
+  cooperating-writer advisory lock with **every** transaction on that same connection; `SET LOCAL
+  statement_timeout` inside each transaction; cleanup on a **separate short context** with success
+  reported only after its results; a lost COMMIT acknowledgement classified **UNKNOWN** with partial
+  data retained and no blind retry.
+- **One row cap.** `max_data_rows_per_run` counts each new market record **once** across all four
+  streams and derived aggregates **plus** correction revisions (disjoint from inserts, duplicates 0, a
+  correction is one row). The effect is decided **inside the transaction before COMMIT**; exceeding it
+  rolls back the **entire** current batch including its metadata, checkpoint and gap resolutions, while
+  earlier commits remain. Metadata is reported **separately** and claims no hard cap. Limits are
+  per-run and in memory: no cross-run quota, no byte/WAL/compute quota.
+- **Honest coverage.** Funding has no expected count and its absence is **not** a gap; refused
+  open-interest history is an explained gap on the **true** open-interest series, never on the trade 1m
+  anchor; gap rows are resolved, never deleted; `checkpoint = max(existing, verified)`.
+  **Execution success ≠ complete source coverage.**
+- **Docs.** `docs/PHASE4_SIMPLE_REST_BACKFILL.md` states the new contract, the approved cancellations,
+  the limit units, the partial/unknown rules, the manual-approval assumption and the one-day figures
+  (**4,410** logical upper bound, actual funding and metadata separate, **10** identities, up to **12**
+  watermarks). No real date, permit or Neon write configuration exists. `AGENTS.md` and the roadmap are
+  unchanged.
+
+### Executed
+`gofmt` clean; `go vet ./internal/market/ ./cmd/qtrs-market/` clean; cross-builds OK for
+darwin/linux/windows on amd64 and arm64 (**native Windows run still UNAVAILABLE**).
+`go test ./internal/market/ -count=1 -v` → **232 run: 183 top-level PASS + 49 subtests, 0 FAIL,
+0 SKIP**. `go test ./cmd/qtrs-market/ -count=1 -v` → **22 run: 12 top-level PASS + 10 subtests,
+0 FAIL, 0 SKIP**, including a **built-CLI local execute and normal rerun** against the approved
+disposable target with a **loopback** venue stub (no public, Demo or Neon network). Local target
+before and after the runs: every market table **0 rows**, the **6** pre-existing identities and **4**
+migrations intact, with no migration executed by the suite.
+
+## QTRS-P4-001 / SIMPLE-REST / r2 — consolidated correction round (2026-12-11)
+
+One correction round under the **same** simple contract. Nothing governance-shaped was restored:
+there is still **no permit, no ledger, no journal, no cross-run quota and no replay authorization**,
+and the architecture is unchanged. The independent review's nine findings (SRT-01…09) were each
+fixed at the level they were raised, and the Reviewer's independent probes were adopted into the
+project with provenance and without weakening their assertions.
+
+### Changed
+- **One allowlisted dial target (SRT-01).** Multi-host DSNs (keyword `host`/`hostaddr`/`port` lists
+  and multi-host URLs) are refused **before any dial**; the effective parsed configuration is
+  re-checked for fallback targets and exact identity, and again at connect time, which also refuses
+  `InsecureSkipVerify`. The proven fact is reported as `single_dial_target_no_fallback`.
+- **Write-boundary validation (SRT-02).** New `internal/market/simple_write.go` validates every
+  record — trade, mark, funding, open-interest, derived aggregate — plus the batch audit window and
+  the checkpoint, immediately before any insert. Pages are sorted and de-duplicated by canonical
+  unique keys first, so coverage, aggregation and progress see one row per window; out-of-window
+  source rows are **discarded and counted** in a new `source_admission` report block, never
+  persisted, and the recorded window is never widened. Progress advances only across the unbroken
+  run of windows actually obtained.
+- **Period-level gaps (SRT-03).** A refused or absent open-interest span now records **one gap row
+  per period** instead of one row spanning the page, so a 1-of-48 repair resolves one period and
+  leaves 47 honestly unresolved. Gap rows are never deleted, and repairs are still proven from the
+  stream's own table.
+- **Corrections for funding and open interest (SRT-04).** Stored rows are compared **by value**:
+  identical is a NO-OP, changed becomes an append-only revision on the approved schema's existing
+  `revision`/`superseded_at_utc` columns — no migration, and `0004` untouched. Derived
+  open-interest aggregates have no revision column, so a changed derived value fails closed with
+  `SOURCE_CHANGED_UNSUPPORTED`; the stored value is left intact and nothing is called a duplicate.
+  The absence of a funding/open-interest correction-audit table is disclosed, not hidden.
+- **Bounds that cannot become unlimited (SRT-05).** A sub-millisecond statement timeout is rounded
+  **up** to 1 ms before the server `SET` (never 0 = unlimited), and every operation — session proof
+  reads, `SET`, `SHOW`, schema check, lock wait, `BEGIN`, `COMMIT`, and each `Exec`/`Query` including
+  row iteration and `Scan` — carries its own client deadline. `SET LOCAL` is an additional defence;
+  cleanup keeps its own short contexts. No query quota was introduced.
+- **Spacing at one common pre-request boundary (SRT-06).** Minimum spacing moved into the single
+  pre-`Do` hook, so first calls, retries and stream transitions all honour it; the outer per-page
+  sleeps are gone, the wait is only what is still missing, nothing waits before the first request,
+  and the wait is cancelable. The attempt cap is charged first and `Retry-After` is still waited in
+  full or refused.
+- **Conservative commit classification (SRT-07).** `isLostAckError` now classifies by error **type**
+  (`errors.Is`/`errors.As` over `io.EOF`, `io.ErrUnexpectedEOF`, `net.ErrClosed`, `ECONNRESET`,
+  `EPIPE`, `net.Error`, `*net.OpError`, context deadline and cancellation) and treats only an
+  explicit `*pgconn.PgError` as a proven failure. The message-substring allowlist is gone. Nothing
+  is retried blindly.
+- **Invocation validated before any dial (SRT-08).** `-venue-base` is validated with the rest of the
+  invocation, including in the offline plan, so a refused run makes zero connections and proves zero
+  sessions. The retired bounded `execute`/`replay` verbs now render a fixed vetted error class and
+  never echo the supplied mode string.
+- **Test safety overlay adopted (SRT-09).** The original `internal/testdb` isolation guard and its
+  advisory marker now also apply in the CLI helpers, which additionally pre-check that every market
+  table is empty, snapshot the six retained identity IDs and assert the applied `0004` checksum.
+  The real DSN is delivered to the compiled binary through an **anonymous pipe** (`/dev/fd/3`), never
+  copied into a temporary file and never in argv. Cleanup is restricted to this run's own rows and
+  own identity IDs inside its own window: the unbounded `simple-oi-unavailable-%` delete and the
+  historical `created_at` cutoff are gone, and the CLI fixture window moved to a long-past day.
+
+### Executed
+`gofmt` clean; `go vet ./internal/market/ ./cmd/qtrs-market/` clean; cross-builds OK for
+darwin/linux/windows on amd64 and arm64 (**native Windows run still UNAVAILABLE**).
+`go test ./internal/market/ -count=1 -v` → **266 run: 208 top-level PASS + 58 subtests, 0 FAIL,
+0 SKIP**. `go test ./cmd/qtrs-market/ -count=1 -v` → **25 run: 15 top-level PASS + 10 subtests,
+0 FAIL, 0 SKIP**, including the **built-CLI local execute (736 rows) and normal rerun** (0 new,
+duplicates > 0) against the approved disposable target with a **loopback** venue stub. Local target
+after the runs: every market table **0 rows**, **6** identities and **4** migrations intact, no
+migration executed. The offline one-day plan is unchanged (**4,410** logical upper bound, 10
+identities, up to 12 watermarks, funding UNKNOWN).
+
+## QTRS-DEMO-MVP-001 / r1 — Accelerated Demo MVP (2026-12-11)
+
+**DEVELOPMENT-APPROVED, NOT ACTIVATED.** Not an acceptance and not a phase pass: Phase 4 stays open,
+Phase 3 stays NOT_READY / PAUSED, M2 remains incomplete. No profit claim is made or implied.
+
+### `canTrade = false` — RESOLVED, root cause PROVEN
+`/fapi/v3/account` does **not** carry `canTrade`, `canDeposit` or `canWithdraw` at all, and a JSON
+decoder turns an absent boolean into `false`. On the **same** host with the **same** credentials,
+`/fapi/v2/account` reports `canTrade=true`. The Demo account **is** trade-capable. Six competing
+explanations were ruled out by observation (withheld permission, credential rejection, wrong plane,
+clock/`recvWindow`, venue-side restriction, unfunded account). **No Owner action and no venue-side
+change is required**; the fix is in code — `internal/demo` records which capability keys a payload
+actually carried and the risk gate treats an **absent** flag as UNKNOWN, failing closed by policy.
+Twelve read-only GET requests; no order, test order, cancellation or settings mutation; credentials
+in memory only. Evidence: `artifacts/QTRS-DEMO-MVP-001/r1/demo_diagnosis.json`.
+
+### Built
+`internal/demo` (read-only client with a fixed host, path allowlist, redirect refusal, signing,
+bounded bodies; plus the diagnosis). `internal/mvp` (fail-closed runtime policy; bounded
+closed-candle snapshot with explicit readiness; dependency-free RFC 6455 client with REST
+reconciliation and bounded reconnect; strict structured LONG/SHORT/NO_TRADE and HOLD/CLOSE contracts
+with a proposer-and-checker policy and **refusing** production adapters; a single-slot risk model
+with submission-time re-checks; an execution engine ordered durable intent → send → reconcile →
+confirm protection for the **actual** filled quantity → manage → bounded exit; an Owner-scoped
+control surface; recording ports with an in-memory implementation; a deterministic offline venue).
+`cmd/qtrs-demo` (`diagnose`, `config`, `simulate`, `version`). `configs/demo_mvp.example.yaml`
+ships safe — `trading_enabled: false`, `ai.providers_enabled: false`, every number a placeholder.
+`migrations/drafts/0005_demo_mvp_draft.sql` is an additive draft, deliberately **outside**
+`migrations/sql/` because the migrator applies everything in that directory.
+
+### Executed
+`gofmt` clean; `go vet ./internal/mvp/ ./internal/demo/ ./cmd/qtrs-demo/` clean; cross-builds OK for
+darwin/linux/windows on amd64 and arm64 (**native Windows run still UNAVAILABLE**).
+`go test ./internal/mvp/` → **104 top-level PASS + 128 subtests, 0 FAIL, 0 SKIP**.
+`go test ./internal/demo/` → **33 PASS, 0 FAIL, 0 SKIP**.
+`go test ./cmd/qtrs-demo/` → **8 top-level PASS + 2 subtests, 0 FAIL, 0 SKIP** (compiled-binary E2E,
+LONG and SHORT entry → HOLD → CLOSE, deterministic for a fixed instant).
+Reused unchanged as a regression check: `internal/market` 208+58, `cmd/qtrs-market` 15+10,
+`internal/storage` 5 — all PASS, 0 FAIL, 0 SKIP. The authorized local disposable instance after
+every run: **4 migrations, 6 market identities, 0 `demo_*` tables** — the r2 baseline, unchanged.
+
+### Not done, by scope
+No real Demo order, test order, cancellation or protection placement; no permission, leverage,
+margin or position-mode change; no Neon migration and no Neon write; no real backfill; no paid AI
+call; no live trading; no Phase-3, schedule or workflow change; no new dependency; no commit or
+push; `AGENTS.md` untouched. The `0005` draft was **not applied** anywhere — only its syntax was
+validated inside a rolled-back transaction, leaving no object behind.
+
+### Open for the Owner
+`artifacts/QTRS-DEMO-MVP-001/r1/ACTIVATION_PROPOSAL.md` — one decision package: the numeric risk,
+budget and session values; the Discord owner and channel ids; a named recording target, schema and
+write authorization; and separate authorizations for real Demo orders and for paid model calls.
+
+## QTRS-DEMO-MVP-001 / r2 — 2026-12-12
+
+Development correction delivered for final independent review. The r1 review remains FAIL. No review or phase pass is claimed. Phase 4 remains open, Phase 3 and archive work paused. The failed backfill remains outside the MVP path.
+
+The compiled CLI exercises the serialized runtime with fixtures. Demo, market, provider, Discord and pgx adapters are implemented separately from external activation. The r1 claim of universal order capability is withdrawn. The recorded v3 omission and v2 positive flag only establish the decoder behavior and the reported value at that time.
+
+Targeted race-enabled tests passed 250 top-level and 137 subtests including four rollback-only database cases. Windows amd64/arm64 cross-builds passed. External behavior and native Windows remain unverified. No external trading or deployment approval. See the frozen report and single proposal under `artifacts/QTRS-DEMO-MVP-001/r2/`.

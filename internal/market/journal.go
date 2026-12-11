@@ -63,6 +63,14 @@ type JournalRecord struct {
 	Sequence int `json:"sequence"`
 	// Status is open while work may be in flight, closed after a clean finish.
 	Status JournalStatus `json:"status"`
+	// ExecuteCompleted and ReplayCompleted record the lifecycle inside ONE
+	// approval: an execute may be followed by exactly one approved replay
+	// under the SAME run, window, journal and cumulative allowance, while an
+	// unauthorized repeat execute stays refused (review finding BR-01).
+	ExecuteCompleted bool `json:"execute_completed"`
+	ReplayCompleted  bool `json:"replay_completed"`
+	// Phase is the phase this record was last opened for.
+	Phase RunPhase `json:"phase"`
 
 	CreatedUTC time.Time `json:"created_utc"`
 	UpdatedUTC time.Time `json:"updated_utc"`
@@ -100,6 +108,17 @@ const (
 	JournalClosed JournalStatus = "closed"
 )
 
+// RunPhase is the lifecycle phase a journal is opened for.
+type RunPhase string
+
+const (
+	// PhaseExecute is the single authorized execution of the window.
+	PhaseExecute RunPhase = "execute"
+	// PhaseReplay is the single authorized bounded re-read of the same
+	// window, under the same approval and the same cumulative allowance.
+	PhaseReplay RunPhase = "replay"
+)
+
 var (
 	// ErrJournalRequired is returned when a bounded execution has no journal.
 	ErrJournalRequired = errors.New("market: bounded execution requires a durable run journal")
@@ -122,6 +141,16 @@ var (
 	// ErrJournalOverBudget is returned when restored usage already exceeds a
 	// ceiling, so no further work may be authorized.
 	ErrJournalOverBudget = errors.New("market: restored journal usage already exceeds a budget ceiling")
+	// ErrReplayNotExecuted is returned when a replay is requested before the
+	// execute phase completed.
+	ErrReplayNotExecuted = errors.New("market: replay requires a completed execute phase for the same run and window")
+	// ErrReplayAlreadyDone is returned when the single approved replay was
+	// already used.
+	ErrReplayAlreadyDone = errors.New("market: the approved replay for this run and window has already been used")
+	// ErrJournalDurability is returned when a journal write, fsync or close
+	// failed. It is latched: once durability is uncertain, the run may not
+	// report completion.
+	ErrJournalDurability = errors.New("market: run journal durability failure; refusing to report completion")
 )
 
 // RunIdentity is everything a journal record is bound to.
@@ -203,7 +232,7 @@ func (r JournalRecord) computeChecksum() string {
 //	          completed; an open record with in-flight work fails closed.
 //	replay  — the same rules apply; a replay is its own run identity because
 //	          the mode is part of the run id the caller supplies.
-func OpenJournal(dir string, id RunIdentity, now time.Time) (*Journal, bool, error) {
+func OpenJournal(dir string, id RunIdentity, phase RunPhase, now time.Time) (*Journal, bool, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, false, ErrJournalRequired
 	}
@@ -250,12 +279,15 @@ func OpenJournal(dir string, id RunIdentity, now time.Time) (*Journal, bool, err
 			return release(fmt.Errorf("%w: cannot read journal", ErrJournalCorrupt))
 		}
 		// First use: create exclusively, so a second "first use" is impossible.
+		// A replay may also be the first use of a journal: an operator may
+		// re-read a window that an earlier run wrote. What may never happen
+		// is a SECOND execute or a second replay (see the reopen path).
 		rec := JournalRecord{
 			RunKey: id.Key(), RunID: id.RunID, ApprovalID: id.ApprovalID,
 			TargetFingerprint: id.TargetFingerprint, ConfigSHA256: id.ConfigSHA256,
 			MigrationSHA256: id.MigrationSHA256, Window: id.Window.String(),
 			BudgetFingerprint: BudgetFingerprint(id.Budget),
-			Sequence:          1, Status: JournalOpen,
+			Sequence:          1, Status: JournalOpen, Phase: phase,
 			CreatedUTC: now.UTC(), UpdatedUTC: now.UTC(),
 		}
 		for _, s := range id.Streams {
@@ -285,13 +317,26 @@ func OpenJournal(dir string, id RunIdentity, now time.Time) (*Journal, bool, err
 	if rec.Totals.anyNegative() || rec.InFlight.anyNegative() || rec.ElapsedNanos < 0 || rec.Sequence < 1 {
 		return release(ErrJournalNegative)
 	}
-	if rec.Status == JournalClosed {
-		return release(fmt.Errorf("%w: journal sequence %d closed at %s",
-			ErrRunAlreadyCompleted, rec.Sequence, rec.UpdatedUTC.UTC().Format(time.RFC3339)))
-	}
 	if !rec.InFlight.isZero() {
 		return release(fmt.Errorf("%w: in-flight %+v", ErrJournalCrashAmbiguous, rec.InFlight))
 	}
+	// Lifecycle inside one approval (review finding BR-01).
+	switch phase {
+	case PhaseExecute:
+		if rec.ExecuteCompleted {
+			return release(fmt.Errorf("%w: execute already completed at %s; only the approved replay may follow",
+				ErrRunAlreadyCompleted, rec.UpdatedUTC.UTC().Format(time.RFC3339)))
+		}
+	case PhaseReplay:
+		if rec.ReplayCompleted {
+			return release(ErrReplayAlreadyDone)
+		}
+	default:
+		return release(fmt.Errorf("%w: unknown phase %q", ErrJournalRequired, phase))
+	}
+	// Reopen the record for this phase, carrying every cumulative total.
+	rec.Phase = phase
+	rec.Status = JournalOpen
 	// An open record with nothing in flight is a previous attempt that stopped
 	// cleanly at a ceiling or an error. Its usage is carried forward.
 	j.rec = rec
@@ -329,13 +374,14 @@ func (j *Journal) syncDir() error {
 	}
 	serr := dir.Sync()
 	cerr := dir.Close()
-	if serr != nil {
-		// Directory fsync is unsupported on some platforms; the rename itself
-		// is atomic, so this is reported rather than treated as fatal.
-		_ = serr
-	}
 	if cerr != nil {
-		return fmt.Errorf("%w: cannot close journal directory", ErrJournalRequired)
+		return fmt.Errorf("%w: cannot close journal directory", ErrJournalDurability)
+	}
+	if serr != nil {
+		// Reported, never discarded (review finding BR-01). On a filesystem
+		// that does not support directory fsync this surfaces as a durability
+		// failure rather than a silent assumption of durability.
+		return fmt.Errorf("%w: directory fsync failed, so the rename is not proven durable", ErrJournalDurability)
 	}
 	return nil
 }
@@ -412,7 +458,9 @@ func (j *Journal) Settle(reserved, actual JournalTotals, elapsed time.Duration, 
 	return j.persist(rec)
 }
 
-// Close marks a clean finish, so the same run cannot execute again.
+// Close marks the current phase cleanly finished. The execute phase closing
+// does NOT seal the run: the single approved replay may still follow under the
+// same cumulative allowance. Closing the replay phase seals it.
 func (j *Journal) Close(elapsed time.Duration, now time.Time) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -420,7 +468,15 @@ func (j *Journal) Close(elapsed time.Duration, now time.Time) error {
 	if !rec.InFlight.isZero() {
 		return fmt.Errorf("%w: cannot close with work in flight", ErrJournalCrashAmbiguous)
 	}
-	rec.Status = JournalClosed
+	switch rec.Phase {
+	case PhaseReplay:
+		rec.ReplayCompleted = true
+		rec.Status = JournalClosed
+	default:
+		rec.ExecuteCompleted = true
+		// Deliberately left OPEN: an approved replay may follow.
+		rec.Status = JournalOpen
+	}
 	rec.ElapsedNanos = maxInt64(rec.ElapsedNanos, int64(elapsed))
 	rec.UpdatedUTC = now.UTC()
 	return j.persist(rec)

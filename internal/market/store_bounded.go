@@ -109,7 +109,11 @@ func (s *Store) authorizeBoundedNeon(ctx context.Context) error {
 		}
 	}()
 
-	// 1. Connected identity must equal the permit's fingerprint.
+	// 1. Connected identity must equal the permit's fingerprint. Every
+	// authorization statement is charged against the run ledger (BR-04).
+	if err := s.chargeStatement("auth_identity"); err != nil {
+		return err
+	}
 	var db, role, host string
 	var port int
 	if err := conn.QueryRow(ctx, `
@@ -131,13 +135,17 @@ SELECT current_database(), current_user,
 	if expected != actual {
 		return ErrConnectedIdentityMismatch
 	}
-	if !strings.EqualFold(strings.TrimSpace(db), targetDatabaseOf(permit.TargetFingerprint)) ||
-		!strings.EqualFold(strings.TrimSpace(role), targetRoleOf(permit.TargetFingerprint)) {
+	// EXACT comparison: a database or role identity is case-sensitive.
+	if strings.TrimSpace(db) != targetDatabaseOf(permit.TargetFingerprint) ||
+		strings.TrimSpace(role) != targetRoleOf(permit.TargetFingerprint) {
 		return ErrConnectedIdentityMismatch
 	}
 	_ = fpHost
 
 	// 2. The approved migration must already be applied with its exact hash.
+	if err := s.chargeStatement("auth_migration"); err != nil {
+		return err
+	}
 	var checksum string
 	err = conn.QueryRow(ctx,
 		`SELECT checksum FROM schema_migrations WHERE version = $1`, permit.MigrationVersion).Scan(&checksum)
@@ -153,6 +161,9 @@ SELECT current_database(), current_user,
 
 	// 3. The full market schema must be present AND structurally match the
 	// approved migration: table names alone are not proof (BR-04).
+	if err := s.chargeStatement("auth_tables"); err != nil {
+		return err
+	}
 	var present int
 	if err := conn.QueryRow(ctx, `
 SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY($1)`,
@@ -162,11 +173,17 @@ SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY($
 	if present != len(expectedMarketTables) {
 		return fmt.Errorf("%w: %d of %d tables", ErrMarketSchemaIncomplete, present, len(expectedMarketTables))
 	}
+	if err := s.chargeStatement("auth_schema_shape"); err != nil {
+		return err
+	}
 	if err := verifyMarketSchemaShape(ctx, conn); err != nil {
 		return err
 	}
 
 	// 4. Exactly one bounded run at a time, enforced by the server.
+	if err := s.chargeStatement("auth_advisory_lock"); err != nil {
+		return err
+	}
 	var locked bool
 	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, boundedRunLockKey).Scan(&locked); err != nil {
 		return fmt.Errorf("%w: lock query failed", ErrBoundedLockBusy)
@@ -194,6 +211,7 @@ func (s *Store) ReleaseBounded(ctx context.Context) error {
 	if conn == nil {
 		return nil
 	}
+	s.chargeCleanup("advisory_unlock")
 	var unlocked bool
 	err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1)`, boundedRunLockKey).Scan(&unlocked)
 	conn.Release()
@@ -224,6 +242,18 @@ func targetRoleOf(fingerprint string) string {
 	return ""
 }
 
+// SafeError carries a message that has ALREADY been vetted, so it may be
+// rendered verbatim. It exists so a caller can compose a safe message once and
+// have it survive the sanitizing boundary unchanged.
+type SafeError struct{ Msg string }
+
+func (e *SafeError) Error() string { return e.Msg }
+
+// Safef builds a pre-vetted error. Callers must pass only non-secret text.
+func Safef(format string, args ...any) error {
+	return &SafeError{Msg: fmt.Sprintf(format, args...)}
+}
+
 // SafeErrorMessage renders ANY error for a report, a log or the CLI without
 // leaking a DSN, host, role, password or raw server text.
 //
@@ -234,6 +264,11 @@ func targetRoleOf(fingerprint string) string {
 func SafeErrorMessage(err error) string {
 	if err == nil {
 		return ""
+	}
+	// An already-vetted message is rendered verbatim.
+	var safe *SafeError
+	if errors.As(err, &safe) {
+		return safe.Msg
 	}
 	// Known package sentinels are safe by construction: they are fixed strings.
 	for _, sentinel := range safeSentinels {
@@ -375,11 +410,19 @@ func (s *Store) bindBatchToPermit(b Batch) error {
 	if err := RequireSymbolInScope(b.Series.Symbol); err != nil {
 		return err
 	}
-	// The ledger in force must carry exactly the approved ceilings.
-	if s.opts.Ledger != nil {
-		if BudgetFingerprint(s.opts.Ledger.Budget()) != BudgetFingerprint(permit.Budget) {
-			return fmt.Errorf("%w: the active budget is not the approved one", ErrBatchOutsidePermit)
-		}
+	// The ledger in force must exist and carry exactly the approved ceilings,
+	// and the batch's reservation must belong to THAT ledger (review finding
+	// BR-03: a reservation from another ledger was accepted, and a nil active
+	// ledger passed silently).
+	ledger := s.opts.Ledger
+	if ledger == nil {
+		return fmt.Errorf("%w: no active budget ledger is attached", ErrBatchOutsidePermit)
+	}
+	if BudgetFingerprint(ledger.Budget()) != BudgetFingerprint(permit.Budget) {
+		return fmt.Errorf("%w: the active budget is not the approved one", ErrBatchOutsidePermit)
+	}
+	if b.Reserve != nil && !b.Reserve.BelongsTo(ledger) {
+		return fmt.Errorf("%w: the batch reservation belongs to a different ledger", ErrBatchOutsidePermit)
 	}
 	w := permit.Window()
 	if err := w.RequireCheckpoint(b.ToCloseExclusive); err != nil {
@@ -410,6 +453,10 @@ func (s *Store) requirePayloadInPermit(b Batch, rows []payloadRef) error {
 	}
 	w := permit.Window()
 	for _, row := range rows {
+		if row.isDerivedPayload() && !permit.PersistAggregates {
+			return fmt.Errorf("%w: a derived aggregate payload (%s) is not permitted when "+
+				"persisted aggregates are forbidden", ErrBatchOutsidePermit, row.label)
+		}
 		if row.kind != "" && row.kind != string(b.Series.SeriesKind) {
 			return fmt.Errorf("%w: row kind %q does not match the batch series %q",
 				ErrBatchOutsidePermit, row.kind, b.Series.SeriesKind)
@@ -439,6 +486,25 @@ type payloadRef struct {
 	timeframe      string
 	open           time.Time
 	closeExclusive time.Time
+	// derived marks a locally computed aggregate row. It is checked against
+	// permit.PersistAggregates INDEPENDENTLY of the batch header, because
+	// open-interest aggregates travel on a native trade/1m anchor (review
+	// finding BR-03).
+	derived bool
+}
+
+// derivedPayloadLabels are the payload labels that denote a locally derived
+// aggregate. The label is part of the payload contract, so a caller cannot
+// smuggle an aggregate past the permit by reusing a native batch header.
+var derivedPayloadLabels = map[string]bool{
+	"open interest aggregate": true,
+	"derived candle":          true,
+}
+
+// isDerivedPayload reports whether a reference denotes a derived aggregate.
+func (p payloadRef) isDerivedPayload() bool {
+	return p.derived || derivedPayloadLabels[strings.ToLower(strings.TrimSpace(p.label))] ||
+		strings.Contains(strings.ToLower(p.label), "aggregate")
 }
 
 // GapOnlyBatch records explained gaps with no data row.
@@ -485,17 +551,21 @@ func (s *Store) RecordGapsOnly(ctx context.Context, b GapOnlyBatch) (int, error)
 		}
 	}
 
+	if err := s.chargeStatement("begin"); err != nil {
+		return 0, err
+	}
 	rawTx, err := s.beginWrite(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("begin gap batch: %w", sanitizedDBError(err))
 	}
 	sc := &stmtCount{n: 1}
-	tx := countingTx{Tx: rawTx, sc: sc}
+	tx := s.countingTx(rawTx, sc)
 	committed := false
 	defer func() {
 		if !committed {
 			_ = rawTx.Rollback(ctx)
 			sc.add(1)
+			s.chargeCleanup("rollback")
 			b.Reserve.Release(sc.total())
 		}
 	}()
@@ -521,6 +591,9 @@ func (s *Store) RecordGapsOnly(ctx context.Context, b GapOnlyBatch) (int, error)
 	}
 	actual := DBPlan{MetadataRows: recorded + 1, Queries: sc.total() + 1}
 	if err := b.Reserve.CheckActual(actual); err != nil {
+		return 0, err
+	}
+	if err := s.chargeStatement("commit"); err != nil {
 		return 0, err
 	}
 	if err := rawTx.Commit(ctx); err != nil {
@@ -592,16 +665,35 @@ func (s *Store) ResolveGaps(ctx context.Context, scope GapScope, filledOpens []t
 		}
 	}
 
+	// Every metadata row this mutation can write is reserved BEFORE the work
+	// (review finding BR-02: this public path budgeted queries only, so three
+	// repairs ran against a metadata ceiling of one).
+	var rsv *Reservation
+	if ledger := s.activeLedger(); ledger != nil {
+		var rerr error
+		rsv, rerr = ledger.ReserveDB(DBPlan{MetadataRows: len(opens), Queries: len(opens)*2 + 4})
+		if rerr != nil {
+			return 0, rerr
+		}
+	}
+	if err := s.chargeStatement("begin"); err != nil {
+		rsv.Release(0)
+		return 0, err
+	}
 	rawTx, err := s.beginWrite(ctx)
 	if err != nil {
+		rsv.Release(0)
 		return 0, fmt.Errorf("begin gap resolution: %w", sanitizedDBError(err))
 	}
 	sc := &stmtCount{n: 1}
-	tx := countingTx{Tx: rawTx, sc: sc}
+	tx := s.countingTx(rawTx, sc)
 	committed := false
 	defer func() {
 		if !committed {
 			_ = rawTx.Rollback(ctx)
+			sc.add(1)
+			s.chargeCleanup("rollback")
+			rsv.Release(sc.total())
 		}
 	}()
 
@@ -619,17 +711,27 @@ func (s *Store) ResolveGaps(ctx context.Context, scope GapScope, filledOpens []t
 	if err != nil {
 		return 0, err
 	}
-	// The mutation is budgeted like any other write.
-	if s.opts.Ledger != nil {
-		if err := s.opts.Ledger.ChargeQueries(sc.total() + 1); err != nil {
-			return 0, err
-		}
+	actual := DBPlan{MetadataRows: n, Queries: sc.total() + 1}
+	if err := rsv.CheckActual(actual); err != nil {
+		return 0, err
+	}
+	if err := s.chargeStatement("commit"); err != nil {
+		return 0, err
 	}
 	if err := rawTx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit gap resolution: %w", sanitizedDBError(err))
 	}
 	committed = true
+	sc.add(1)
+	rsv.Commit(actual)
 	return n, nil
+}
+
+// activeLedger returns the budget in force, if any.
+func (s *Store) activeLedger() *Ledger {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.opts.Ledger
 }
 
 // UnresolvedGaps returns gaps still open inside a window, so a report can say
@@ -685,14 +787,23 @@ WHERE series_id = $1 AND resolved_at_utc IS NULL
 // connect timeout, the statement timeout and the session time zone are in
 // force for the very first statement, including the authorization proof and
 // the advisory-lock acquisition.
-func OpenBoundedPool(ctx context.Context, dsn string, budget Budget, permit *ExecutionPermit) (*pgxpool.Pool, error) {
+func OpenBoundedPool(ctx context.Context, dsn string, budget Budget, permit *ExecutionPermit,
+	configSHA string, window FixedWindow, now time.Time) (*pgxpool.Pool, error) {
 	if permit == nil {
 		return nil, ErrNoPermit
 	}
 	if err := budget.Validate(); err != nil {
 		return nil, err
 	}
-	// Static validation first: a bad target is refused WITHOUT dialing.
+	// COMPLETE static validation before dialing (review finding BR-04): the
+	// permit must match this configuration hash, window, target and clock,
+	// and its budget must be the one in force.
+	if err := permit.Authorize(now, configSHA, window, permit.TargetFingerprint); err != nil {
+		return nil, err
+	}
+	if BudgetFingerprint(budget) != BudgetFingerprint(permit.Budget) {
+		return nil, fmt.Errorf("%w: the budget in force is not the approved one", ErrPermitMismatch)
+	}
 	if _, err := PrevalidateBoundedTarget(dsn, permit); err != nil {
 		return nil, err
 	}
@@ -704,8 +815,9 @@ func OpenBoundedPool(ctx context.Context, dsn string, budget Budget, permit *Exe
 	if cfg.ConnConfig.RuntimeParams == nil {
 		cfg.ConnConfig.RuntimeParams = map[string]string{}
 	}
-	// Server-side statement timeout, so no single statement can outlive the
-	// approved bound even if the client is blocked.
+	// Server-side statement timeout as defence in depth only: this target has
+	// already been observed to ignore startup parameters, so the client-side
+	// per-statement deadline in countingTx is the binding one (BR-04).
 	cfg.ConnConfig.RuntimeParams["statement_timeout"] = fmt.Sprintf("%d", budget.StatementTimeout.Milliseconds())
 	cfg.ConnConfig.RuntimeParams["application_name"] = "qtrs-market-bounded-runner"
 	// One connection: the bounded run is serialized anyway, and a single
@@ -792,4 +904,61 @@ func (s *Store) SetLedger(l *Ledger) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.opts.Ledger = l
+}
+
+// countingTx builds the statement-counting, ledger-charging, deadline-applying
+// transaction wrapper used by every write path.
+func (s *Store) countingTx(tx pgx.Tx, sc *stmtCount) countingTx {
+	s.mu.Lock()
+	ledger := s.opts.Ledger
+	s.mu.Unlock()
+	timeout := time.Duration(0)
+	if ledger != nil {
+		timeout = ledger.Budget().StatementTimeout
+	}
+	return countingTx{Tx: tx, sc: sc, ledger: ledger, timeout: timeout}
+}
+
+// chargeStatement charges one statement issued OUTSIDE a counting transaction
+// (BEGIN, COMMIT, the lock-ownership proof, authorization preflight reads).
+func (s *Store) chargeStatement(kind string) error {
+	s.mu.Lock()
+	ledger := s.opts.Ledger
+	s.mu.Unlock()
+	if ledger == nil {
+		return nil
+	}
+	return ledger.ChargeIssuedStatement(kind)
+}
+
+// chargeCleanup records a cleanup statement, which is never refused.
+func (s *Store) chargeCleanup(kind string) {
+	s.mu.Lock()
+	ledger := s.opts.Ledger
+	s.mu.Unlock()
+	if ledger == nil {
+		return
+	}
+	_ = ledger.ChargeCleanupStatement(kind)
+}
+
+// SafeFlagError renders a command-line parsing failure without echoing the
+// offending value, so a malformed input cannot be reflected back into output
+// (review finding BR-09: the CLI echoed its parse-error canary verbatim).
+func SafeFlagError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "flag provided but not defined"):
+		return "unknown flag"
+	case strings.Contains(msg, "flag needs an argument"):
+		return "a flag is missing its value"
+	case strings.Contains(msg, "invalid value"), strings.Contains(msg, "parse"):
+		return "a flag value has the wrong format"
+	case strings.Contains(msg, "help requested"):
+		return "help requested"
+	}
+	return "invalid flags"
 }

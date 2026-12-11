@@ -1,9 +1,11 @@
 # Phase 4 — ONE-DAY bounded backfill (PROPOSAL, nothing executed)
 
 Status: **PROPOSAL. NOT APPROVED, NOT EXECUTED.** No market data has been downloaded for it and none
-has been written to any database. **Revision 3**, corrected after the independent bounded-runner review
-returned FAIL (findings BR-01 … BR-09), which followed the earlier evidence review (NMD-01 … NMD-07).
-This revision states only what property tests now prove.
+has been written to any database. **Revision 4**, corrected after the FINAL bounded-runner review
+(round 2/2) returned FAIL: the ten original properties passed but seven additional ones failed and the
+delivered CLI was still the pre-correction binary. All seventeen independent properties now pass, and
+the lifecycle is exercised through the **actual compiled CLI**. This revision states only what those
+tests prove.
 
 What changed in revision 2, in one line each:
 
@@ -52,6 +54,9 @@ network and no database access, and a test asserts 1,440/1,440/288/828/414/4,410
 | Budgets | Logical calls, HTTP attempts, retries, reserved weight, wall clock, connect/statement timeouts, data rows, revision rows, metadata rows, queries, max batch rows and an estimated relation-growth ceiling. **A zero ceiling is invalid in bounded mode** — it can no longer mean "unlimited". |
 | Stop behaviour | Every ceiling is checked **before** the work; crossing one stops the run with the ceiling named. |
 | Replay | An explicit `-mode replay` re-reads the same completed interval once: rows are written idempotently, the audit row is added, and the watermark **does not move in either direction**. A replay reaching past the watermark is refused. |
+| Execute → replay | ONE approval covers one execute and **one** approved replay, sharing the same run, window, journal and **cumulative allowance**. A repeat execute is refused (`ErrRunAlreadyCompleted`); a second replay is refused (`ErrReplayAlreadyDone`). Choosing a different run id or directory to get a fresh budget is not a supported path. |
+| Statements | Every SQL statement is charged **before it is issued** and refused when the query allowance is spent, including the authorization proof, the lock-ownership check, BEGIN and COMMIT. Cleanup (ROLLBACK, advisory unlock) is **never refused**, is still recorded, and any resulting overspend is reported as `query_overspend`. |
+| Durability | A journal write, fsync or close failure is **latched**: the run cannot report `COMPLETED`, `journal_durability_failed` is set, and `journal_in_flight` says whether durable reservations remain. Recovery is a **manual decision**; nothing is auto-resumed and no journal or partial data is deleted. |
 | Continuation | A **durable journal** is the authority. Its path is derived from the run identity, so a restart finds it without being told; a nil `-prior-usage` can no longer look like a fresh run. Usage is persisted **before** the work it pays for, with fsync and atomic replace; corrupt, foreign, stale or negative records are refused; cumulative **elapsed time** is restored, so a restart gets no fresh wall-clock allowance; a record left with work in flight is **crash-suspect and fails closed** — resuming after a crash is explicitly **not** supported; and a cleanly closed run **cannot execute again**. `-usage-out` is an optional, non-authoritative copy. |
 | Authorization binding | The run field of every batch id must equal the permitted run **exactly** (structured delimiter, not a prefix). `ReplayAllowed`, `PersistAggregates`, the permitted stream set and the exact budget fingerprint are all consulted, and **every row, event, observation, aggregate, gap and gap-resolution payload** is validated against the approved window inside the write path, not just the batch header. |
 | Ceilings | Reservations hold capacity **in flight**, so two overlapping reservations cannot spend the same allowance; the **actual** effect is re-checked inside the transaction **before commit** (an unbudgeted correction rolls the batch back); statements are counted as **issued**, including BEGIN/COMMIT, preflight and cleanup; a rollback refunds nothing it spent. |
@@ -135,10 +140,24 @@ stops come from the row, batch, call, attempt, weight and wall-clock ceilings. T
    `configs/market_backfill_1day.example.yaml` has `writes_enabled: false`, so its hash is **NOT** the
    hash the final card will carry: a write-enabled file is a different file. The card must bind the
    **actual enabled bytes**, after they have been reviewed.
-4. **Budgets** — the ceiling set in §2, with concrete numbers (proposed starting values:
-   logical calls 64, HTTP attempts 128, retries 16, reserved weight 600, wall clock 10 min, data rows
-   6,000, revision rows 500, metadata rows 2,000, queries 40,000, max batch rows 1,500, estimated
-   relation growth 64 MiB). These are proposals the Owner may change **before** approval.
+4. **Budgets** — the ceiling set in §2, with concrete **feasible** numbers. Revision 3 proposed
+   `max_batch_rows` 1,500 and `metadata_rows` 2,000, which could not fit a native 1,440-row batch;
+   the planner now reports `max_planned_batch_rows` so this is checkable. Proposed starting values,
+   which the CLI also uses as its defaults:
+
+   | Ceiling | Value | Why it fits |
+   |---|---|---|
+   | `max_batch_rows` | **3,200** | the largest single reservation is `kline_limit + 3` = **1,003** at limit 1000, so this has ample headroom |
+   | `data_rows` | 6,000 | 4,410 logical upper bound + headroom |
+   | `revision_rows` | 500 | none expected on a first load |
+   | `metadata_rows` | 6,000 | identities, watermarks, audit rows, gaps and gap resolutions |
+   | `queries` | 60,000 | statements are now charged individually, roughly four per row plus overhead |
+   | `logical_calls` / `http_attempts` / `retries` | 64 / 128 / 16 | 6 nominal calls plus retries, replay and preflight |
+   | `reserved_weight` | 600 | 42 nominal model weight, with room for retries |
+   | `wall_clock` / `connect` / `statement` | 15 min / 15 s / 30 s | the statement bound is enforced **client-side** per statement |
+   | `relation_growth_bytes` | 64 MiB | an **estimate**, not a hard limit |
+
+   These remain proposals the Owner may change **before** approval.
 5. **Streams** and whether **persisted aggregates** are included (the 828 + 414 rows).
 6. **Replay** — whether a bounded replay of the same day is permitted in the same approval.
 7. **Manual invocation** — the permit is refused unless it states manual use; no scheduler, no

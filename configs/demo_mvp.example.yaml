@@ -1,0 +1,139 @@
+# QTRS Accelerated Demo MVP — EXAMPLE runtime policy (QTRS-DEMO-MVP-001).
+#
+# ============================== READ THIS FIRST ==============================
+# Every number in this file is a PLACEHOLDER chosen only so that the loader has
+# something syntactically complete to validate against. NONE of these values is
+# an Owner-approved trading parameter. The Owner has approved development of
+# the MVP; the Owner has NOT yet approved any numeric risk, budget or session
+# value, and this task is explicitly forbidden from inventing one.
+#
+# Consequences, enforced by code and not only by this comment:
+#   * trading_enabled is false, so the engine refuses every new entry.
+#   * ai.providers_enabled is false, so no provider call is ever attempted and
+#     no paid request can be made. The adapters refuse while it is false.
+#   * The CLI runs fixtures only. Demo order transport also requires
+#     operator approval and an explicitly enabled policy.
+#   * Exposure management is never switched off by any flag in this file.
+#
+# To activate, the Owner must supply the numbers in the activation proposal in
+# artifacts/QTRS-DEMO-MVP-001/r2/, and a separate authorization is required
+# before any real Demo order is sent.
+#
+# There is no default for anything here. Delete any line below and loading
+# fails closed, naming the field that is missing.
+# =============================================================================
+
+config_version: "demo-mvp-r1-example-placeholders"
+
+# Refuses every new entry. Do not set true without a separate authorization.
+trading_enabled: false
+
+account:
+  # The only symbol in scope.
+  symbol: "BTCUSDT"
+  # These three are VERIFIED against the Demo account, never applied to it.
+  # A mismatch blocks new entries; it never triggers a settings change.
+  expected_leverage: 1           # PLACEHOLDER pending Owner approval
+  expected_margin_type: "CROSSED"
+  expected_hedge_mode: false     # one-way mode: one position maximum
+  # Diagnosis of 2026-12-11: /fapi/v3/account does NOT send canTrade at all,
+  # and an absent boolean decodes to false. /fapi/v2/account on the same host
+  # with the same credentials reports canTrade=true. The client therefore
+  # tracks whether the field was PRESENT. With this true, a flag that is
+  # present and false blocks new entries, and an ABSENT flag is reported as
+  # UNKNOWN rather than silently passing or silently failing.
+  require_can_trade_flag: true
+
+risk:
+  # Fixed by scope, not a preference: one position maximum, counting a pending
+  # or partially filled slot, and no pyramiding.
+  max_concurrent_positions: 1
+
+  # --- All values below are PLACEHOLDERS pending Owner numeric approval. ---
+  max_position_notional_quote: 200.0
+  risk_per_trade_quote: 5.0
+  max_daily_loss_quote: 6.0
+  max_session_loss_quote: 4.0
+  max_orders_per_session: 24
+  max_orders_per_day: 60
+  max_session_duration: 4h
+  stop_distance_bps: 50.0
+  take_profit_bps: 75.0
+  max_slippage_bps: 10.0
+  max_spread_bps: 5.0
+  # Public production snapshot prices and Demo execution quotes are separate
+  # planes. Too large a basis means the decision input does not describe the
+  # venue that would fill the order.
+  max_public_demo_basis_bps: 25.0
+  max_data_age: 3m
+  # Keeps a submission clear of the exchange minimum notional (50 USDT for
+  # BTCUSDT as observed on 2026-12-11; re-read at submission, never assumed).
+  min_notional_buffer_quote: 10.0
+
+  flatten_policy:
+    # What to do when a FILLED position has no confirmed protection.
+    # FLATTEN_IMMEDIATELY or HOLD_AND_ALERT. Both are bounded.
+    on_unprotected: "HOLD_AND_ALERT"
+    max_unprotected_duration: 2m
+    max_flatten_attempts: 3
+    flatten_retry_backoff: 5s
+
+ai:
+  entry_policy:
+    # GPT proposes, Claude checks. Both must be different adapters.
+    proposer: "gpt"
+    checker: "claude"
+    # A disagreement, an unavailable model or a stale proposal means NO NEW
+    # ENTRY. The deterministic emergency exit does not consult either model.
+    require_agreement: true
+
+  proposal_interval: 15m
+  proposal_timeout: 20s
+  max_proposal_staleness: 5m
+  max_retries_per_decision: 1
+  max_calls_per_session: 48
+  max_calls_per_day: 144
+  max_tokens_per_call: 2000
+  max_tokens_per_day: 150000
+  max_cost_per_day_usd: 2.0
+
+  # MUST stay false until the Owner authorizes paid provider calls. While it
+  # is false the adapters refuse and the tests use deterministic fakes.
+  providers_enabled: false
+
+discord:
+  # Only this user id may issue /start, /stop, /status or /close-session.
+  # Any other user id, or the right user in the wrong channel, is refused.
+  owner_user_id: "REPLACE_WITH_OWNER_DISCORD_USER_ID"
+  channel_id: "REPLACE_WITH_OWNER_DISCORD_CHANNEL_ID"
+  # The NAME of an environment variable. The webhook URL is a secret and is
+  # never written into configuration; loading fails if a URL appears here.
+  webhook_url_env: "DISCORD_WEBHOOK_URL"
+  command_timeout: 10s
+  # The server and application the INCOMING slash commands must come from.
+  # A webhook is outgoing only: it cannot receive a command, so incoming
+  # commands arrive as signed interactions instead.
+  guild_id: ""
+  application_id: ""
+  # The NAME of an environment variable holding the application's Ed25519
+  # PUBLIC key. Interaction signatures are verified with it.
+  public_key_env: "DISCORD_PUBLIC_KEY"
+  # The incoming interaction receiver stays OFF until the Owner enables it.
+  # While it is false no command endpoint is served at all.
+  interactions_enabled: false
+
+feed:
+  # An unfinished bar is never a decision input. Must be true.
+  closed_candles_only: true
+  timeframe: "15m"
+  # Bounded recent history. There is NO 90-day requirement for the MVP; the
+  # full 90-day backtest stays deferred and is not claimed as passed.
+  warmup_bars: 48
+  reconcile_interval: 5m
+  max_reconnect_backoff: 1m
+  max_missing_bars: 2
+  # Funding and open interest are not yet wired into the MVP snapshot. With
+  # these false their absence is reported as a WARNING; set either true and a
+  # missing series makes the snapshot NOT ready for a new entry.
+  require_funding: false
+  require_open_interest: false

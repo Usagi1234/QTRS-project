@@ -468,26 +468,65 @@ func (c *stmtCount) total() int {
 	return c.n
 }
 
-// countingTx wraps a transaction so every Exec/Query/QueryRow is counted.
+// countingTx wraps a transaction so every statement is counted AND charged
+// against the ledger BEFORE it is issued, and so each statement carries the
+// approved per-statement deadline (review findings BR-02 and BR-04).
 type countingTx struct {
 	pgx.Tx
-	sc *stmtCount
+	sc      *stmtCount
+	ledger  *Ledger
+	timeout time.Duration
+}
+
+// charge refuses the statement when the approved query allowance is spent.
+func (t countingTx) charge(kind string) error {
+	t.sc.add(1)
+	if t.ledger == nil {
+		return nil
+	}
+	return t.ledger.ChargeIssuedStatement(kind)
+}
+
+// deadline applies the approved per-statement timeout on the client side, so
+// the bound holds even if a server-side startup parameter is ignored.
+func (t countingTx) deadline(ctx context.Context) (context.Context, context.CancelFunc) {
+	if t.timeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, t.timeout)
 }
 
 func (t countingTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	t.sc.add(1)
-	return t.Tx.Exec(ctx, sql, args...)
+	if err := t.charge("exec"); err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	sctx, cancel := t.deadline(ctx)
+	defer cancel()
+	return t.Tx.Exec(sctx, sql, args...)
 }
 
 func (t countingTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
-	t.sc.add(1)
+	if err := t.charge("query"); err != nil {
+		return nil, err
+	}
+	// Rows outlive this call, so the per-statement deadline cannot be
+	// cancelled here; the whole-run deadline still applies through ctx.
 	return t.Tx.Query(ctx, sql, args...)
 }
 
 func (t countingTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
-	t.sc.add(1)
-	return t.Tx.QueryRow(ctx, sql, args...)
+	if err := t.charge("query_row"); err != nil {
+		return errRow{err: err}
+	}
+	sctx, cancel := t.deadline(ctx)
+	defer cancel()
+	return t.Tx.QueryRow(sctx, sql, args...)
 }
+
+// errRow carries a refusal through the pgx.Row interface.
+type errRow struct{ err error }
+
+func (r errRow) Scan(...any) error { return r.err }
 
 // batchWriter writes the rows of one batch inside the batch transaction.
 type batchWriter func(ctx context.Context, tx pgx.Tx, seriesID int64) (ApplyResult, error)
@@ -530,18 +569,22 @@ func (s *Store) runBatch(ctx context.Context, b Batch, gaps []Gap, rateHeaders m
 		}
 	}
 
+	if err := s.chargeStatement("begin"); err != nil {
+		return res, err
+	}
 	rawTx, err := s.beginWrite(ctx)
 	if err != nil {
 		return res, fmt.Errorf("begin batch: %w", sanitizedDBError(err))
 	}
-	sc := &stmtCount{n: 1} // BEGIN
-	tx := countingTx{Tx: rawTx, sc: sc}
+	sc := &stmtCount{n: 1} // BEGIN, already charged above
+	tx := s.countingTx(rawTx, sc)
 	committed := false
-	// Spent statements are charged even when the transaction rolls back.
+	// Cleanup is never refused, but it is recorded (cleanup policy).
 	defer func() {
 		if !committed {
 			_ = rawTx.Rollback(ctx)
-			sc.add(1) // ROLLBACK
+			sc.add(1)
+			s.chargeCleanup("rollback")
 			b.Reserve.Release(sc.total())
 		}
 	}()
@@ -611,17 +654,20 @@ func (s *Store) runBatch(ctx context.Context, b Batch, gaps []Gap, rateHeaders m
 		res.GapsResolved += resolved
 		actual := DBPlan{
 			DataRows: res.Inserted, RevisionRows: res.Corrections,
-			MetadataRows: res.GapsRecorded + res.GapsResolved + identityRows + 1,
+			MetadataRows: res.GapsRecorded + res.GapsResolved + identityRows + 1 + res.Corrections,
 			Queries:      sc.total() + 1,
 		}
 		if err := b.Reserve.CheckActual(actual); err != nil {
+			return ApplyResult{}, err
+		}
+		if err := s.chargeStatement("commit"); err != nil {
 			return ApplyResult{}, err
 		}
 		if err := rawTx.Commit(ctx); err != nil {
 			return ApplyResult{}, fmt.Errorf("commit replay batch: %w", sanitizedDBError(err))
 		}
 		committed = true
-		sc.add(1) // COMMIT
+		sc.add(1)
 		b.Reserve.Commit(actual)
 		res.Watermark = current
 		return res, nil
@@ -660,18 +706,24 @@ func (s *Store) runBatch(ctx context.Context, b Batch, gaps []Gap, rateHeaders m
 	// recorded after the fact (review finding BR-02).
 	actual := DBPlan{
 		DataRows: res.Inserted, RevisionRows: res.Corrections,
-		MetadataRows: res.GapsRecorded + res.GapsResolved + identityRows + 2, // + watermark + audit
-		Queries:      sc.total() + 1,                                         // + COMMIT
+		// Metadata effect: gap rows + gap resolutions + a new identity row +
+		// the watermark + the batch audit row + one correction-audit row per
+		// correction (review finding BR-02).
+		MetadataRows: res.GapsRecorded + res.GapsResolved + identityRows + 2 + res.Corrections,
+		Queries:      sc.total() + 1,
 	}
 	if err := b.Reserve.CheckActual(actual); err != nil {
 		return ApplyResult{}, err
 	}
 
+	if err := s.chargeStatement("commit"); err != nil {
+		return ApplyResult{}, err
+	}
 	if err := rawTx.Commit(ctx); err != nil {
 		return ApplyResult{}, fmt.Errorf("commit batch: %w", sanitizedDBError(err))
 	}
 	committed = true
-	sc.add(1) // COMMIT
+	sc.add(1)
 	b.Reserve.Commit(actual)
 	res.Watermark = next
 	return res, nil
@@ -791,6 +843,9 @@ func (s *Store) beginWrite(ctx context.Context) (pgx.Tx, error) {
 	s.mu.Unlock()
 	if conn == nil {
 		return nil, ErrBoundedLockLost
+	}
+	if err := s.chargeStatement("lock_ownership_proof"); err != nil {
+		return nil, err
 	}
 	var held bool
 	if err := conn.QueryRow(ctx, `

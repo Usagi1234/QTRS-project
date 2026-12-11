@@ -203,3 +203,27 @@ Separate program only after **new explicit Owner approval**, legal/account check
 3. **Still unapproved:** enabling the write pipeline, any backfill (including the proposed one-day
    slice), the WebSocket implementation, archive ingest, and anything touching orders, cancels,
    leverage, margin, live or paper trading. `canTrade = false` remains unresolved and undiagnosed.
+
+## After the Accelerated Demo MVP development approval (2026-12-11)
+1. The **MVP-first proposal is now DEVELOPMENT-APPROVED** (QTRS-DEMO-MVP-001). The approval covers
+   writing and testing the code in `docs/DEMO_MVP.md`. It is **not** an acceptance and authorizes
+   **no** real Demo order, paid model call, database write or live trading.
+2. **Phase 4 stays open. Phase 3 stays NOT_READY / PAUSED. M2 remains incomplete.** Nothing in the
+   Demo MVP changes any of those, and no phase pass is claimed.
+3. **`canTrade = false` is RESOLVED, root cause PROVEN** (2026-12-11, read-only diagnosis):
+   `/fapi/v3/account` does not send the capability booleans at all and an absent boolean decodes to
+   false, while `/fapi/v2/account` on the same host with the same credentials reports
+   `canTrade=true`. The Demo account **is** trade-capable. No Owner action and no venue-side change
+   is required; the fix is in code. Evidence:
+   `artifacts/QTRS-DEMO-MVP-001/r1/demo_diagnosis.json`.
+4. **Deferred, not passed:** the full 90-day backtest, machine learning, the dashboard, native
+   Windows execution and the cloud backend. The MVP uses a bounded recent warmup; there is **no**
+   90-day data requirement for it.
+5. **Still unapproved:** every real Demo order, test order, cancellation or protection placement;
+   any permission, leverage, margin or position-mode change; any Neon migration or Neon write; the
+   real backfill; paid AI or provider purchases; live trading; resuming Phase 3; schedule, workflow
+   or agent changes. The shipped order venue refuses by construction.
+6. Activation requires the Owner to decide the numeric risk, budget and session values and the
+   recording target: see `artifacts/QTRS-DEMO-MVP-001/r1/ACTIVATION_PROPOSAL.md`. The example
+   configuration ships safe (`trading_enabled: false`, `ai.providers_enabled: false`) and every
+   number in it is a placeholder, not an approved parameter.

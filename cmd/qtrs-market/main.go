@@ -18,6 +18,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/signal"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"qtrs/internal/market"
 	"qtrs/internal/storage"
@@ -38,9 +40,17 @@ Verbs:
   backfill          run the configured historical collection (writes only when the configuration and the target guard both allow it)
   sync              run one incremental pass from the stored watermarks
   collect           run bounded repeated sync passes on the configured cadence
-  bounded-backfill  ONE fixed Owner-chosen UTC window for all four series, under hard ceilings
-                    (-mode plan|execute|replay; execute/replay on a Neon target additionally
-                    require an Owner execution permit file; writes stay off without one)
+  bounded-backfill  RETIRED by Owner decision, except -mode plan (offline arithmetic only).
+                    The permit, durable journal, cross-run ledger and replay authorization were
+                    CANCELLED; -mode execute and -mode replay now refuse before reading any
+                    configuration, secret, network or database, and there is no force flag.
+                    Its -journal-dir/-permit/-prior-usage flags are accepted but inert, and its
+                    earlier review findings remain open and historical, NOT fixed.
+                    Use simple-backfill instead.
+  simple-backfill   ONE explicit UTC window [-from,-to) over the approved public REST streams
+                    (default is an OFFLINE PLAN: no database, no network. -execute states
+                    OPERATOR INTENT only; it is NOT Owner approval, and the operational
+                    approval gate stays outside this tool)
   estimate          compute backfill row counts and storage bands (no network, no database)
   aggregate-file    aggregate native 1m candles from a local JSON fixture
   neon-verify       read-only Neon check: TLS verify-full, application SET TIME ZONE UTC, BEGIN READ ONLY
@@ -73,6 +83,8 @@ func main() {
 		err = runCollect(ctx, os.Args[2:], "poll")
 	case "bounded-backfill":
 		err = runBoundedBackfill(ctx, os.Args[2:])
+	case "simple-backfill":
+		err = runSimpleBackfill(ctx, os.Args[2:])
 	case "estimate":
 		err = runEstimate(os.Args[2:])
 	case "aggregate-file":
@@ -90,7 +102,10 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
+		// Review finding BR-09: never print a raw error. Every message that
+		// leaves this process is a vetted class, a SQLSTATE or one of the
+		// package's own fixed sentinels.
+		fmt.Fprintln(os.Stderr, "error:", market.SafeErrorMessage(err))
 		os.Exit(1)
 	}
 }
@@ -1031,6 +1046,10 @@ type boundedReport struct {
 	PermitApproval    string                `json:"permit_approval_id,omitempty"`
 	EndpointLimits    map[string]int        `json:"endpoint_limits_used"`
 	EndpointTable     []market.EndpointSpec `json:"endpoint_weight_table"`
+	TargetClass       string                `json:"target_class,omitempty"`
+	WriteRefusal      string                `json:"write_refusal,omitempty"`
+	JournalDir        string                `json:"journal_dir,omitempty"`
+	JournalPath       string                `json:"journal_path,omitempty"`
 	Result            *market.RunnerResult  `json:"run_result,omitempty"`
 	Estimate          any                   `json:"row_estimate,omitempty"`
 	Notes             []string              `json:"notes"`
@@ -1047,25 +1066,54 @@ func runBoundedBackfill(ctx context.Context, args []string) error {
 	permitFile := fs.String("permit", "", "Owner execution permit file; required for a bounded Neon write")
 	dsnFile := fs.String("dsn-file", "", "file holding the write-target DSN, read into memory only")
 	priorUsageFile := fs.String("prior-usage", "", "usage record of an earlier attempt of the SAME run and window")
-	usageOut := fs.String("usage-out", "", "write this run's usage record here, for a later continuation")
+	usageOut := fs.String("usage-out", "", "OPTIONAL non-authoritative copy of this run's usage record")
+	journalDir := fs.String("journal-dir", "", "owner-only durable run journal directory (REQUIRED for execute/replay)")
 	out := fs.String("out", "", "write the sanitized JSON report here (0600, refuses to overwrite)")
 	klineLimit := fs.Int("kline-limit", 0, "rows per kline request (endpoint maximum applies)")
 	oiLimit := fs.Int("oi-limit", 0, "rows per open-interest request; NEVER inherited from the kline limit")
+	// Parse errors are reported as a vetted class: the offending value is
+	// never echoed back (review finding BR-09).
+	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
-		return err
+		return market.Safef("invalid bounded-backfill invocation: %s", market.SafeFlagError(err))
+	}
+	// RETIRED PATH (Owner decision, SIMPLE-REST/r1): the bounded execute and
+	// replay lifecycle is cancelled. It fails closed HERE, before any
+	// configuration read, any secret read, any network call and any database
+	// connection. There is deliberately no force or legacy flag.
+	//
+	// Its plan mode stays available because it is purely offline arithmetic.
+	// Nothing about the old contract is claimed to be fixed: its review
+	// findings remain open and historical, and the reviewed source is frozen
+	// in the Developer archive manifest recorded in the r1 report.
+	//
+	// The supplied mode is NEVER echoed: an unknown mode renders one fixed,
+	// vetted error class, so untrusted argv text cannot reach the operator's
+	// terminal through this path (review finding SRT-08).
+	if market.RunnerMode(*mode) != market.ModePlan {
+		class := "execute/replay"
+		switch market.RunnerMode(*mode) {
+		case market.ModeExecute:
+			class = "execute"
+		case market.ModeReplay:
+			class = "replay"
+		default:
+			class = "an unrecognized mode"
+		}
+		return market.Safef("bounded-backfill %s is RETIRED by Owner decision; use `simple-backfill` instead "+
+			"(the bounded permit/journal/replay contract was cancelled, and its review findings remain open). "+
+			"Only -mode plan remains, as offline arithmetic.", class)
 	}
 	if strings.TrimSpace(*from) == "" || strings.TrimSpace(*to) == "" {
-		return errors.New("-from and -to are required: a bounded run has no rolling default window")
+		return market.Safef("-from and -to are required: a bounded run has no rolling default window")
 	}
 	if strings.TrimSpace(*runID) == "" {
-		return errors.New("-run-id is required")
+		return market.Safef("-run-id is required")
 	}
 
-	cfg, err := market.LoadFuturesConfig(*configPath)
-	if err != nil {
-		return err
-	}
-	configSHA, err := market.FileSHA256(*configPath)
+	// ONE read: the bytes that are parsed are the bytes that are hashed
+	// (review finding BR-03).
+	cfg, _, configSHA, err := market.LoadFuturesConfigBytes(*configPath)
 	if err != nil {
 		return err
 	}
@@ -1113,10 +1161,16 @@ func runBoundedBackfill(ctx context.Context, args []string) error {
 		prior = &u
 	}
 
+	// Default ceilings, sized to be FEASIBLE for one complete UTC day
+	// (review finding BR-08). A 1000-row kline batch reserves 1000 data rows
+	// plus 3 fixed metadata rows, and statements are now charged individually,
+	// so the query ceiling must cover roughly four statements per row plus
+	// overhead across every batch. These are ceilings, not predictions, and
+	// the Owner permit overrides them.
 	budget := market.Budget{
 		LogicalCalls: 64, HTTPAttempts: 128, Retries: 16, ReservedWeight: 600,
-		WallClock: 10 * time.Minute, ConnectTimeout: 15 * time.Second, StatementTimeout: 30 * time.Second,
-		DataRows: 6000, RevisionRows: 500, MetadataRows: 2000, Queries: 40000, MaxBatchRows: 1500,
+		WallClock: 15 * time.Minute, ConnectTimeout: 15 * time.Second, StatementTimeout: 30 * time.Second,
+		DataRows: 6000, RevisionRows: 500, MetadataRows: 6000, Queries: 60000, MaxBatchRows: 3200,
 		RelationGrowthBytes: 64 << 20, BytesPerDataRow: 420, BytesPerMetadataRow: 300,
 	}
 	if permit != nil {
@@ -1125,9 +1179,11 @@ func runBoundedBackfill(ctx context.Context, args []string) error {
 
 	runnerCfg := market.RunnerConfig{
 		Mode: market.RunnerMode(*mode), Window: window, RunID: *runID,
-		Cfg: cfg, Budget: budget, PriorUsage: prior,
+		Cfg: cfg, Budget: budget, PriorUsage: prior, Permit: permit,
+		JournalDir: *journalDir,
 		KlineLimit: *klineLimit, OpenInterestLimit: *oiLimit,
 	}
+	rep.JournalDir = *journalDir
 
 	if market.RunnerMode(*mode) == market.ModePlan {
 		runner, err := market.NewBoundedRunner(runnerCfg)
@@ -1142,19 +1198,54 @@ func runBoundedBackfill(ctx context.Context, args []string) error {
 		return emitJSON(rep, *out)
 	}
 
-	// Execute or replay: a write target is required, and the guard decides.
+	// Execute or replay: a write target AND a durable journal are required.
 	if strings.TrimSpace(*dsnFile) == "" {
 		rep.Outcome = "REFUSED_NO_TARGET"
 		_ = emitJSON(rep, *out)
-		return errors.New("execute/replay needs -dsn-file; refusing to guess a target")
+		return market.Safef("execute/replay needs -dsn-file; refusing to guess a target")
+	}
+	if strings.TrimSpace(*journalDir) == "" {
+		rep.Outcome = "REFUSED_NO_JOURNAL"
+		_ = emitJSON(rep, *out)
+		return market.Safef("execute/replay needs -journal-dir: usage must be durable before any work")
 	}
 	dsn, err := readSecretFile(*dsnFile)
 	if err != nil {
 		return err
 	}
-	pool, err := storage.OpenPool(ctx, dsn)
+
+	// ---- every static check happens HERE, before any connection ----
+	if permit != nil {
+		if aerr := permit.Authorize(time.Now(), configSHA, window, permit.TargetFingerprint); aerr != nil {
+			rep.Outcome = "REFUSED_PERMIT_STATIC"
+			rep.WriteRefusal = market.SafeErrorMessage(aerr)
+			_ = emitJSON(rep, *out)
+			return aerr
+		}
+		fp, perr := market.PrevalidateBoundedTarget(dsn, permit)
+		rep.TargetFingerprint = fp
+		if perr != nil {
+			rep.Outcome = "REFUSED_TARGET_STATIC"
+			rep.WriteRefusal = market.SafeErrorMessage(perr)
+			_ = emitJSON(rep, *out)
+			return perr
+		}
+	}
+
+	var pool *pgxpool.Pool
+	if permit != nil {
+		// Bounded pool: permit, configuration hash, window, expiry and budget
+		// are validated inside, and the connect/statement bounds are in force
+		// before the first operation.
+		pool, err = market.OpenBoundedPool(ctx, dsn, budget, permit, configSHA, window, time.Now())
+	} else {
+		pool, err = storage.OpenPool(ctx, dsn)
+	}
 	if err != nil {
-		return fmt.Errorf("open write target: %w", sanitizeDBError(err))
+		rep.Outcome = "REFUSED_TARGET_OPEN"
+		rep.WriteRefusal = market.SafeErrorMessage(err)
+		_ = emitJSON(rep, *out)
+		return errors.New(market.SafeErrorMessage(err))
 	}
 	defer pool.Close()
 
@@ -1165,14 +1256,7 @@ func runBoundedBackfill(ctx context.Context, args []string) error {
 		ConfigSHA256:     configSHA,
 		Window:           window,
 	})
-	defer func() {
-		// Always a defer, never an exit path, so the exclusive lock and the
-		// connection are released and the accounting stays correct.
-		if err := store.ReleaseBounded(context.Background()); err != nil {
-			fmt.Fprintln(os.Stderr, "release bounded lock:", err)
-		}
-	}()
-	rep.TargetFingerprint = string(store.TargetClass())
+	rep.TargetClass = string(store.TargetClass())
 
 	client, err := market.NewPublicClientFromConfig(cfg)
 	if err != nil {
@@ -1184,7 +1268,22 @@ func runBoundedBackfill(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// The authoritative ledger is attached to the Store, so EVERY write and
+	// every issued statement is charged against the approved allowance.
+	store.SetLedger(runner.Ledger())
+	completed := false
+	defer func() {
+		// Always from a defer, never an exit path: journal close/release and
+		// the exclusive lock release happen on every path.
+		if ferr := runner.Finish(completed); ferr != nil {
+			fmt.Fprintln(os.Stderr, "journal finish:", market.SafeErrorMessage(ferr))
+		}
+		if rerr := store.ReleaseBounded(context.Background()); rerr != nil {
+			fmt.Fprintln(os.Stderr, "release bounded lock:", market.SafeErrorMessage(rerr))
+		}
+	}()
 	res, runErr := runner.Run(ctx)
+	completed = runErr == nil && res.Outcome == "COMPLETED"
 	rep.Result = &res
 	rep.Estimate = runner.EstimateRows()
 	if u := runner.Usage(); u != nil && strings.TrimSpace(*usageOut) != "" {
@@ -1196,8 +1295,225 @@ func runBoundedBackfill(ctx context.Context, args []string) error {
 		}
 	}
 	rep.Outcome = res.Outcome
+	rep.JournalPath = res.JournalPath
+	rep.Notes = append(rep.Notes,
+		"The durable journal is the authority for usage; -usage-out is an optional, non-authoritative copy.",
+		"Every error field in this report is a vetted class, SQLSTATE or package sentinel.")
 	if err := emitJSON(rep, *out); err != nil {
 		return err
 	}
-	return runErr
+	if runErr != nil {
+		return errors.New(market.SafeErrorMessage(runErr))
+	}
+	return nil
+}
+
+// ---- simple-backfill ----
+//
+// The REPLACEMENT bounded-window command (subtask QTRS-P4-001/SIMPLE-REST/r1).
+//
+// Default behaviour is an OFFLINE PLAN: it reads one configuration file, hashes
+// those exact bytes, validates the whole invocation and prints the arithmetic.
+// It opens no socket and touches no database.
+//
+// -execute states OPERATOR INTENT. It is NOT evidence of Owner approval: the
+// operational approval gate for real data writes stays entirely outside this
+// tool, and this build is not used against Neon.
+
+func runSimpleBackfill(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("simple-backfill", flag.ContinueOnError)
+	configPath := fs.String("config", "configs/market_simple_backfill.example.yaml", "simple backfill configuration file")
+	from := fs.String("from", "", "window start, RFC3339 UTC (required)")
+	to := fs.String("to", "", "window end EXCLUSIVE, RFC3339 UTC (required)")
+	execute := fs.Bool("execute", false, "operator intent to write; NOT Owner approval (default: offline plan only)")
+	dsnFile := fs.String("dsn-file", "", "file holding the target DSN, read into memory only and never printed")
+	venueBase := fs.String("venue-base", "", "LOOPBACK-ONLY venue stub base URL for acceptance tests; any non-loopback host is refused")
+	out := fs.String("out", "", "write the sanitized JSON report here (0600, refuses to overwrite)")
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		return market.Safef("invalid simple-backfill invocation: %s", market.SafeFlagError(err))
+	}
+	// ---- WHOLE-invocation validation, before anything else happens ----
+	if strings.TrimSpace(*from) == "" || strings.TrimSpace(*to) == "" {
+		return market.Safef("-from and -to are required: this command has no rolling default window")
+	}
+	if fs.NArg() > 0 {
+		return market.Safef("unexpected positional argument: the whole invocation must be flags only")
+	}
+	if !*execute && strings.TrimSpace(*dsnFile) != "" {
+		return market.Safef("-dsn-file was supplied without -execute: the default plan is offline and must not " +
+			"read a target secret; re-run with -execute or drop -dsn-file")
+	}
+	// -venue-base is validated HERE, as part of the whole invocation, so an
+	// invalid or non-loopback base is refused before any secret is read, any
+	// socket is opened and any session is proven — in the offline plan too
+	// (review finding SRT-08). A rejected base means zero database
+	// connections and zero session proofs.
+	if base := strings.TrimSpace(*venueBase); base != "" {
+		if _, lerr := market.NewLoopbackVenueClient(base); lerr != nil {
+			return lerr
+		}
+	}
+
+	cfg, configSHA, err := market.LoadSimpleBackfillConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	window, err := market.ParseFixedWindow(*from, *to)
+	if err != nil {
+		return err
+	}
+	engine, err := market.NewSimpleBackfill(cfg, window, nil)
+	if err != nil {
+		return err
+	}
+
+	rep := simpleReport(cfg, configSHA, window, *execute, engine)
+
+	if !*execute {
+		plan := engine.Plan()
+		rep.Plan = &plan
+		rep.Outcome = "PLAN_ONLY"
+		rep.EndedUTC = time.Now().UTC().Format(time.RFC3339Nano)
+		rep.Notes = append(rep.Notes,
+			"OFFLINE PLAN: no socket was opened, no database was contacted and no secret was read.")
+		return emitJSON(rep, *out)
+	}
+
+	// ---- execute: still every static check BEFORE any dial ----
+	if strings.TrimSpace(*dsnFile) == "" {
+		rep.Outcome = "REFUSED_NO_TARGET"
+		_ = emitJSON(rep, *out)
+		return market.Safef("-execute needs -dsn-file; refusing to guess or synthesize a target")
+	}
+	dsn, err := readSecretFile(*dsnFile)
+	if err != nil {
+		return err
+	}
+	facts, effectiveDSN, err := market.PrevalidateSimpleTarget(dsn, cfg)
+	// The SUPPLIED identity is never echoed: only whether it matched the
+	// allowlist that the configuration already states in the clear.
+	rep.Session = map[string]string{
+		"supplied_identity_matches_allowlist": fmt.Sprintf("%t", facts.MatchesAllowlist),
+		"host_is_neon_direct_endpoint":        fmt.Sprintf("%t", facts.IsNeonDirect),
+		"tls_verify_full_enforced":            fmt.Sprintf("%t", facts.TLSVerifyFull),
+		"supplied_sslmode_class":              facts.SuppliedSSLModeCls,
+	}
+	if err != nil {
+		rep.Outcome = "REFUSED_TARGET_STATIC"
+		rep.StopCause = market.SafeErrorMessage(err)
+		_ = emitJSON(rep, *out)
+		return err
+	}
+
+	// The WHOLE-run context starts BEFORE the dial, so the connect attempt is
+	// already inside the run's own bound.
+	runCtx, cancelRun := context.WithTimeout(ctx, cfg.Limits.WholeRunTimeout)
+	defer cancelRun()
+	rep.Session["connect_bound"] = market.SimpleConnectBound(runCtx, cfg).String()
+
+	conn, err := market.ConnectSimple(runCtx, effectiveDSN, cfg)
+	if err != nil {
+		rep.Outcome = "REFUSED_TARGET_OPEN"
+		rep.StopCause = market.SafeErrorMessage(err)
+		_ = emitJSON(rep, *out)
+		return errors.New(market.SafeErrorMessage(err))
+	}
+
+	sess, err := market.ProveSession(runCtx, conn, cfg, market.MarketMigrationSHA256)
+	if err != nil {
+		// Cleanup runs on its own SHORT context even on this path.
+		cctx, ccancel := context.WithTimeout(context.Background(), cfg.Limits.CleanupTimeout)
+		_ = conn.Close(cctx)
+		ccancel()
+		rep.Outcome = "REFUSED_SESSION_PROOF"
+		rep.StopCause = market.SafeErrorMessage(err)
+		_ = emitJSON(rep, *out)
+		return err
+	}
+	for k, v := range sess.Facts() {
+		rep.Session[k] = v
+	}
+
+	var client market.VenueClient
+	if strings.TrimSpace(*venueBase) != "" {
+		lc, lerr := market.NewLoopbackVenueClient(*venueBase)
+		if lerr != nil {
+			rep.Cleanup = sess.Cleanup(cfg.Limits.CleanupTimeout)
+			rep.Outcome = "REFUSED_VENUE_BASE"
+			rep.StopCause = market.SafeErrorMessage(lerr)
+			_ = emitJSON(rep, *out)
+			return lerr
+		}
+		rep.Notes = append(rep.Notes, "venue reads came from a LOOPBACK stub, not from the public venue")
+		client = lc
+	} else {
+		client = market.NewPublicClient()
+	}
+	engine.SetClient(client)
+	engine.Instrument(runCtx)
+
+	streams, runErr := engine.Execute(runCtx, sess)
+	rep.Streams = streams
+	rep.Totals = engine.Totals()
+	rep.HTTP = engine.HTTPUsage()
+
+	// Cleanup on a SEPARATE short context, so an expired run still rolls back,
+	// unlocks and closes. Success is declared only AFTER reading its results,
+	// and there is no os.Exit on this path that could bypass it.
+	rep.Cleanup = sess.Cleanup(cfg.Limits.CleanupTimeout)
+	rep.EndedUTC = time.Now().UTC().Format(time.RFC3339Nano)
+
+	switch {
+	case errors.Is(runErr, market.ErrUnknownCommitOutcome):
+		rep.Outcome = "UNKNOWN_COMMIT_OUTCOME"
+		rep.StopCause = market.SafeErrorMessage(runErr)
+		rep.Unknowns = append(rep.Unknowns,
+			"a commit acknowledgement was lost: whether that batch committed is UNKNOWN. The run stopped, any "+
+				"partial data is RETAINED, and nothing was retried. Reconcile by re-running the SAME window.")
+	case runErr != nil:
+		rep.Outcome = "STOPPED: " + classify(runErr)
+		rep.StopCause = market.SafeErrorMessage(runErr)
+	case !market.CleanupOK(rep.Cleanup):
+		rep.Outcome = "COMPLETED_WITH_CLEANUP_FAILURE"
+		rep.StopCause = "the work finished but cleanup did not fully succeed"
+	default:
+		rep.Outcome = "COMPLETED"
+	}
+	if err := emitJSON(rep, *out); err != nil {
+		return err
+	}
+	if runErr != nil {
+		return errors.New(market.SafeErrorMessage(runErr))
+	}
+	if !market.CleanupOK(rep.Cleanup) {
+		return market.Safef("cleanup did not fully succeed; this run is NOT reported as a clean success")
+	}
+	return nil
+}
+
+func simpleReport(cfg *market.SimpleBackfillConfig, configSHA string, window market.FixedWindow,
+	execute bool, engine *market.SimpleBackfill) market.SimpleReport {
+	mode := "offline-plan"
+	if execute {
+		mode = "execute"
+	}
+	return market.SimpleReport{
+		Tool: "qtrs-market simple-backfill", Subtask: "QTRS-P4-001/SIMPLE-REST/r1", Mode: mode,
+		ConfigPath: cfg.Path, ConfigSHA256: configSHA,
+		WindowStart: window.Start.Format(time.RFC3339), WindowEndExcl: window.EndExclusive.Format(time.RFC3339),
+		TargetAllowed: cfg.Fingerprint(), ExecuteRequested: execute,
+		OwnerApprovalAssumption: "-execute is OPERATOR INTENT only. It is not evidence of Owner approval. The " +
+			"operational approval gate for real market data writes stays outside this CLI, and the chosen day, " +
+			"target identity and limits still need final Owner approval.",
+		StartedUTC: time.Now().UTC().Format(time.RFC3339Nano),
+		Limits:     engine.LimitsInForce(), Outcome: "FAIL",
+		Notes: []string{
+			"Limits are PER RUN and in memory only: no cross-run quota exists and nothing is promised about " +
+				"cumulative cost or durability across manual invocations.",
+			"A rerun is the SAME command with the SAME -from/-to. There is no replay mode and no run identity " +
+				"lifecycle.",
+			"Execution success does NOT mean source coverage is complete.",
+		},
+	}
 }

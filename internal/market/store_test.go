@@ -15,7 +15,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"qtrs/internal/storage"
 	"qtrs/internal/testdb"
 )
 
@@ -33,6 +32,14 @@ var (
 	runOnce   sync.Once
 	runPrefix string
 	runBase   time.Time
+)
+
+// simpleBaselineIDs holds the identity rows that existed BEFORE this run, as
+// snapshotted once by the adopted Reviewer precondition. Cleanup never deletes
+// one of them. (ADOPTED: simple-rest-r1-review/store_test_overlay.go, SRT-09.)
+var (
+	simpleBaselineOnce sync.Once
+	simpleBaselineIDs  []int64
 )
 
 // runFixture returns this run's unique batch prefix and 4h-aligned base time.
@@ -128,6 +135,31 @@ func requireMigrationPrecondition(ctx context.Context, t *testing.T, pool *pgxpo
 	return "existing_history_verified"
 }
 
+// requireAppliedMigration asserts read-only that a migration is applied with
+// the checksum of the current file. It never writes and never bootstraps.
+func requireAppliedMigration(ctx context.Context, t *testing.T, pool *pgxpool.Pool, name string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(migrationsDir, name))
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	sum := sha256.Sum256(raw)
+	want := hex.EncodeToString(sum[:])
+	var got string
+	err = pool.QueryRow(ctx, `SELECT checksum FROM schema_migrations WHERE version = $1`, name).Scan(&got)
+	if errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("NOT AUTHORIZED: %s is not applied on the clearance target and this suite does not "+
+			"apply migrations; apply it separately under its own approval", name)
+	}
+	if err != nil {
+		t.Fatalf("read applied checksum for %s: %v", name, err)
+	}
+	if got != want {
+		t.Fatalf("NOT AUTHORIZED: applied checksum for %s (%s...) differs from the current file (%s...)",
+			name, got[:12], want[:12])
+	}
+}
+
 func openMarketTestStore(t *testing.T) (context.Context, *pgxpool.Pool, *Store) {
 	t.Helper()
 	skipUnlessClearance(t)
@@ -138,10 +170,45 @@ func openMarketTestStore(t *testing.T) (context.Context, *pgxpool.Pool, *Store) 
 	mode := requireMigrationPrecondition(ctx, t, pool)
 	t.Logf("migration precondition: %s", mode)
 
-	m := &storage.Migrator{Pool: pool, Dir: migrationsDir}
-	if _, err := m.Up(ctx); err != nil {
-		t.Fatalf("apply migrations to the disposable target: %v", err)
-	}
+	// NO migration is applied by the test opener (review finding BR-08 /
+	// §2 of the final review: r2 still called Migrator.Up here, whose
+	// ensureTable issues CREATE TABLE IF NOT EXISTS). The approved 0004 is
+	// already applied on the authorized target, so this is a READ-ONLY
+	// assertion of its version and checksum.
+	requireAppliedMigration(ctx, t, pool, "0004_market_data.sql")
+
+	// ADOPTED from the independent Reviewer safety overlay
+	// (simple-rest-r1-review/store_test_overlay.go, SRT-09), assertions
+	// unchanged: BEFORE any test mutates anything, this run's own 240h fixture
+	// span must be EMPTY in every data table, and the pre-existing identity
+	// rows are snapshotted so cleanup can never remove one of them. A
+	// non-empty span means rows belong to someone else and nothing is
+	// authorized to touch them.
+	simpleBaselineOnce.Do(func() {
+		_, base := runFixture()
+		for _, pair := range [][2]string{
+			{"market_trade_candles", "open_time_utc"},
+			{"market_mark_candles", "open_time_utc"},
+			{"market_funding_events", "funding_time_utc"},
+			{"market_open_interest_observations", "observed_event_at_utc"},
+			{"market_open_interest_aggregates", "window_open_utc"},
+			{"market_gaps", "window_open_utc"},
+			{"market_candle_corrections", "open_time_utc"},
+		} {
+			var n int
+			if err := pool.QueryRow(ctx, fmt.Sprintf(
+				"SELECT count(*) FROM %s WHERE %s >= $1 AND %s < $2", pair[0], pair[1], pair[1]),
+				base, base.Add(240*time.Hour)).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("own fixture span is not empty in %s (n=%d err=%v); no mutation authorized", pair[0], n, err)
+			}
+		}
+		if err := pool.QueryRow(ctx,
+			"SELECT array_agg(series_id ORDER BY series_id) FROM market_series").Scan(&simpleBaselineIDs); err != nil ||
+			len(simpleBaselineIDs) != 6 {
+			t.Fatalf("expected six existing identity IDs, got %d (err=%v)", len(simpleBaselineIDs), err)
+		}
+	})
+
 	store := NewStore(pool, StoreOptions{
 		WritesEnabled:    true,
 		ApprovedIdentity: os.Getenv(testdb.ApprovedIdentityEnv),
@@ -283,25 +350,26 @@ func tradeBatch(prefix string, candles []TradeCandle) Batch {
 	}
 }
 
-func TestMigration0004AppliesAndReappliesIdempotently(t *testing.T) {
+// TestMigration0004IsAppliedAndStructurallyIntact verifies the applied schema
+// READ-ONLY. It deliberately does NOT run the migrator: applying or re-applying
+// a migration is outside this suite's authorization, and the idempotency of
+// 0004 was already demonstrated and recorded under its own approval
+// (migration receipt 16f4fb72…).
+func TestMigration0004IsAppliedAndStructurallyIntact(t *testing.T) {
 	ctx, pool, _ := openMarketTestStore(t)
 
-	// openMarketTestStore already ran Up once; running it again must be a
-	// no-op and must not report a checksum change.
-	m := &storage.Migrator{Pool: pool, Dir: migrationsDir}
-	applied, err := m.Up(ctx)
-	if err != nil {
-		t.Fatalf("re-apply migrations: %v", err)
+	requireAppliedMigration(ctx, t, pool, "0004_market_data.sql")
+	for _, name := range []string{
+		"0001_phase0_init.sql", "0002_news_intelligence.sql", "0003_notification_outbox.sql",
+	} {
+		requireAppliedMigration(ctx, t, pool, name)
 	}
-	if len(applied) != 0 {
-		t.Fatalf("second Up applied %v, want nothing", applied)
+	var applied int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
+		t.Fatal(err)
 	}
-	current, err := m.IsCurrent(ctx)
-	if err != nil {
-		t.Fatalf("IsCurrent: %v", err)
-	}
-	if !current {
-		t.Fatal("migrations must report current after Up")
+	if applied != 4 {
+		t.Fatalf("applied migrations = %d, want the 4 already recorded", applied)
 	}
 
 	wanted := []string{

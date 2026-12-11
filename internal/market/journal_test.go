@@ -31,7 +31,7 @@ func TestJournalFirstUseIsExclusiveAndDeterministic(t *testing.T) {
 	id := testIdentity(t, "j-first")
 	now := time.Now().UTC()
 
-	j, first, err := OpenJournal(dir, id, now)
+	j, first, err := OpenJournal(dir, id, PhaseExecute, now)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -48,7 +48,7 @@ func TestJournalFirstUseIsExclusiveAndDeterministic(t *testing.T) {
 	}
 
 	// A second writer is refused while the lock is held.
-	if _, _, err := OpenJournal(dir, id, now); !errors.Is(err, ErrJournalBusy) {
+	if _, _, err := OpenJournal(dir, id, PhaseExecute, now); !errors.Is(err, ErrJournalBusy) {
 		t.Fatalf("second writer must be refused, got %v", err)
 	}
 	if err := j.Release(); err != nil {
@@ -56,7 +56,7 @@ func TestJournalFirstUseIsExclusiveAndDeterministic(t *testing.T) {
 	}
 
 	// Reopening the same identity is NOT first use, and carries the record.
-	j2, first2, err := OpenJournal(dir, id, now.Add(time.Minute))
+	j2, first2, err := OpenJournal(dir, id, PhaseExecute, now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestJournalFirstUseIsExclusiveAndDeterministic(t *testing.T) {
 func TestJournalRefusesForeignCorruptAndNegativeRecords(t *testing.T) {
 	dir := t.TempDir()
 	id := testIdentity(t, "j-validate")
-	j, _, err := OpenJournal(dir, id, time.Now())
+	j, _, err := OpenJournal(dir, id, PhaseExecute, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestJournalRefusesForeignCorruptAndNegativeRecords(t *testing.T) {
 	rec := load(t)
 	rec.Totals.DataRows = 999
 	save(t, rec, false)
-	if _, _, err := OpenJournal(dir, id, time.Now()); !errors.Is(err, ErrJournalCorrupt) {
+	if _, _, err := OpenJournal(dir, id, PhaseExecute, time.Now()); !errors.Is(err, ErrJournalCorrupt) {
 		t.Fatalf("a tampered record must be refused, got %v", err)
 	}
 
@@ -120,7 +120,7 @@ func TestJournalRefusesForeignCorruptAndNegativeRecords(t *testing.T) {
 	rec.Totals.DataRows = 0
 	rec.TargetFingerprint = "ep-other.aws.neon.tech:5432/db/role"
 	save(t, rec, true)
-	if _, _, err := OpenJournal(dir, id, time.Now()); !errors.Is(err, ErrJournalForeign) {
+	if _, _, err := OpenJournal(dir, id, PhaseExecute, time.Now()); !errors.Is(err, ErrJournalForeign) {
 		t.Fatalf("a foreign record must be refused, got %v", err)
 	}
 
@@ -129,7 +129,7 @@ func TestJournalRefusesForeignCorruptAndNegativeRecords(t *testing.T) {
 	rec.TargetFingerprint = id.TargetFingerprint
 	rec.Totals.DataRows = -5
 	save(t, rec, true)
-	if _, _, err := OpenJournal(dir, id, time.Now()); !errors.Is(err, ErrJournalNegative) {
+	if _, _, err := OpenJournal(dir, id, PhaseExecute, time.Now()); !errors.Is(err, ErrJournalNegative) {
 		t.Fatalf("a negative record must be refused, got %v", err)
 	}
 
@@ -138,7 +138,7 @@ func TestJournalRefusesForeignCorruptAndNegativeRecords(t *testing.T) {
 	rec.Totals.DataRows = 0
 	rec.Sequence = 0
 	save(t, rec, true)
-	if _, _, err := OpenJournal(dir, id, time.Now()); !errors.Is(err, ErrJournalNegative) {
+	if _, _, err := OpenJournal(dir, id, PhaseExecute, time.Now()); !errors.Is(err, ErrJournalNegative) {
 		t.Fatalf("a zero sequence must be refused, got %v", err)
 	}
 }
@@ -151,7 +151,7 @@ func TestJournalCrashPointsFailClosed(t *testing.T) {
 	// SYNTHETIC CRASH POINT 1: after reserving work, before settling it. The
 	// process "dies" here, so the record keeps work in flight and the lock
 	// file is left behind.
-	j, _, err := OpenJournal(dir, id, now)
+	j, _, err := OpenJournal(dir, id, PhaseExecute, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,14 +159,14 @@ func TestJournalCrashPointsFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A leftover lock is itself an ambiguity, so it is refused first.
-	if _, _, err := OpenJournal(dir, id, now); !errors.Is(err, ErrJournalBusy) {
+	if _, _, err := OpenJournal(dir, id, PhaseExecute, now); !errors.Is(err, ErrJournalBusy) {
 		t.Fatalf("a leftover lock must be refused, got %v", err)
 	}
 	// Model an operator removing the stale lock but NOT the record.
 	if err := j.Release(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := OpenJournal(dir, id, now); !errors.Is(err, ErrJournalCrashAmbiguous) {
+	if _, _, err := OpenJournal(dir, id, PhaseExecute, now); !errors.Is(err, ErrJournalCrashAmbiguous) {
 		t.Fatalf("in-flight work must fail closed, got %v", err)
 	}
 
@@ -175,7 +175,7 @@ func TestJournalCrashPointsFailClosed(t *testing.T) {
 	// journal is the authority, so the usage is still there.
 	dir2 := t.TempDir()
 	id2 := testIdentity(t, "j-crash-2")
-	j2, _, err := OpenJournal(dir2, id2, now)
+	j2, _, err := OpenJournal(dir2, id2, PhaseExecute, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestJournalCrashPointsFailClosed(t *testing.T) {
 	if err := j2.Release(); err != nil {
 		t.Fatal(err)
 	}
-	j3, first, err := OpenJournal(dir2, id2, now.Add(time.Minute))
+	j3, first, err := OpenJournal(dir2, id2, PhaseExecute, now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("a settled record must be reusable: %v", err)
 	}
@@ -210,7 +210,7 @@ func TestJournalClosedRunCannotExecuteAgain(t *testing.T) {
 	dir := t.TempDir()
 	id := testIdentity(t, "j-closed")
 	now := time.Now().UTC()
-	j, _, err := OpenJournal(dir, id, now)
+	j, _, err := OpenJournal(dir, id, PhaseExecute, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,8 +220,44 @@ func TestJournalClosedRunCannotExecuteAgain(t *testing.T) {
 	if err := j.Release(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := OpenJournal(dir, id, now.Add(time.Hour)); !errors.Is(err, ErrRunAlreadyCompleted) {
-		t.Fatalf("a completed run must not execute again, got %v", err)
+	if _, _, err := OpenJournal(dir, id, PhaseExecute, now.Add(time.Hour)); !errors.Is(err, ErrRunAlreadyCompleted) {
+		t.Fatalf("a completed execute must not run again, got %v", err)
+	}
+	// The single approved replay MAY follow, in the same journal, carrying
+	// the same cumulative allowance (review finding BR-01).
+	replay, first, err := OpenJournal(dir, id, PhaseReplay, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("the approved replay must be allowed after a completed execute: %v", err)
+	}
+	if first {
+		t.Fatal("the replay is not first use")
+	}
+	if err := replay.Close(time.Second, now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("close replay: %v", err)
+	}
+	if err := replay.Release(); err != nil {
+		t.Fatal(err)
+	}
+	// A second replay is refused, and so is another execute.
+	if _, _, err := OpenJournal(dir, id, PhaseReplay, now.Add(3*time.Hour)); !errors.Is(err, ErrReplayAlreadyDone) {
+		t.Fatalf("a second replay must be refused, got %v", err)
+	}
+	if _, _, err := OpenJournal(dir, id, PhaseExecute, now.Add(3*time.Hour)); !errors.Is(err, ErrRunAlreadyCompleted) {
+		t.Fatalf("execute after a sealed run must be refused, got %v", err)
+	}
+	// A replay may be the first use of its own journal: an operator may
+	// re-read a window an earlier run wrote. Only a SECOND replay or a repeat
+	// execute is refused.
+	freshDir := t.TempDir()
+	fresh, first, err := OpenJournal(freshDir, testIdentity(t, "j-no-exec"), PhaseReplay, now)
+	if err != nil {
+		t.Fatalf("a standalone replay must be allowed as first use: %v", err)
+	}
+	if !first {
+		t.Fatal("a fresh journal must report first use")
+	}
+	if err := fresh.Release(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -229,7 +265,7 @@ func TestJournalRestoredUsageCannotExceedTheBudget(t *testing.T) {
 	dir := t.TempDir()
 	id := testIdentity(t, "j-overbudget")
 	now := time.Now().UTC()
-	j, _, err := OpenJournal(dir, id, now)
+	j, _, err := OpenJournal(dir, id, PhaseExecute, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +289,7 @@ func TestJournalPersistsUsageBeforeTheWorkItPaysFor(t *testing.T) {
 	dir := t.TempDir()
 	id := testIdentity(t, "j-order")
 	now := time.Now().UTC()
-	j, _, err := OpenJournal(dir, id, now)
+	j, _, err := OpenJournal(dir, id, PhaseExecute, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +423,13 @@ func TestRollbackKeepsSpentQueriesAndFreesRowHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The transaction failed after issuing seven statements.
+	// Seven statements were actually issued, each charged as it went out.
+	for i := 0; i < 7; i++ {
+		if err := l.ChargeIssuedStatement("exec"); err != nil {
+			t.Fatalf("statement %d: %v", i, err)
+		}
+	}
+	// The transaction then failed and rolled back.
 	rsv.Release(7)
 	u := l.Snapshot()
 	if u.DataRows != 0 {
@@ -423,8 +465,10 @@ func TestActualEffectCheckRefusesWithinAReservation(t *testing.T) {
 	}
 	rsv.Commit(DBPlan{DataRows: 2, Queries: 11})
 	u := l.Snapshot()
-	if u.DataRows != 2 || u.Queries != 11 {
-		t.Fatalf("usage = %+v, want the actual effect", u)
+	// Rows come from the actual effect; queries are charged per issued
+	// statement, not by the commit, so they stay at zero here.
+	if u.DataRows != 2 || u.Queries != 0 {
+		t.Fatalf("usage = %+v, want 2 data rows and no commit-charged queries", u)
 	}
 }
 

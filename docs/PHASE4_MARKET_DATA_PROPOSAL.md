@@ -75,7 +75,11 @@ mitigation is condition 1 — hard isolation — plus a separate acceptance reco
 - **Data lineage**: every row records its `source` (`historical_zip` | `rest` | `ws`), ingest time and the fetch
   window it came from, so any bar can be traced to the request that produced it.
 - **Append-only corrections**: exchange corrections create a revision; historical prediction inputs are never
-  silently rewritten.
+  silently rewritten. Clarified in QTRS-P4-001/SIMPLE-REST/r2: a stored row is compared **by value**, so an
+  identical re-import is a no-op while a *changed* source value is a revision, never a "duplicate". Where the
+  approved schema cannot hold a revision — currently the derived open-interest aggregates — the run **fails
+  closed** and reports the limitation instead of overwriting history or claiming success. See
+  `docs/PHASE4_SIMPLE_REST_BACKFILL.md` §11.
 
 ### 3.4 Reliability requirements, grounded in the published API constraints
 Verified from the Binance WebSocket documentation (cited §6):

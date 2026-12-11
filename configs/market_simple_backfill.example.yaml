@@ -1,0 +1,79 @@
+# EXAMPLE configuration for `qtrs-market simple-backfill`.
+#
+# This is an example, not an authorization. Every value here is safe to read:
+#
+#   * there is NO DSN, password, token or credential in this file, by design —
+#     the target DSN is supplied at invocation from a secure file outside the
+#     repository, and must match the identity allowlisted below EXACTLY;
+#   * there is NO chosen day: the window is always given explicitly as
+#     -from/-to on the command line;
+#   * the target below is the approved LOCAL disposable test identity. The real
+#     day, the real target identity and the final limit values all still need
+#     FINAL OWNER APPROVAL before any run that writes real data.
+#
+# `-execute` is operator intent only. It is not Owner approval: the operational
+# approval gate for market data writes stays outside this tool.
+
+config_version: "simple-backfill-r1"
+
+identity:
+  exchange: binance
+  market_type: futures_usdm
+  symbol: BTCUSDT
+  contract_type: PERPETUAL
+  environment: production_public
+
+streams:
+  trade_1m: true
+  mark_1m: true
+  funding_events: true
+  open_interest: true
+
+aggregation:
+  # 1m is the native series and is never listed here.
+  timeframes: ["5m", "15m", "1h", "4h"]
+  persist_aggregates: true
+
+# Static identity allowlist. A supplied DSN whose host, port, database or role
+# differs in any way is refused BEFORE anything dials. No host is ever
+# synthesized and there is no fallback.
+target:
+  host: 127.0.0.1
+  port: 5433
+  database: qtrs_p4_test_disposable_r2
+  role: qtrs_p4_test_runner_r2
+  # Set true for a Neon target: the direct endpoint and TLS verify-full are
+  # then mandatory. A pooler endpoint is refused.
+  require_neon_direct_tls: false
+
+limits:
+  # THE row cap. It counts each NEW market record once across trade, mark,
+  # funding, open interest and derived aggregates, PLUS correction revision
+  # inserts. Initial inserts and revisions are disjoint, so a correction is one
+  # row and never two; a duplicate counts zero. Metadata rows (identity, batch
+  # audit, checkpoint, gap, correction audit) are reported SEPARATELY and are
+  # not covered by this cap.
+  #
+  # One complete UTC day of the streams above has a logical upper bound of
+  # 4,410 data rows, plus however many funding events the venue actually
+  # settled. This example leaves headroom; the final value needs Owner approval.
+  max_data_rows_per_run: 5000
+
+  max_http_attempts: 64
+  max_http_retries: 8
+  max_pages_per_stream: 64
+
+  # Per-endpoint limits. They are never shared between endpoints: the
+  # open-interest endpoint's maximum is 500, far below the kline maximum.
+  kline_limit: 500
+  open_interest_limit: 500
+  funding_limit: 1000
+
+  min_request_spacing: 250ms
+  connect_timeout: 15s
+  statement_timeout: 30s
+  lock_wait_timeout: 10s
+  whole_run_timeout: 15m
+  cleanup_timeout: 10s
+
+open_interest_period: "5m"

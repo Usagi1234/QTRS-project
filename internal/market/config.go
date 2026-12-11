@@ -1,6 +1,8 @@
 package market
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -65,6 +67,9 @@ type FuturesConfig struct {
 	} `yaml:"limits"`
 
 	Path string `yaml:"-"`
+	// SourceSHA256 is the hash of the exact bytes this configuration was
+	// parsed from, set by LoadFuturesConfigBytes.
+	SourceSHA256 string `yaml:"-"`
 }
 
 // ErrConfigInvalid is returned for any configuration that would widen scope.
@@ -209,4 +214,33 @@ func (c *FuturesConfig) Plan() BackfillPlan {
 		OIDays:            c.Backfill.OpenInterestDays,
 		OIPeriodMinutes:   periodMinutes,
 	}
+}
+
+// LoadFuturesConfigBytes reads the configuration ONCE and returns the parsed
+// configuration, those exact bytes and their SHA-256.
+//
+// Review finding BR-03: loading and hashing were two separate reads, so the
+// bytes parsed into the configuration could differ from the bytes that were
+// hashed and approved. One read removes that window entirely.
+func LoadFuturesConfigBytes(path string) (*FuturesConfig, []byte, string, error) {
+	if path == "" {
+		path = DefaultFuturesConfigPath
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("%w: cannot read %s", ErrConfigInvalid, path)
+	}
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
+
+	var cfg FuturesConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return nil, nil, digest, fmt.Errorf("%w: %s is not valid YAML", ErrConfigInvalid, path)
+	}
+	cfg.Path = path
+	cfg.SourceSHA256 = digest
+	if err := cfg.Validate(); err != nil {
+		return nil, nil, digest, err
+	}
+	return &cfg, raw, digest, nil
 }

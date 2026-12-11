@@ -144,6 +144,12 @@ type Usage struct {
 	RevisionRows int `json:"revision_rows"`
 	MetadataRows int `json:"metadata_rows"`
 	Queries      int `json:"queries"`
+	// CleanupStatements counts statements run under the cleanup policy
+	// (ROLLBACK, advisory unlock), which are never refused.
+	CleanupStatements int `json:"cleanup_statements"`
+	// QueryOverspend records how far cleanup pushed the query count past the
+	// ceiling, so an overspend is disclosed instead of hidden.
+	QueryOverspend int `json:"query_overspend"`
 
 	EstimatedBytes int64 `json:"estimated_relation_growth_bytes"`
 
@@ -170,6 +176,29 @@ type Ledger struct {
 	// is IP-cumulative, so slack must be generous; concurrency on the same IP
 	// is unknown, which is exactly why no delta is treated as this run's cost.
 	weightSlack int
+	// durabilityErr latches the first journal write/fsync/close failure.
+	// Once set, the run may not report completion (review finding BR-01: the
+	// r2 code discarded settlement errors and still returned COMPLETED).
+	durabilityErr error
+}
+
+// DurabilityError returns the latched journal failure, if any. A run that has
+// one must not be reported as completed.
+func (l *Ledger) DurabilityError() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.durabilityErr
+}
+
+// latchDurabilityLocked records the first durability failure.
+func (l *Ledger) latchDurabilityLocked(err error) error {
+	if err == nil {
+		return nil
+	}
+	if l.durabilityErr == nil {
+		l.durabilityErr = fmt.Errorf("%w: %v", ErrJournalDurability, err)
+	}
+	return l.durabilityErr
 }
 
 // NewLedger builds a ledger for a validated budget.
@@ -347,14 +376,22 @@ func (l *Ledger) journalReserveLocked(delta JournalTotals) error {
 	if l.journal == nil {
 		return nil
 	}
-	return l.journal.Reserve(delta, l.elapsedLocked(), time.Now())
+	if err := l.journal.Reserve(delta, l.elapsedLocked(), time.Now()); err != nil {
+		return l.latchDurabilityLocked(err)
+	}
+	return nil
 }
 
+// journalSettleLocked settles a reservation durably. A failure is LATCHED and
+// returned: the in-flight record stays, and the run cannot claim completion.
 func (l *Ledger) journalSettleLocked(reserved, actual JournalTotals) error {
 	if l.journal == nil {
 		return nil
 	}
-	return l.journal.Settle(reserved, actual, l.elapsedLocked(), time.Now())
+	if err := l.journal.Settle(reserved, actual, l.elapsedLocked(), time.Now()); err != nil {
+		return l.latchDurabilityLocked(err)
+	}
+	return nil
 }
 
 // ObserveWeightHeaders records the venue's own counters and aborts when they
@@ -414,10 +451,18 @@ func (p DBPlan) Rows() int { return p.DataRows + p.RevisionRows + p.MetadataRows
 // released. Releasing on rollback is what keeps the ledger honest when a
 // transaction fails.
 type Reservation struct {
-	plan     DBPlan
-	bytes    int64
-	ledger   *Ledger
-	resolved bool
+	// plan and bytes track the CURRENT in-flight hold, which CheckActual may
+	// replace with the actual effect.
+	plan  DBPlan
+	bytes int64
+	// journalPlan and journalBytes are what was durably reserved, so the
+	// journal is always settled against its own original reservation. Without
+	// this split, a hold replaced by CheckActual left durable residue in
+	// flight and the run could never close cleanly.
+	journalPlan  DBPlan
+	journalBytes int64
+	ledger       *Ledger
+	resolved     bool
 }
 
 // ReserveDB reserves capacity against every database ceiling BEFORE any SQL
@@ -443,7 +488,8 @@ func (l *Ledger) ReserveDB(plan DBPlan) (*Reservation, error) {
 	l.inflight.MetadataRows += plan.MetadataRows
 	l.inflight.Queries += plan.Queries
 	l.inflight.EstimatedBytes += bytes
-	return &Reservation{plan: plan, bytes: bytes, ledger: l}, nil
+	return &Reservation{plan: plan, bytes: bytes,
+		journalPlan: plan, journalBytes: bytes, ledger: l}, nil
 }
 
 func (l *Ledger) bytesFor(plan DBPlan) int64 {
@@ -519,13 +565,22 @@ func (r *Reservation) CheckActual(actual DBPlan) error {
 	if l.usage.MetadataRows+otherInflight.MetadataRows+actual.MetadataRows > l.budget.MetadataRows {
 		return fmt.Errorf("%w: metadata_rows %d (actual effect)", ErrBudgetExceeded, l.budget.MetadataRows)
 	}
-	if l.usage.Queries+otherInflight.Queries+actual.Queries > l.budget.Queries {
-		return fmt.Errorf("%w: queries %d (actual effect)", ErrBudgetExceeded, l.budget.Queries)
-	}
 	if l.usage.EstimatedBytes+otherInflight.EstimatedBytes+bytes > l.budget.RelationGrowthBytes {
 		return fmt.Errorf("%w: estimated relation growth %d bytes (actual effect)",
 			ErrBudgetExceeded, l.budget.RelationGrowthBytes)
 	}
+	// The ACTUAL effect now REPLACES this reservation's hold and is held until
+	// commit, so a concurrent reservation cannot pass its own check against
+	// capacity this one has already claimed (review finding BR-02: two
+	// reservations each grew to 8 and both committed 16 against 10).
+	l.inflight.DataRows = otherInflight.DataRows + actual.DataRows
+	l.inflight.RevisionRows = otherInflight.RevisionRows + actual.RevisionRows
+	l.inflight.MetadataRows = otherInflight.MetadataRows + actual.MetadataRows
+	l.inflight.EstimatedBytes = otherInflight.EstimatedBytes + bytes
+	r.plan.DataRows = actual.DataRows
+	r.plan.RevisionRows = actual.RevisionRows
+	r.plan.MetadataRows = actual.MetadataRows
+	r.bytes = bytes
 	return nil
 }
 
@@ -547,9 +602,11 @@ func (r *Reservation) Commit(actual DBPlan) {
 	l.usage.DataRows += use.DataRows
 	l.usage.RevisionRows += use.RevisionRows
 	l.usage.MetadataRows += use.MetadataRows
-	l.usage.Queries += use.Queries
+	// Queries are charged per issued statement, not here.
 	l.usage.EstimatedBytes += l.bytesFor(use)
-	_ = l.journalSettleLocked(journalOf(r.plan, r.bytes), journalOf(use, l.bytesFor(use)))
+	settled := use
+	settled.Queries = 0
+	_ = l.journalSettleLocked(journalOf(r.journalPlan, r.journalBytes), journalOf(settled, l.bytesFor(use)))
 }
 
 // Release discards a reservation after a rollback. Statements the failed
@@ -564,12 +621,10 @@ func (r *Reservation) Release(queriesIssued int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.releaseInflightLocked(r)
-	if queriesIssued < 0 {
-		queriesIssued = 0
-	}
-	l.usage.Queries += queriesIssued
-	spent := JournalTotals{Queries: queriesIssued}
-	_ = l.journalSettleLocked(journalOf(r.plan, r.bytes), spent)
+	// Statements were already charged as they were issued; a rollback refunds
+	// nothing but adds nothing twice either.
+	_ = queriesIssued
+	_ = l.journalSettleLocked(journalOf(r.journalPlan, r.journalBytes), JournalTotals{})
 }
 
 func (l *Ledger) releaseInflightLocked(r *Reservation) {
@@ -582,6 +637,42 @@ func (l *Ledger) releaseInflightLocked(r *Reservation) {
 
 // Plan returns the reserved plan, for reporting.
 func (r *Reservation) Plan() DBPlan { return r.plan }
+
+// ChargeIssuedStatement charges ONE statement at the moment it is about to be
+// issued, and refuses when the approved query allowance is spent.
+//
+// Review finding BR-02: the counting wrappers incremented but never refused,
+// so ten statements ran against a ceiling of two. Statements are now the
+// authoritative query cost: reservations hold an admission estimate only, and
+// Commit/Release no longer add query usage.
+func (l *Ledger) ChargeIssuedStatement(kind string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.usage.Queries+1 > l.budget.Queries {
+		return fmt.Errorf("%w: queries %d (statement %s refused before it was issued)",
+			ErrBudgetExceeded, l.budget.Queries, kind)
+	}
+	l.usage.Queries++
+	return nil
+}
+
+// ChargeCleanupStatement records a statement that must always be allowed to
+// run — a ROLLBACK or an advisory unlock — even when the allowance is spent.
+//
+// Cleanup policy, stated explicitly: cleanup is never refused, because
+// refusing it would leave a transaction or a lock dangling. Its cost is still
+// recorded, and the overspend is visible in the report rather than hidden.
+func (l *Ledger) ChargeCleanupStatement(kind string) (overspent bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.usage.Queries++
+	l.usage.CleanupStatements++
+	if l.usage.Queries > l.budget.Queries {
+		l.usage.QueryOverspend = l.usage.Queries - l.budget.Queries
+		return true
+	}
+	return false
+}
 
 // ChargeQueries records standalone statements such as preflight reads.
 func (l *Ledger) ChargeQueries(n int) error {
@@ -640,4 +731,14 @@ func (l *Ledger) Report() map[string]any {
 			"elapsed":                         u.Elapsed.String(),
 		},
 	}
+}
+
+// BelongsTo reports whether this reservation was issued by the given ledger.
+// Review finding BR-03: a non-nil reservation alone is not proof that it
+// belongs to the approved budget.
+func (r *Reservation) BelongsTo(l *Ledger) bool {
+	if r == nil || l == nil {
+		return false
+	}
+	return r.ledger == l
 }
