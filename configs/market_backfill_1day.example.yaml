@@ -18,8 +18,10 @@ config_version: "p4-bounded-1day-example"
 identity:
   exchange: binance
   market_type: futures_usdm
-  symbol: BTCUSDT
-  contract_type: PERPETUAL
+  # The ACTIVE asset. BTCUSDT/PERPETUAL rows stay readable as history and are
+  # never collected under this configuration.
+  symbol: XAUUSDT
+  contract_type: TRADIFI_PERPETUAL
   # Public production market data only; Demo is never price history.
   environment: production_public
 

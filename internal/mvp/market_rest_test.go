@@ -82,7 +82,7 @@ func mdec(t *testing.T, s string) market.Dec {
 func fakeCandle(t *testing.T, open time.Time, tf time.Duration, o, h, l, c, v string, final bool) market.TradeCandle {
 	t.Helper()
 	return market.TradeCandle{
-		Series:             market.SeriesIdentity{Symbol: market.AllowedSymbol, Timeframe: "15m"},
+		Series:             market.SeriesIdentity{Symbol: market.ActiveSymbol(), ContractType: market.ActiveContractType(), Timeframe: "15m"},
 		OpenTime:           open.UTC(),
 		CloseTimeExclusive: open.Add(tf).UTC(),
 		Open:               mdec(t, o), High: mdec(t, h), Low: mdec(t, l), Close: mdec(t, c),
@@ -93,19 +93,21 @@ func fakeCandle(t *testing.T, open time.Time, tf time.Duration, o, h, l, c, v st
 
 func TestThePublicAdapterIsPinnedToTheOneApprovedMarket(t *testing.T) {
 	src := &fakePublic{}
-	if _, err := NewPublicBars(nil, "BTCUSDT", "15m", nil); !errors.Is(err, ErrNoRESTSource) {
+	if _, err := NewPublicBars(nil, "XAUUSDT", "15m", nil); !errors.Is(err, ErrNoRESTSource) {
 		t.Fatalf("an adapter was built with no source: %v", err)
 	}
-	for _, sym := range []string{"ETHUSDT", "", "BTCUSD"} {
+	// BTCUSDT is in the list on purpose: it is the HISTORICAL asset, it is
+	// readable only as stored rows, and it is never an active fallback.
+	for _, sym := range []string{"ETHUSDT", "", "BTCUSD", "BTCUSDT"} {
 		if _, err := NewPublicBars(src, sym, "15m", nil); err == nil {
 			t.Fatalf("the adapter accepted the market %q", sym)
 		}
 	}
-	if _, err := NewPublicBars(src, "BTCUSDT", "7m", nil); err == nil {
+	if _, err := NewPublicBars(src, "XAUUSDT", "7m", nil); err == nil {
 		t.Fatal("the adapter accepted an unsupported timeframe")
 	}
 	// Lower case is the same market, not a different one.
-	if _, err := NewPublicBars(src, "btcusdt", "15m", nil); err != nil {
+	if _, err := NewPublicBars(src, "xauusdt", "15m", nil); err != nil {
 		t.Fatalf("the adapter refused the approved market in lower case: %v", err)
 	}
 }
@@ -122,7 +124,7 @@ func TestThePublicAdapterDropsTheFormingBarAndRefusesInvalidOnes(t *testing.T) {
 		fakeCandle(t, now.Add(-1*tf), tf, "115", "125", "105", "120", "8", false),
 	}}
 	bars := func() *PublicBars {
-		p, err := NewPublicBars(src, "BTCUSDT", "15m", func() time.Time { return now })
+		p, err := NewPublicBars(src, "XAUUSDT", "15m", func() time.Time { return now })
 		if err != nil {
 			t.Fatalf("building the adapter failed: %v", err)
 		}
@@ -138,7 +140,7 @@ func TestThePublicAdapterDropsTheFormingBarAndRefusesInvalidOnes(t *testing.T) {
 		t.Fatalf("the forming bar was not dropped: %d bars", len(got))
 	}
 	for _, b := range got {
-		if b.Symbol != "BTCUSDT" {
+		if b.Symbol != "XAUUSDT" {
 			t.Fatalf("a bar carries the symbol %q", b.Symbol)
 		}
 		if b.Source != "public-production-rest" {
@@ -185,7 +187,7 @@ func TestThePublicAdapterDropsTheFormingBarAndRefusesInvalidOnes(t *testing.T) {
 		fakeCandle(t, now.Add(-4*tf), tf, "0", "110", "0", "105", "1", true),
 	}
 	src2 := &fakePublic{trades: bad}
-	p2, err := NewPublicBars(src2, "BTCUSDT", "15m", func() time.Time { return now })
+	p2, err := NewPublicBars(src2, "XAUUSDT", "15m", func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("building the adapter failed: %v", err)
 	}
@@ -208,7 +210,7 @@ func TestThePublicAdapterDropsTheFormingBarAndRefusesInvalidOnes(t *testing.T) {
 	foreign := fakeCandle(t, now.Add(-2*tf), tf, "100", "110", "90", "105", "1", true)
 	foreign.Series.Symbol = "ETHUSDT"
 	src3 := &fakePublic{trades: []market.TradeCandle{foreign}}
-	p3, err := NewPublicBars(src3, "BTCUSDT", "15m", func() time.Time { return now })
+	p3, err := NewPublicBars(src3, "XAUUSDT", "15m", func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("building the adapter failed: %v", err)
 	}
@@ -224,7 +226,7 @@ func TestThePublicAdapterDropsTheFormingBarAndRefusesInvalidOnes(t *testing.T) {
 func TestAFailedPublicReadIsAnErrorNotAnEmptyWindow(t *testing.T) {
 	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 	src := &fakePublic{tradeErr: errors.New("upstream 503")}
-	p, err := NewPublicBars(src, "BTCUSDT", "15m", func() time.Time { return now })
+	p, err := NewPublicBars(src, "XAUUSDT", "15m", func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("building the adapter failed: %v", err)
 	}
@@ -246,20 +248,20 @@ func TestTheObservationsCarryRealValuesTimesAndSourcesOrSayTheyAreAbsent(t *test
 	oiBase := mdec(t, "81234.5")
 	src := &fakePublic{
 		marks: []market.MarkCandle{
-			{OpenTime: now.Add(-2 * tf), CloseTimeExclusive: now.Add(-tf), Close: mdec(t, "100500.4"),
+			{Series: market.SeriesIdentity{Symbol: market.ActiveSymbol(), ContractType: market.ActiveContractType()}, OpenTime: now.Add(-2 * tf), CloseTimeExclusive: now.Add(-tf), Close: mdec(t, "100500.4"),
 				IsFinal: true},
 			// The forming mark candle must not be used.
-			{OpenTime: now.Add(-tf), CloseTimeExclusive: now, Close: mdec(t, "999999"), IsFinal: false},
+			{Series: market.SeriesIdentity{Symbol: market.ActiveSymbol(), ContractType: market.ActiveContractType()}, OpenTime: now.Add(-tf), CloseTimeExclusive: now, Close: mdec(t, "999999"), IsFinal: false},
 		},
 		funding: []market.FundingEvent{
-			{FundingTime: now.Add(-6 * time.Hour), FundingRate: mdec(t, "0.0001")},
-			{FundingTime: now.Add(-2 * time.Hour), FundingRate: mdec(t, "0.00012")},
+			{Symbol: market.ActiveSymbol(), ContractType: market.ActiveContractType(), FundingTime: now.Add(-6 * time.Hour), FundingRate: mdec(t, "0.0001")},
+			{Symbol: market.ActiveSymbol(), ContractType: market.ActiveContractType(), FundingTime: now.Add(-2 * time.Hour), FundingRate: mdec(t, "0.00012")},
 		},
 		oi: []market.OpenInterestObservation{
-			{Period: "5m", ObservedEventAt: now.Add(-10 * time.Minute), OpenInterestBase: &oiBase},
+			{Symbol: market.ActiveSymbol(), ContractType: market.ActiveContractType(), Period: "5m", ObservedEventAt: now.Add(-10 * time.Minute), OpenInterestBase: &oiBase},
 		},
 	}
-	p, err := NewPublicBars(src, "BTCUSDT", "15m", func() time.Time { return now })
+	p, err := NewPublicBars(src, "XAUUSDT", "15m", func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("building the adapter failed: %v", err)
 	}
@@ -295,7 +297,7 @@ func TestTheObservationsCarryRealValuesTimesAndSourcesOrSayTheyAreAbsent(t *test
 		fundErr: errors.New("funding read failed"),
 		oiErr:   errors.New("open-interest read failed"),
 	}
-	q, err := NewPublicBars(empty, "BTCUSDT", "15m", func() time.Time { return now })
+	q, err := NewPublicBars(empty, "XAUUSDT", "15m", func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("building the adapter failed: %v", err)
 	}
@@ -324,9 +326,9 @@ func TestTheObservationsCarryRealValuesTimesAndSourcesOrSayTheyAreAbsent(t *test
 	// A venue that returns only non-final or unusable rows is also absence.
 	partial := &fakePublic{
 		marks: []market.MarkCandle{{CloseTimeExclusive: now, Close: mdec(t, "1"), IsFinal: false}},
-		oi:    []market.OpenInterestObservation{{Period: "5m", ObservedEventAt: now}},
+		oi:    []market.OpenInterestObservation{{Symbol: market.ActiveSymbol(), ContractType: market.ActiveContractType(), Period: "5m", ObservedEventAt: now}},
 	}
-	r, err := NewPublicBars(partial, "BTCUSDT", "15m", func() time.Time { return now })
+	r, err := NewPublicBars(partial, "XAUUSDT", "15m", func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("building the adapter failed: %v", err)
 	}
@@ -340,14 +342,14 @@ func TestTheProductionStreamDialerIsPinnedAndValidated(t *testing.T) {
 	if _, err := NewKlineStreamDialer("", "15m", time.Second); err == nil {
 		t.Fatal("a dialer was built with no symbol")
 	}
-	if _, err := NewKlineStreamDialer("BTCUSDT", "", time.Second); err == nil {
+	if _, err := NewKlineStreamDialer("XAUUSDT", "", time.Second); err == nil {
 		t.Fatal("a dialer was built with no interval")
 	}
 	// The path is derived, not configurable.
-	if got := KlineStreamPath("BTCUSDT", "15m"); !strings.Contains(got, "btcusdt@kline_15m") {
+	if got := KlineStreamPath("XAUUSDT", "15m"); !strings.Contains(got, "xauusdt@kline_15m") {
 		t.Fatalf("the stream path is wrong: %s", got)
 	}
-	if _, err := NewKlineStreamDialer("BTCUSDT", "15m", 0); err != nil {
+	if _, err := NewKlineStreamDialer("XAUUSDT", "15m", 0); err != nil {
 		t.Fatalf("a dialer with a defaulted timeout was refused: %v", err)
 	}
 	// DialWS refuses any host that is not one of the two approved stream hosts,
@@ -375,7 +377,7 @@ func TestTheLoopbackStreamDialerDeliversFramesToTheFeedContract(t *testing.T) {
 	}
 
 	go func() {
-		_ = serverFrame(server, true, 0x1, []byte(`{"k":{"s":"BTCUSDT","x":true}}`))
+		_ = serverFrame(server, true, 0x1, []byte(`{"k":{"s":"XAUUSDT","x":true}}`))
 		_ = serverFrame(server, true, 0x8, []byte{0x03, 0xe8})
 	}()
 
@@ -383,7 +385,7 @@ func TestTheLoopbackStreamDialerDeliversFramesToTheFeedContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the first receive failed: %v", err)
 	}
-	if !strings.Contains(string(msg), `"BTCUSDT"`) {
+	if !strings.Contains(string(msg), `"XAUUSDT"`) {
 		t.Fatalf("the payload was not delivered intact: %s", msg)
 	}
 	// A closed stream is reported as ErrWSClosed, which the feed treats as a

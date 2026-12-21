@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"qtrs/internal/market"
 	"strings"
 	"time"
 )
@@ -131,6 +132,18 @@ type FilterSet struct {
 	// AsOfUTC is when these filters were read. Filters are re-read at
 	// submission; a stale set is refused.
 	AsOfUTC time.Time `json:"as_of_utc"`
+	// ContractType is the venue's own contract type for this symbol. It is
+	// compared with the ACTIVE contract type: a symbol that answers under a
+	// different contract is a different instrument, and sizing it as if it
+	// were the active one is exactly the mistake this field prevents.
+	ContractType string `json:"contract_type,omitempty"`
+	// Host, FetchedAtUTC and PayloadSHA256 are the PROVENANCE of the read
+	// these filters came from, so a submission can be audited against the
+	// exact bytes the venue sent. They are evidence, never inputs: no
+	// decision is made from them.
+	Host          string    `json:"host,omitempty"`
+	FetchedAtUTC  time.Time `json:"fetched_at_utc,omitempty"`
+	PayloadSHA256 string    `json:"payload_sha256,omitempty"`
 }
 
 // Validate refuses an incomplete or nonsensical filter set.
@@ -146,7 +159,7 @@ func (f FilterSet) Validate(symbol string, now time.Time, maxAge time.Duration) 
 		{"tick_size", f.TickSize},
 		{"step_size", f.StepSize},
 		{"min_qty", f.MinQty},
-		{"max_qty", f.MaxQty},
+		{"max_qty", f.MaxQty}, {"market_max_qty", f.MarketMaxQty}, {"min_notional", f.MinNotional},
 	} {
 		if m.v.Sign() <= 0 {
 			return fmt.Errorf("%w: mandatory filter %s is missing or not positive; conformity cannot "+
@@ -174,6 +187,11 @@ func (f FilterSet) Validate(symbol string, now time.Time, maxAge time.Duration) 
 	if maxAge > 0 && now.UTC().Sub(f.AsOfUTC.UTC()) > maxAge {
 		return fmt.Errorf("%w: the filter set is older than %s; it must be re-read at submission",
 			ErrInvalidQuote, maxAge)
+	}
+	if ct := strings.TrimSpace(f.ContractType); !strings.EqualFold(ct, string(market.ActiveContractType())) {
+		return fmt.Errorf("%w: the venue reports %s as %s, but the active contract type is %s; a different "+
+			"contract is a different instrument and is never sized as this one", ErrInvalidQuote,
+			f.Symbol, ct, market.ActiveContractType())
 	}
 	return nil
 }

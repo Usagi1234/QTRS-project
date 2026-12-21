@@ -5,14 +5,35 @@ import (
 	"testing"
 )
 
-func TestOnlyBTCUSDTIsInScope(t *testing.T) {
-	if err := RequireSymbolInScope("BTCUSDT"); err != nil {
-		t.Fatalf("BTCUSDT must be accepted: %v", err)
+// The ACTIVE asset is the only symbol that may be collected or traded.
+// BTCUSDT is HISTORICAL read-only data: it is rejected here on purpose,
+// because historical rows are read through an explicit identity and are never
+// collected or traded as the active asset.
+func TestOnlyTheActiveAssetIsInCollectionScope(t *testing.T) {
+	if err := RequireSymbolInScope(ActiveSymbol()); err != nil {
+		t.Fatalf("the active asset must be accepted: %v", err)
 	}
-	for _, sym := range []string{"SOLUSDT", "ETHUSDT", "btcusdt", "BTCUSD", "BTCUSDT_240927", "", " BTCUSDT"} {
+	for _, sym := range []string{"BTCUSDT", "SOLUSDT", "ETHUSDT", "xauusdt", "XAUUSD",
+		"XAUUSDT_240927", "", " XAUUSDT"} {
 		if err := RequireSymbolInScope(sym); !errors.Is(err, ErrSymbolOutOfScope) {
 			t.Fatalf("symbol %q must be rejected as out of scope, got %v", sym, err)
 		}
+	}
+}
+
+// The historical asset stays LOOKUPABLE even though it is out of collection
+// scope: its rows, units and history must remain readable.
+func TestHistoricalAssetStaysReadable(t *testing.T) {
+	a, err := LookupAsset("BTCUSDT")
+	if err != nil {
+		t.Fatalf("BTCUSDT must remain a known historical asset: %v", err)
+	}
+	if a.Role != AssetRoleHistorical || a.ContractType != ContractTypePerpetual {
+		t.Fatalf("unexpected historical asset: %+v", a)
+	}
+	act, aerr := LookupAsset(ActiveSymbol())
+	if aerr != nil || act.Role != AssetRoleActive {
+		t.Fatalf("the active asset must be known and active: %+v (%v)", act, aerr)
 	}
 }
 
@@ -21,7 +42,7 @@ func TestSeriesIdentityRejectsSpotAndNonPerpetual(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid series rejected: %v", err)
 	}
-	if base.MarketType != MarketTypeUSDMFutures || base.ContractType != ContractTypePerpetual {
+	if base.MarketType != MarketTypeUSDMFutures || base.ContractType != ActiveContractType() {
 		t.Fatalf("unexpected identity: %+v", base)
 	}
 
@@ -39,8 +60,29 @@ func TestSeriesIdentityRejectsSpotAndNonPerpetual(t *testing.T) {
 
 	sol := base
 	sol.Symbol = "SOLUSDT"
-	if err := sol.Validate(); !errors.Is(err, ErrSymbolOutOfScope) {
-		t.Fatalf("SOLUSDT must be rejected, got %v", err)
+	if err := sol.Validate(); !errors.Is(err, ErrSymbolUnknown) {
+		t.Fatalf("SOLUSDT must be rejected as unknown, got %v", err)
+	}
+
+	// A CROSS-LABELLED pair is refused in both directions: the historical
+	// asset's contract type on the active symbol, and the active asset's
+	// contract type on the historical symbol.
+	crossed := base
+	crossed.ContractType = ContractTypePerpetual
+	if err := crossed.Validate(); err == nil {
+		t.Fatal("XAUUSDT/PERPETUAL must be refused")
+	}
+	crossedBack := base
+	crossedBack.Symbol = "BTCUSDT"
+	if err := crossedBack.Validate(); err == nil {
+		t.Fatal("BTCUSDT/TRADIFI_PERPETUAL must be refused")
+	}
+
+	// The HISTORICAL pair itself stays valid: its rows must remain readable.
+	historical := base
+	historical.Symbol, historical.ContractType = "BTCUSDT", ContractTypePerpetual
+	if err := historical.Validate(); err != nil {
+		t.Fatalf("the historical BTCUSDT perpetual identity must stay readable: %v", err)
 	}
 }
 

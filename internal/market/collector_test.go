@@ -114,8 +114,8 @@ func (f *fakeVenue) FundingRates(_ context.Context, startMs, endMs int64, _ int)
 			continue
 		}
 		out = append(out, FundingEvent{
-			Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures,
-			ContractType: AllowedContractType, Environment: EnvironmentProductionPublic,
+			Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures,
+			ContractType: ActiveContractType(), Environment: EnvironmentProductionPublic,
 			SourceKind: SourceRESTPublic, FundingTime: at,
 			FundingRate: MustParseDec("0.0001"), Settlement: FundingSettled,
 			SourcePayloadSHA: fmt.Sprintf("f-%d", at.Unix()),
@@ -138,8 +138,8 @@ func (f *fakeVenue) OpenInterestHist(_ context.Context, period string, startMs, 
 		}
 		v := MustParseDec(fmt.Sprintf("1000.%03d", i))
 		out = append(out, OpenInterestObservation{
-			Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures,
-			ContractType: AllowedContractType, Environment: EnvironmentProductionPublic,
+			Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures,
+			ContractType: ActiveContractType(), Environment: EnvironmentProductionPublic,
 			SourceKind: SourceRESTPublic, Period: period, ObservedEventAt: at,
 			OpenInterestBase: &v, Unit: OIUnitBaseContracts,
 			SourcePayloadSHA: fmt.Sprintf("oi-%d", at.Unix()),
@@ -320,8 +320,8 @@ func collectorConfig(t *testing.T) *FuturesConfig {
 	cfg := &FuturesConfig{ConfigVersion: "test"}
 	cfg.Identity.Exchange = string(ExchangeBinance)
 	cfg.Identity.MarketType = string(MarketTypeUSDMFutures)
-	cfg.Identity.Symbol = AllowedSymbol
-	cfg.Identity.ContractType = AllowedContractType
+	cfg.Identity.Symbol = ActiveSymbol()
+	cfg.Identity.ContractType = string(ActiveContractType())
 	cfg.Identity.Environment = string(EnvironmentProductionPublic)
 	cfg.Collection.NativeTimeframe = TF1m.Code
 	cfg.Collection.AggregateTimeframes = []string{TF5m.Code}

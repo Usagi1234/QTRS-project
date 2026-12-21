@@ -10,6 +10,7 @@ import (
 
 	"qtrs/internal/config"
 	"qtrs/internal/intel"
+	"qtrs/internal/market"
 )
 
 // AdapterResult is a validated canonical report ready for spool staging.
@@ -38,8 +39,8 @@ func BuildCanonicalReport(upstream []byte, assets *config.AssetRegistry, allocat
 			raw, _ := json.Marshal(report)
 			return &AdapterResult{Payload: raw, Status: "quarantined_local", Reason: err.Error()}, nil
 		}
-		if report.Asset != "BTCUSDT" {
-			return nil, fmt.Errorf("only BTCUSDT is enabled")
+		if report.Asset != market.ActiveSymbol() {
+			return nil, fmt.Errorf("only the active asset %s is enabled", market.ActiveSymbol())
 		}
 		out, err := json.Marshal(report)
 		if err != nil {
@@ -78,10 +79,10 @@ func BuildCanonicalReport(upstream []byte, assets *config.AssetRegistry, allocat
 	}
 	asset, _ := loose["asset"].(string)
 	if asset == "" {
-		asset = "BTCUSDT"
+		asset = market.ActiveSymbol()
 	}
-	if asset != "BTCUSDT" {
-		return nil, fmt.Errorf("only BTCUSDT is enabled")
+	if asset != market.ActiveSymbol() {
+		return nil, fmt.Errorf("only the active asset %s is enabled", market.ActiveSymbol())
 	}
 	items := loose["items"]
 	if status == intel.StatusNoNewData {

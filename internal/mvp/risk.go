@@ -475,9 +475,8 @@ func EvaluateGate(cfg *Config, s Snapshot, e Exposure, a Accounting, p Prerequis
 	if !p.SymbolTradable {
 		block("the venue does not report the symbol as tradable")
 	}
-	if p.LeverageVerified != *cfg.Account.ExpectedLeverage {
-		block("verified leverage %d does not match the approved %d; this is a prerequisite, not a setting "+
-			"this process may change", p.LeverageVerified, *cfg.Account.ExpectedLeverage)
+	if p.LeverageVerified < MinApprovedLeverage || p.LeverageVerified > MaxApprovedLeverage {
+		block("verified leverage %d outside the approved range, not a setting this process may change", p.LeverageVerified)
 	}
 	if p.MarginTypeVerified != cfg.Account.ExpectedMarginType {
 		block("verified margin type %s does not match the approved %s; this is a prerequisite, not a setting "+
@@ -629,6 +628,12 @@ type SubmissionPlan struct {
 	StopPrice     float64 `json:"stop_price"`
 	TakeProfit    float64 `json:"take_profit_price"`
 	ReferencePx   float64 `json:"reference_price"`
+
+	// Admission is the exact cash arithmetic this plan passed: usable
+	// capital, the estimate components, the reservation and the planned
+	// settlement count. It is recorded so a report states the figures the
+	// decision was actually made on.
+	Admission AdmissionEstimate `json:"admission"`
 }
 
 // PlanSubmission sizes an entry and re-checks every submission-time bound.
@@ -636,7 +641,13 @@ type SubmissionPlan struct {
 // The exchange filters and the live price are arguments, not cached state:
 // this function is called immediately before a send, and refusing here is
 // always preferred to sending something the venue or the policy would reject.
-func PlanSubmission(cfg *Config, action EntryAction, q Quote, now time.Time) (SubmissionPlan, error) {
+//
+// The capital argument is MANDATORY and is read fresh at this admission. There
+// is no variant of this function that sizes without it: an entry that cannot
+// be shown to be affordable is refused, and an input that could not be read is
+// a refusal rather than a fallback to a configured number.
+func PlanSubmission(cfg *Config, action EntryAction, q Quote, capital AdmissionCapital,
+	now time.Time) (SubmissionPlan, error) {
 	var side Side
 	switch action {
 	case ActionLong:
@@ -688,28 +699,103 @@ func PlanSubmission(cfg *Config, action EntryAction, q Quote, now time.Time) (Su
 	if tpFraction <= 0 {
 		return SubmissionPlan{}, fmt.Errorf("mvp: the configured take-profit distance is unusable")
 	}
-	riskPerUnit := mid * stopFraction
-	qtyFloat := *cfg.Risk.RiskPerTradeQuote / riskPerUnit
-	if maxQty := *cfg.Risk.MaxPositionNotionalQuote / mid; qtyFloat > maxQty {
-		qtyFloat = maxQty
-	}
-	if err := requireFinite(qtyFloat, "sized quantity"); err != nil {
+	// THE AFFORDABILITY LAYER.
+	//
+	// Every input below is read fresh at this admission, and a failed read is
+	// a refusal. The target notional is the SMALLEST of three independent
+	// bounds — the stop-only risk budget, the approved notional ceiling, and
+	// what the leverage lets the usable capital carry — so falling capital
+	// RESIZES the entry downward rather than refusing it outright. There is no
+	// FX cutoff: the formula reduces size by itself.
+	//
+	//	usable   = min(capital, available_margin) - capital_reserve
+	//	N_target = min( risk_per_trade_quote / d , notional_cap , L * usable )
+	if err := requireAdmissionInputs(capital); err != nil {
 		return SubmissionPlan{}, err
 	}
-
-	f := q.Filters
-	// Quantization is DOWNWARD for a quantity: rounding a size up would breach
-	// the notional cap the Owner approved.
-	rawQty, err := DecFromFloat(qtyFloat, "sized quantity")
+	pol, err := capitalPolicy(cfg)
 	if err != nil {
 		return SubmissionPlan{}, err
 	}
+	capitalQuote, availableQuote, reserveQuote, usable, err := usableCapital(cfg, capital, now)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	// Leverage is ACCEPTED, never set. The verified value is also compared
+	// against the approved one by the gate; sizing refuses here as well,
+	// because a size computed from an unverified leverage is not affordable in
+	// any provable sense.
+	if capital.LeverageVerified <= 0 {
+		return SubmissionPlan{}, fmt.Errorf(
+			"mvp: the account's effective leverage was not verified at this admission, so the carrying " +
+				"capacity of the usable capital is unknown")
+	}
+	if capital.LeverageVerified < MinApprovedLeverage || capital.LeverageVerified > MaxApprovedLeverage {
+		return SubmissionPlan{}, fmt.Errorf(
+			"mvp: verified leverage %d outside the approved range, not a setting this process may change", capital.LeverageVerified)
+	}
+	leverage, err := DecFromFloat(float64(capital.LeverageVerified), "verified leverage")
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	f := q.Filters
+	// The reference price is quantized FIRST, because every figure below —
+	// the target quantity, the notional and the realised stop distance — is
+	// measured against the price the venue would actually accept.
+	price, err := decAtTick(mid, f.TickSize, "reference price")
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	if price.Sign() <= 0 {
+		return SubmissionPlan{}, fmt.Errorf("mvp: the tick-rounded reference price is unusable")
+	}
+	stopFractionDec, err := DecFromFloat(stopFraction, "risk.stop_distance_bps")
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	riskBudget, err := DecFromFloat(*cfg.Risk.RiskPerTradeQuote, "risk.risk_per_trade_quote")
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	notionalCap, err := DecFromFloat(*cfg.Risk.MaxPositionNotionalQuote, "risk.max_position_notional_quote")
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	riskTarget, err := riskBudget.Div(stopFractionDec)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	carryTarget, err := leverage.Mul(usable)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	target := riskTarget
+	if notionalCap.Cmp(target) < 0 {
+		target = notionalCap
+	}
+	if carryTarget.Cmp(target) < 0 {
+		target = carryTarget
+	}
+	rawQty, err := target.Div(price)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	// Quantization is DOWNWARD for a quantity: rounding a size up would breach
+	// the notional cap the Owner approved.
 	qty, err := rawQty.FloorToStep(f.StepSize)
 	if err != nil {
 		return SubmissionPlan{}, err
 	}
 	if qty.Cmp(f.MaxQty) > 0 {
 		if qty, err = f.MaxQty.FloorToStep(f.StepSize); err != nil {
+			return SubmissionPlan{}, err
+		}
+	}
+	// A market order has its OWN maximum, which is smaller than the general
+	// one on the active asset (60 units against 600). Clamping downward is
+	// safe; exceeding it would be rejected by the venue.
+	if f.MarketMaxQty.Sign() > 0 && qty.Cmp(f.MarketMaxQty) > 0 {
+		if qty, err = f.MarketMaxQty.FloorToStep(f.StepSize); err != nil {
 			return SubmissionPlan{}, err
 		}
 	}
@@ -723,10 +809,6 @@ func PlanSubmission(cfg *Config, action EntryAction, q Quote, now time.Time) (Su
 			f.StepSize)
 	}
 
-	price, err := decAtTick(mid, f.TickSize, "reference price")
-	if err != nil {
-		return SubmissionPlan{}, err
-	}
 	notional, err := qty.Mul(price)
 	if err != nil {
 		return SubmissionPlan{}, err
@@ -746,28 +828,33 @@ func PlanSubmission(cfg *Config, action EntryAction, q Quote, now time.Time) (Su
 				notional, f.MinNotional, buffer)
 		}
 	}
-	notionalCap, err := DecFromFloat(*cfg.Risk.MaxPositionNotionalQuote, "risk.max_position_notional_quote")
-	if err != nil {
-		return SubmissionPlan{}, err
-	}
 	if notional.Cmp(notionalCap) > 0 {
 		return SubmissionPlan{}, fmt.Errorf("mvp: notional %s exceeds max_position_notional_quote %s",
 			notional, notionalCap)
 	}
 
 	plan := SubmissionPlan{Side: side, QtyExact: qty, PriceExact: price, NotionalExact: notional}
-	switch side {
-	case SideLong:
-		plan.StopExact, err = decAtTick(mid*(1-stopFraction), f.TickSize, "stop price")
-		if err == nil {
-			plan.TakeProfitExact, err = decAtTick(mid*(1+tpFraction), f.TickSize, "take-profit price")
+	// Both protective legs use the same tick-rounded reference as sizing.
+	protectivePrice := func(fraction float64) (Dec, error) {
+		multiplier, e := DecFromFloat(1+fraction, "protective multiplier")
+		if e != nil {
+			return DecZero, e
 		}
-	case SideShort:
-		plan.StopExact, err = decAtTick(mid*(1+stopFraction), f.TickSize, "stop price")
-		if err == nil {
-			plan.TakeProfitExact, err = decAtTick(mid*(1-tpFraction), f.TickSize, "take-profit price")
+		value, e := price.Mul(multiplier)
+		if e != nil {
+			return DecZero, e
 		}
+		return value.RoundToTick(f.TickSize)
 	}
+	if side == SideShort {
+		stopFraction = -stopFraction
+		tpFraction = -tpFraction
+	}
+	plan.StopExact, err = protectivePrice(-stopFraction)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	plan.TakeProfitExact, err = protectivePrice(tpFraction)
 	if err != nil {
 		return SubmissionPlan{}, err
 	}
@@ -791,6 +878,139 @@ func PlanSubmission(cfg *Config, action EntryAction, q Quote, now time.Time) (Su
 				"mvp: for a SHORT the stop %s must sit above and the take-profit %s below the reference %s",
 				plan.StopExact, plan.TakeProfitExact, price)
 		}
+	}
+
+	// THE CASH PREDICATES, on the REALISED numbers.
+	//
+	// Tick rounding moves the stop, so the stop loss is measured from the
+	// distance the venue would actually honour, never from the nominal
+	// percentage: at a 3734.86 reference the nominal 1.00 % stop 3697.51140
+	// rounds to 3697.51, a realised distance of 37.35 — 100.0037 bps, not
+	// 100 — and the realised loss is what the risk budget must cover.
+	stopDistance := DecZero
+	switch side {
+	case SideLong:
+		stopDistance, err = price.Sub(plan.StopExact)
+	case SideShort:
+		stopDistance, err = plan.StopExact.Sub(price)
+	}
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	if stopDistance.Sign() <= 0 {
+		return SubmissionPlan{}, fmt.Errorf(
+			"mvp: the realised stop distance is not positive after tick rounding, so the stop is not protection")
+	}
+	stopLoss, err := qty.Mul(stopDistance)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	// (4) the REALISED stop loss, checked after quantization.
+	if stopLoss.Cmp(riskBudget) > 0 {
+		return SubmissionPlan{}, fmt.Errorf(
+			"mvp: the realised stop loss %s (quantity %s times the tick-rounded stop distance %s) exceeds "+
+				"risk_per_trade_quote %s; nothing is sent", stopLoss, qty, stopDistance, riskBudget)
+	}
+	feeRate, slipRate, fundRate, feeLabel, slipLabel, fundLabel, err := costRates(cfg, capital)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	permitted := *pol.MaxFundingSettlementsPerPosition
+	fees, slip, funding1, allIn, err := allInEstimate(notional, stopLoss, feeRate, slipRate, fundRate,
+		permitted)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	budget, err := DecFromFloat(*pol.AllInPerTradeBudgetQuote, "risk.capital.all_in_per_trade_budget_quote")
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	// (5) the all-in ESTIMATE budget. It is an admission control, not a cost
+	// ceiling: gap, actual exit slippage and actual funding can exceed it
+	// after admission, and this check does not pretend otherwise.
+	if allIn.Cmp(budget) > 0 {
+		return SubmissionPlan{}, fmt.Errorf(
+			"mvp: the all-in estimate %s (stop loss %s, fees %s, slippage %s, %d funding settlement(s) at %s "+
+				"each) exceeds the per-trade budget %s", allIn, stopLoss, fees, slip, permitted, funding1,
+			budget)
+	}
+	marginInitial, err := notional.Div(leverage)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	// (6) the entry must fit the usable capital on its own.
+	needed, err := marginInitial.Add(allIn)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	if needed.Cmp(usable) > 0 {
+		return SubmissionPlan{}, fmt.Errorf(
+			"mvp: initial margin %s plus the all-in estimate %s is %s, beyond the usable capital %s "+
+				"(min(capital %s, available %s) less the fixed reserve %s)", marginInitial, allIn, needed,
+			usable, capitalQuote, availableQuote, reserveQuote)
+	}
+	// (7) the reservation: pending, UNKNOWN-acknowledgement and estimated
+	// obligations consume the same budget, counted once each in QUOTE CASH. A
+	// margin the venue has already deducted from the balance that was read is
+	// NOT subtracted twice, and a gross notional is never added to a margin.
+	reserved, err := capital.Reserved.QuoteCash()
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	withReserved, err := reserved.Add(needed)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	if withReserved.Cmp(usable) > 0 {
+		return SubmissionPlan{}, fmt.Errorf(
+			"mvp: the existing reservation %s plus this entry's %s is %s, beyond the usable capital %s",
+			reserved, needed, withReserved, usable)
+	}
+	// (8) the planned settlement count, INDEPENDENT of (5). At a small size
+	// two settlements fit inside the budget easily, so raising the budget must
+	// not admit a second settlement while the count cap is what it is. Both
+	// predicates have to pass.
+	holding, err := HoldingWindowFor(cfg, capital.Episode, now)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	planned, err := capital.Funding.PlannedSettlements(now, holding.HoldingDeadlineUTC)
+	if err != nil {
+		return SubmissionPlan{}, err
+	}
+	if planned > permitted {
+		return SubmissionPlan{}, fmt.Errorf(
+			"mvp: %d funding settlement(s) are planned before the holding deadline %s, above the permitted "+
+				"%d; no new entry is admitted whose deadline would cross another settlement", planned,
+			holding.HoldingDeadlineUTC.Format(time.RFC3339), permitted)
+	}
+	plan.Admission = AdmissionEstimate{
+		CapitalQuote:         capitalQuote,
+		AvailableQuote:       availableQuote,
+		ReserveQuote:         reserveQuote,
+		UsableQuote:          usable,
+		NotionalTarget:       target,
+		StopDistance:         stopDistance,
+		StopLoss:             stopLoss,
+		Fees:                 fees,
+		Slippage:             slip,
+		Funding1:             funding1,
+		AllIn:                allIn,
+		MarginInitial:        marginInitial,
+		Reserved:             reserved,
+		PlannedSettlements:   planned,
+		PermittedSettlements: permitted,
+		FeeLabel:             feeLabel,
+		SlippageLabel:        slipLabel,
+		FXLabel:              capital.FX.Label,
+		FundingLabel:         fundLabel,
+		Holding:              holding,
+		// Predicates (1)-(7) all passed to reach this point. The POLICY
+		// result additionally needs predicate (9), the existing gates, which
+		// carry the allowed leverage range, the reconciliation state and the
+		// loss thresholds. This flag is the cash answer only, and is never
+		// read as an admission decision on its own.
+		CashPredicate: true,
 	}
 
 	// The float mirrors are DERIVED, so a report can never disagree with what

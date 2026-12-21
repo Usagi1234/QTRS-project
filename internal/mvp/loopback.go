@@ -64,7 +64,7 @@ func (f *FixtureBars) Set(bars []Bar) {
 }
 
 // FixtureQuotes is a QuoteSource with the exact decimal filters observed on the
-// Demo plane for BTCUSDT, written as the venue publishes them.
+// Demo plane for XAUUSDT, written as the venue publishes them.
 type FixtureQuotes struct {
 	Symbol  string
 	Spread  float64
@@ -77,11 +77,15 @@ type FixtureQuotes struct {
 
 // NewFixtureQuotes builds the quote source.
 func NewFixtureQuotes(symbol string, now func() time.Time) *FixtureQuotes {
-	return &FixtureQuotes{Symbol: symbol, Spread: 1, Now: now, Filters: FilterSet{
-		Symbol:   symbol,
-		TickSize: MustParseDec("0.10"), StepSize: MustParseDec("0.0001"),
-		MinQty: MustParseDec("0.0001"), MaxQty: MustParseDec("1000"),
-		MinNotional: MustParseDec("50"), MarketMaxQty: MustParseDec("120"),
+	// The half spread is ten ticks of the active asset, the same width the
+	// synthetic venue publishes: a one-unit spread on a ~3.7k price is 5.4 bps
+	// and exceeds max_spread_bps, so every submission would be refused on the
+	// book rather than on the behaviour under test.
+	return &FixtureQuotes{Symbol: symbol, Spread: synHalfSpread, Now: now, Filters: FilterSet{
+		Symbol: symbol, ContractType: "TRADIFI_PERPETUAL",
+		TickSize: MustParseDec("0.01"), StepSize: MustParseDec("0.001"),
+		MinQty: MustParseDec("0.001"), MaxQty: MustParseDec("600"),
+		MinNotional: MustParseDec("5"), MarketMaxQty: MustParseDec("60"),
 	}}
 }
 
@@ -224,10 +228,12 @@ func NewLoopback(cfg *Config, scenario LoopbackScenario, side EntryAction, now t
 	clockPtr := &clock
 	nowFn := func() time.Time { return *clockPtr }
 
-	const base = 100000.0
-	drift := 25.0
+	// The active asset's own price scale: see synBasePx. A BTC-scale series
+	// floors to zero on the 0.001 step and nothing would ever be submitted.
+	const base = synBasePx
+	drift := synDriftPerBar
 	if side == ActionShort {
-		drift = -25.0
+		drift = -synDriftPerBar
 	}
 	warmup := *sim.Feed.WarmupBars
 	if warmup < MinWarmupBars {
@@ -281,6 +287,18 @@ func NewLoopback(cfg *Config, scenario LoopbackScenario, side EntryAction, now t
 	if err != nil {
 		return nil, err
 	}
+	// THE LOOPBACK HAS NO ACCOUNT PLANE.
+	//
+	// Admission refuses to size anything without a fresh read of the capital
+	// inputs, which is the behaviour a real run must have. The rehearsal
+	// supplies the LABELLED OFFLINE FIXTURE instead: an ASSUMED FX rate with
+	// an example source, the illustrated capital as the balance and a fixture
+	// settlement grid. It is never presented as a venue read, and the
+	// composed Demo process still reads the real account through
+	// capitalInputs.
+	rt.capital = func(context.Context) (AdmissionCapital, error) {
+		return FixtureCapital(sim, nowFn()), nil
+	}
 	return &Loopback{Runtime: rt, Venue: venue, Store: store, Bars: bars, Quotes: quotes, Clock: clockPtr}, nil
 }
 
@@ -333,7 +351,7 @@ func (l *Loopback) Prepare(ctx context.Context, start bool) error {
 	if !start {
 		return nil
 	}
-	cmd := Command{Name: "/start", UserID: cfg.Discord.OwnerUserID, ChannelID: cfg.Discord.ChannelID,
+	cmd := Command{Name: "/start", UserID: cfg.Discord.controlCaller(), ChannelID: cfg.Discord.ChannelID,
 		GuildID: cfg.Discord.GuildID, InteractionID: "loopback-start", AtUTC: l.Runtime.now().UTC()}
 	if r := l.Runtime.ctl.Handle(ctx, cmd); !r.Accepted {
 		return fmt.Errorf("mvp: the loopback /start was refused: %s", r.Refusal)
@@ -388,13 +406,13 @@ func RunLoopback(ctx context.Context, cfg *Config, scenario LoopbackScenario, si
 			if warmup < MinWarmupBars {
 				warmup = MinWarmupBars
 			}
-			drift := 25.0
+			drift := synDriftPerBar
 			if side == ActionShort {
-				drift = -25.0
+				drift = -synDriftPerBar
 			}
 			// Only the fixture's CONTENT advances. The runtime decides for
 			// itself when to re-read it, which is part of what is under test.
-			l.Bars.Set(SyntheticBars(warmup+4, tf, l.Clock.Truncate(tf), 100000.0, drift))
+			l.Bars.Set(SyntheticBars(warmup+4, tf, l.Clock.Truncate(tf), synBasePx, drift))
 		}
 	}
 	rep.Actions = l.Runtime.Actions

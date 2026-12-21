@@ -24,6 +24,26 @@ func TestBuildCanonicalReportFromFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if old, e := BuildCanonicalReport(raw, assets, false); e == nil && old.Status != "quarantined_local" {
+		t.Fatal("BTC admitted")
+	}
+	var fresh map[string]any
+	if err = json.Unmarshal(raw, &fresh); err != nil {
+		t.Fatal(err)
+	}
+	fresh["asset"] = "XAUUSDT"
+	for _, row := range fresh["items"].([]any) {
+		delete(row.(map[string]any), "event_id")
+	}
+	normalized, e := normalizeLooseItemsEventIDs("XAUUSDT", fresh["items"].([]any))
+	if e != nil {
+		t.Fatal(e)
+	}
+	fresh["items"] = normalized
+	raw, err = json.Marshal(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, err := BuildCanonicalReport(raw, assets, false)
 	if err != nil {
 		t.Fatal(err)
@@ -35,6 +55,7 @@ func TestBuildCanonicalReportFromFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	raw2 = []byte(strings.ReplaceAll(string(raw2), "BTCUSDT", "XAUUSDT"))
 	empty, err := BuildCanonicalReport(raw2, assets, false)
 	if err != nil {
 		t.Fatal(err)
@@ -125,7 +146,7 @@ func TestBuildCanonicalReportNNDForcesEmptyItems(t *testing.T) {
 	loose := map[string]any{
 		"report_id":   "01HQTRS00NEWS0PQC000000099",
 		"status":      intel.StatusNoNewData,
-		"asset":       "BTCUSDT",
+		"asset":       "XAUUSDT",
 		"produced_at": "2026-12-02T00:00:00Z",
 		"as_of":       "2026-12-02T00:00:00Z",
 		"items":       []any{map[string]any{"title": "should be dropped"}},

@@ -6,16 +6,18 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"qtrs/internal/market"
 )
 
 // AssetRegistry is the authoritative enabled-symbol source.
 type AssetRegistry struct {
-	RegistryVersion  string        `yaml:"registry_version"`
-	ExchangeDefault  string        `yaml:"exchange_default"`
-	Assets           []AssetEntry  `yaml:"assets"`
-	Path             string        `yaml:"-"`
-	enabled          map[string]AssetEntry
-	aliasToSymbol    map[string]string
+	RegistryVersion string       `yaml:"registry_version"`
+	ExchangeDefault string       `yaml:"exchange_default"`
+	Assets          []AssetEntry `yaml:"assets"`
+	Path            string       `yaml:"-"`
+	enabled         map[string]AssetEntry
+	aliasToSymbol   map[string]string
 }
 
 // AssetEntry describes one market symbol.
@@ -75,10 +77,11 @@ func (r *AssetRegistry) ValidateAgainstMarket(marketSymbol string) error {
 	if !ok || !entry.Enabled {
 		return fmt.Errorf("market.symbol %q must be an enabled registry asset", sym)
 	}
-	if len(r.enabled) != 1 || sym != "BTCUSDT" {
-		// Phase 2 scope: BTCUSDT alone enabled.
-		if _, btc := r.enabled["BTCUSDT"]; !btc || len(r.enabled) != 1 {
-			return fmt.Errorf("Phase 2 requires BTCUSDT as the sole enabled research asset")
+	active := market.ActiveSymbol()
+	if len(r.enabled) != 1 || sym != active {
+		// Sole-active-asset scope: the active asset alone is enabled.
+		if _, ok := r.enabled[active]; !ok || len(r.enabled) != 1 {
+			return fmt.Errorf("the active asset %s must be the sole enabled research asset", active)
 		}
 	}
 	return nil

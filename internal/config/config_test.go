@@ -22,7 +22,7 @@ func baseYAML() string {
 config_version: "0.1.0"
 market:
   exchange: binance_public
-  symbol: BTCUSDT
+  symbol: XAUUSDT
   timeframes: [15m, 1h]
 prediction:
   interval: 15m
@@ -224,7 +224,7 @@ func TestLoadRepoResearchConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load repo config: %v", err)
 	}
-	if cfg.Market.Symbol != "BTCUSDT" {
+	if cfg.Market.Symbol != "XAUUSDT" {
 		t.Fatalf("symbol = %q", cfg.Market.Symbol)
 	}
 	if cfg.LiveTrading.Enabled {

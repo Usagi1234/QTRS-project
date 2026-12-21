@@ -42,11 +42,12 @@ type PublicMarketSource interface {
 
 // PublicBars implements RESTBars over the public production plane.
 type PublicBars struct {
-	src    PublicMarketSource
-	symbol string
-	tf     market.Timeframe
-	tfDur  time.Duration
-	now    func() time.Time
+	omitResearchFunding bool
+	src                 PublicMarketSource
+	symbol              string
+	tf                  market.Timeframe
+	tfDur               time.Duration
+	now                 func() time.Time
 
 	// MaxBarsPerCall bounds one request, so a wide window cannot turn into an
 	// unbounded fetch.
@@ -64,9 +65,9 @@ func NewPublicBars(src PublicMarketSource, symbol, timeframe string, now func() 
 	if src == nil {
 		return nil, fmt.Errorf("%w: a public market source is required", ErrNoRESTSource)
 	}
-	if !strings.EqualFold(symbol, market.AllowedSymbol) {
+	if !strings.EqualFold(symbol, market.ActiveSymbol()) {
 		return nil, fmt.Errorf("%w: this build is pinned to %s, not %s", ErrInvalidMarketData,
-			market.AllowedSymbol, orUnknown(symbol))
+			market.ActiveSymbol(), orUnknown(symbol))
 	}
 	tf, err := market.ParseTimeframe(timeframe)
 	if err != nil {
@@ -108,6 +109,9 @@ func (p *PublicBars) ClosedBars(ctx context.Context, from, to time.Time) ([]Bar,
 	now := p.now().UTC()
 	out := make([]Bar, 0, len(candles))
 	for _, c := range candles {
+		if c.Series.ContractType != market.ActiveContractType() {
+			return nil, ErrInvalidMarketData
+		}
 		if !c.IsFinal {
 			// The forming candle is not a decision input.
 			continue
@@ -186,9 +190,19 @@ func barFromTradeCandle(c market.TradeCandle) (Bar, error) {
 func (p *PublicBars) Observations(ctx context.Context) (mark, funding, oi MarketObservation) {
 	now := p.now().UTC()
 	mark = p.markPrice(ctx, now)
-	funding = p.fundingRate(ctx, now)
+	if p.omitResearchFunding {
+		funding = MissingObservation("optional research history omitted during controlled mechanical execution")
+	} else {
+		funding = p.fundingRate(ctx, now)
+	}
 	oi = p.openInterest(ctx, now)
 	return mark, funding, oi
+}
+
+// Public observations inform the Brief only. A research source cannot
+// supply execution evidence even when it reports the same symbol.
+func (*PublicBars) FundingScheduleRead(context.Context, time.Time, time.Duration) FundingSchedule {
+	return FundingSchedule{}
 }
 
 func (p *PublicBars) markPrice(ctx context.Context, now time.Time) MarketObservation {
@@ -199,6 +213,9 @@ func (p *PublicBars) markPrice(ctx context.Context, now time.Time) MarketObserva
 	}
 	var last *market.MarkCandle
 	for i := range candles {
+		if candles[i].Series.Symbol != p.symbol || candles[i].Series.ContractType != market.ActiveContractType() {
+			return MissingObservation("foreign mark")
+		}
 		if candles[i].IsFinal {
 			last = &candles[i]
 		}
@@ -225,6 +242,14 @@ func (p *PublicBars) fundingRate(ctx context.Context, now time.Time) MarketObser
 	if len(events) == 0 {
 		return MissingObservation("the venue returned no funding event in the last 24 hours")
 	}
+	for i, event := range events {
+		if len(events) > 24 || event.FundingTime.Before(from) || event.FundingTime.After(now) || i > 0 && !event.FundingTime.After(events[i-1].FundingTime) {
+			return MissingObservation("invalid public funding window")
+		}
+		if event.Symbol != p.symbol || event.ContractType != market.ActiveContractType() {
+			return MissingObservation("foreign funding")
+		}
+	}
 	last := events[len(events)-1]
 	v, perr := ParseDec(last.FundingRate.String())
 	if perr != nil {
@@ -241,6 +266,11 @@ func (p *PublicBars) openInterest(ctx context.Context, now time.Time) MarketObse
 	obs, err := p.src.OpenInterestHist(ctx, p.OpenInterestPeriod, from.UnixMilli(), now.UnixMilli(), 24)
 	if err != nil {
 		return MissingObservation(fmt.Sprintf("the open-interest read failed: %v", err))
+	}
+	for _, row := range obs {
+		if row.Symbol != p.symbol || row.ContractType != market.ActiveContractType() {
+			return MissingObservation("foreign open interest")
+		}
 	}
 	for i := len(obs) - 1; i >= 0; i-- {
 		o := obs[i]

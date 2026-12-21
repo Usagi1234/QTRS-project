@@ -847,3 +847,79 @@ Development correction delivered for final independent review. The r1 review rem
 The compiled CLI exercises the serialized runtime with fixtures. Demo, market, provider, Discord and pgx adapters are implemented separately from external activation. The r1 claim of universal order capability is withdrawn. The recorded v3 omission and v2 positive flag only establish the decoder behavior and the reported value at that time.
 
 Targeted race-enabled tests passed 250 top-level and 137 subtests including four rollback-only database cases. Windows amd64/arm64 cross-builds passed. External behavior and native Windows remain unverified. No external trading or deployment approval. See the frozen report and single proposal under `artifacts/QTRS-DEMO-MVP-001/r2/`.
+
+## QTRS-DEMO-MVP-001 / r3 — integrated runtime remediation — 2026-12-12
+
+The r2 final independent review is FAIL with five HIGH (R2-A to R2-E) and two MEDIUM (R2-F, R2-G) findings. AGENTS v1.5 was applied first. r3 adds the disabled-by-default `qtrs-demo serve` listener, an own-transaction intent commit, read-completeness gating, a cross-cycle terminal latch with restart recovery of unknown operations, prompt and queued Discord commands, a client-TLS and UTC target check and corrected order-quota arithmetic. No review or phase pass is claimed. Phase 4 remains open, Phase 3 and archive work paused.
+
+Full `go test ./cmd/... ./internal/...`, race runs of `internal/mvp` and `cmd/qtrs-demo`, seven rollback-only isolated database tests and Windows amd64/arm64 cross-builds passed. Positive commit and crash durability is PENDING_AUTHORIZATION. External behavior and native Windows remain unverified. See `artifacts/QTRS-DEMO-MVP-001/r3/`.
+
+## QTRS-DEMO-MVP-001 / r4 — runtime and order-lifecycle remediation — 2026-12-12
+
+The r3 independent code review is FAIL with six HIGH findings (R3-01 to R3-06); activation is NOT_READY. r4 fixes them as one package. Shutdown now ends with a bounded exchange-proven safety pass. Conditional orders use the algo endpoint end to end. Lookups validate identity and status. A definitively refused cancel is latched until the order changes. Known-family absence releases the exit guard. The loopback `serve` runs the real production composition. The r3 probes were adopted unchanged. No review or phase pass is claimed. Phase 4 stays open; Phase 3 and archive work stay paused.
+
+Affected package tests, race runs of `internal/mvp`, `internal/demo` and `cmd/qtrs-demo`, eleven integrated lifecycle regressions over the composed assembly, ten rollback-only isolated database tests and Windows amd64/arm64 cross-builds of the Demo path passed. One pre-existing market spacing probe is timing-flaky (also on pre-r4 code). Positive commit and crash durability is PENDING_AUTHORIZATION. External behavior and native Windows remain unverified. See `artifacts/QTRS-DEMO-MVP-001/r4/`.
+
+## QTRS-DEMO-MVP-001 / r5 — service admission and lookup evidence — 2026-12-12
+
+The r4 independent code review is FAIL: R4-01 HIGH (entries were admitted during the service shutdown grace) and R4-02 MEDIUM (lookup quantities were format-checked only). Activation is NOT_READY. r5 fixes both as one package. A service admission barrier closes at the first shutdown signal, separately from loop cancellation and from the bounded safety completion. Lookups now check the relation between original quantity, executed quantity and status in exact decimals. The r4 Reviewer probes were adopted unchanged and pass. No review or phase pass is claimed. Phase 4 stays open; Phase 3 and archive work stay paused.
+
+Affected package tests, race runs of `internal/mvp`, `internal/demo` and `cmd/qtrs-demo`, six new service-level regressions through the composed assembly, eleven rollback-only isolated database tests and Windows amd64/arm64 builds of the Demo path passed. The market spacing flake and the whole-tree Windows `internal/delivery` build remain known limitations. Positive commit and crash durability is PENDING_AUTHORIZATION. External behavior and native Windows remain unverified. See `artifacts/QTRS-DEMO-MVP-001/r5/`.
+
+## QTRS-DEMO-MVP-001 / r6 — admission barrier before blocking shutdown work — 2026-12-12
+
+The r5 independent code review is FAIL with one HIGH, R5-01: the shutdown branch of `RunService` called the logger before closing entry admission, so a blocked synchronous logger left entry open after shutdown was observed. R4-02 is resolved. r6 changes only `internal/mvp/service.go`. Admission now closes through one idempotent close, called by a context watcher, by the listener and loop goroutines before they report, and first in each shutdown branch. Drain, cause errors, bounded safety completion and the unresolved-exposure error are unchanged. The r5 Reviewer probes were adopted unchanged and pass. New ordering tests show that the barrier is already closed at every blocking shutdown callback, for all three causes, and while a startup callback blocks. No review or phase pass is claimed. Phase 4 stays open; Phase 3 and archive work stay paused.
+
+Build, vet, affected package tests, race runs of `internal/mvp` and `cmd/qtrs-demo`, and Windows amd64/arm64 builds of the Demo path passed. Database, quantity, market and whole-tree evidence from r5 is reused because those paths did not change. See `artifacts/QTRS-DEMO-MVP-001/r6/`.
+
+## QTRS-DEMO-EXT-PLAN-001 / r6 • 2026-12-13
+
+Prepared for independent review under v1.5. Startup settlement retains its ACK but an audit gap closes admission for the engine lifetime. Final book proposals check time again after replay. Only the pinned previous endpoint is restorable. Persistent interaction identities protect the last 12 of 120 attempts. The parent shell captures the exact stage return. All seven r5 independent properties passed across offline and guarded rollback runs. The older r3 grace fixture now establishes the required empty pin before expiry. See the r6 transfer manifest and OFFLINE_SUPPORT_EVIDENCE.md for scope and omissions. No external authorization, positive committed effect, crash proof or phase acceptance. Live disabled.
+
+## QTRS-XAU-SCOPE-001 / implementation r1 • 2026-12-13
+
+WAITING_FOR_REVIEW. XAUUSDT / TRADIFI_PERPETUAL is the sole active research and Demo asset. BTC history keeps its original identity and units. The offline change covers request binding, registry and reporting, account-wide inventory refusal, admission and episode recovery, dynamic early CLOSE, the archived BTC 0005, fresh draft 0005 and forward-only draft 0006 outside discovery. Experimental sizing is unvalidated for trading. No exchange settings changed.
+
+Affected offline checks passed (213 top-level, 410 including subtests), plus 8 guarded local rollback tests. The composed SQL scenario replays synthetic evidence across a recording boundary. No committed crash, real venue, provider, or account verification. See qtrs-xau-scope-001-impl-r1/IMPLEMENTATION_REPORT.md and TESTS.tsv in the shared transfer for commands, scope and limitations. No persistent migration or external run authorized. Live OFF. Phase 3 PAUSED.
+
+## QTRS-XAU-SCOPE-001 / implementation r2 • 2026-12-13
+
+CORRECTION_DONE / WAITING_FOR_INDEPENDENT_REVIEW. Reproduced I1-01 through I1-05 before changes. Recovery quarantines unresolved identities while independently matched XAU remains managed. CommitIntent writes the episode in the same SQL statement. Recovery preserves exact stop and target terms, derives an absent anchor only from matched recorded fills and keeps settlement evidence separate. The public Brief is isolated from Demo funding terms and history. Successful local account fetch completion drives balance freshness. Draft 0006 executes raw under the caller's transaction only.
+
+Selected final checks passed: 63 offline top-level tests (103 including subtests) plus 13 guarded rollback tests. Race checks on a subset repeated 30 offline cases including subtests and 7 rollback cases. No final skips or failures. Evidence and prior failures in shared transfer qtrs-xau-scope-001-impl-r2. No persistent apply, committed crash proof, external calls or activation. Live OFF. Phase 3 PAUSED.
+
+### QTRS-XAU-SCOPE-001 / impl-r3 (2026-12-13)
+
+CORRECTION_DONE / WAITING_FOR_INDEPENDENT_REVIEW. Reproduced XAU-I2-01. During quarantine, require exact residual equality after individually verified own reductions. Preserve entry quarantine, bounded retries and early AI CLOSE. Exercise partial close, stop repair, delayed evidence, restart and refusal of unexplained changes.
+
+Final selected checks passed 64 offline and 10 rollback top-level tests (106 and 13 including subtests). Race subsets repeated 17 and 5 top-level tests (40 and 8 including subtests). Zero final failures or skips. See qtrs-xau-scope-001-impl-r3 for baseline failures and limits. No committed crash or external venue verification. Live OFF. Phase 3 PAUSED.
+
+## QTRS-XAU-EXT-PLAN-001 · integration guards r1 · 2026-12-14
+
+IMPLEMENTED FOR REVIEW / EXTERNAL HOLD. Added attended receipt, shared limits, rate and body proof checks, setup inventory, closed-stream match, bounded WS opening, create-only command registration, pinned separate market draft installer and raw pre-repair observer evidence. Experimental XAU policy and dynamic early CLOSE retained.
+
+Affected selection passed 85 top-level offline checks and 18 race repeats. Six guarded rollback checks passed, with the tightened market definition check repeated normally and under race. Historical independent compiled BTC fixture still fails on the baseline and changed tree. Separate XAU counterpart passes. See qtrs-xau-ext-guards-001-r1 for commands, exclusions and remaining proof requirements. No committed SQL, external service or real account verification. Await independent checks and attended bindings. Live OFF. Phase 3 PAUSED.
+
+## QTRS-XAU-EXT-GUARDS-001 r2 · 2026-12-17
+
+IMPLEMENTATION_DONE for independent review of XAU-G1-01. Paid serve binds an embedded ranked BPE counter and dated model contract. The final serialized message template and both content segments are checked before book reservation. Unsupported proof stops paid work. Installation no longer requires provider evidence. No receipt amendment or budget change.
+
+22 affected top-level checks, one BindRun overlay and four race repeats passed locally. Synthetic vocabulary only. Real model equivalence, framing, price, entitlement and attended bindings unverified. External HOLD, Live OFF, Phase 3 PAUSED. See shared qtrs-xau-ext-guards-001-r2 for limits and reproduction.
+
+## QTRS-XAU-EXT-GUARDS-001 / APPLICABILITY-001 · 2026-12-17
+
+IMPLEMENTATION_DONE for narrow no-cache correction, pending independent review. Guarded GPT requests use explicit mode without breakpoints. Positive cache usage blocks settlement. Six affected checks, one BindRun overlay and two race repeats passed. Both model IDs and list rates documented. Neither full local input bound established. Paid NOT ATTEMPTED. External HOLD, Live OFF, Phase 3 PAUSED. See qtrs-xau-ext-guards-001-applicability-001/APPLICABILITY.md.
+
+## QTRS-FUNDING-CONSERVATIVE-001 / IMPLEMENTATION-r1 · 2026-12-18
+
+Owner card 02c108fc-86f9-44c0-88c5-a4df297186f7 approve_funding. See DEMO_MVP.md for the narrow acceptance replacement. Local implementation submitted for independent review. Final targeted run 32 top-level (50 inclusive), race repeat 17 (31 inclusive), build and vet passed. One worker helper returns in the parent and runs in three children. The synthetic short recovery exhausted the rolling cap on the additional cycle and proved bounded fixture closeout. SQL-free schedule reads were explicit in this fixture. No evidence of sustainable continuous operation, venue weight parity or full production N3. See Shared/Transfers/qtrs-funding-conservative-001-r1. No external execution, paid AI or SQL. Live OFF, Phase 3 PAUSED, Schedule OFF. S5 unchanged.
+
+2026-12-18 • FC-I1-01 correction r2. Scoped optional research polling to preserve mechanical entry headroom and closed the recorded no-wire episode after verified settlement. Mechanical close-out completes session recording after verified flat reconciliation. Evidence package qtrs-funding-conservative-001-r2 includes the unchanged independent probe, timed caller traces and guarded rollback results. Independent review pending. External HOLD, Live OFF, Phase 3 PAUSED.
+
+## QTRS-S04-ONLY-001 · 2026-12-18
+
+IMPLEMENTATION_DONE for independent review. Owner card 2843d78d-8a46-4798-aab8-8c4e5c802cd2 approve_s04 binds ONE attended book to S0–S4 plus a single N3 recovery launch, with S5–S7 deferred for the whole book. The scope is one immutable field inside the attended receipt whose digest is already the approval identity; no approval object, flag or override was added. Only the tunnel pin, its expiry and the ingress origin moved behind the scope; every common check and the full weight proof loop are unchanged in both scopes. Registration including restoration, paid reservation and request binding, and external interactions are refused at their own entry points before any credential read or controller dispatch, inside the existing bounded protocol allowance. The restricted recovery stage reserves one launch, must begin 15 minutes before the T+120m bound, and that bound drives the owned close-out with the protected SHORT unchanged. Budgets, window, stage deadlines and the accepted funding control are untouched. See `docs/EXT_S04_ONLY_AMENDMENT.md` and Shared/Transfers/qtrs-s04-only-001-r1 for the frozen pins, commands and limits. Seven focused library checks and two compiled CLI checks pass, with race repeats; three pre-existing unrelated failures in `cmd/qtrs-demo` and four in `internal/intel` remain open and are not touched by this delta. No tunnel, registrar, provider, paid API, SQL, external order, install, schedule or commit. Run still on HOLD pending fresh attendance and Neon prestart evidence. Live OFF, Phase 3 PAUSED.
+
+## QTRS-S04-ONLY-001 / CORRECTION-r2 · 2026-12-18
+
+Correction of independent finding S04-I1-01 (HIGH): the restricted N3 cutoff, the stage and the stage deadline were read before the durable launch reservation, whose locked predicate re-checked only the count and the package window, so ordinary forward time between the two could take the one N3 slot at or after T+105m. The whole launch predicate now lives inside the locked, replayed reservation and reads the clock there; the earlier check remains an early refusal, and a refusal at either point consumes no reservation. The same pattern also leaked a full-scope late launch at T+80m, shown by an overlay negative control and now closed. The Reviewer's three probes were adopted unchanged with provenance digests; the project control sweeps every clock alignment and adds competing-handle, reopen and exact-boundary cases. Full scope keeps two recovery launches; budgets, window, deadlines and the accepted funding control are unchanged. Affected run: 37 top-level PASS (92 inclusive, 2 SQL SKIP) in internal/mvp, 2 PASS compiled CLI, race 12 top (39 inclusive) PASS, whole internal/mvp package ok, build and vet pass. The seven historical unrelated failures stay disclosed and were not touched or rerun broadly. See Shared/Transfers/qtrs-s04-only-001-r2. External HOLD pending review and fresh attendance/Neon bindings. Live OFF, Phase 3 PAUSED.

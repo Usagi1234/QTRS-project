@@ -1,18 +1,18 @@
 # Phase 4 market-data configuration — ISOLATED on purpose.
 #
-# This file is separate from configs/research.yaml and configs/assets.yaml so
-# that the Futures market-data layer cannot disturb the paused Phase 3 news
-# consumers or the existing Spot research validation (research.yaml still
-# declares the Spot BTCUSDT research asset and leverage 1, and assets.yaml
-# still enables BTCUSDT Spot only). Nothing here enables trading.
+# Collection and research use the same sole active symbol. Trading remains disabled.
+# ASSET: the ACTIVE asset of this layer is XAUUSDT / TRADIFI_PERPETUAL.
+# BTCUSDT / PERPETUAL stays readable as HISTORICAL research data — its rows,
+# units and history are preserved untouched — but it is NOT an active
+# fallback: nothing collects or trades it under this configuration.
 
 config_version: "p4-market-1"
 
 identity:
   exchange: binance
   market_type: futures_usdm
-  symbol: BTCUSDT
-  contract_type: PERPETUAL
+  symbol: XAUUSDT
+  contract_type: TRADIFI_PERPETUAL
   # Public production market data only. Demo is an execution plane and is
   # never a source of price history.
   environment: production_public

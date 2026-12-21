@@ -216,7 +216,7 @@ func TestOpenInterestAggregationKeepsUnitsAndRejectsMixing(t *testing.T) {
 		at := windowStart.Add(time.Duration(min) * time.Minute)
 		d := MustParseDec(v)
 		o := OpenInterestObservation{
-			Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures, ContractType: ContractTypePerpetual,
+			Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures, ContractType: ContractTypePerpetual,
 			Environment: EnvironmentProductionPublic, SourceKind: SourceRESTPublic,
 			Period: "5m", ObservedEventAt: at, Unit: unit,
 			Temporal: Temporal{SourceEventTime: at, ObservedAt: at, IngestedAt: at, AvailabilityAt: at},
@@ -262,7 +262,7 @@ func TestFundingIntervalsAreObservedNotAssumed(t *testing.T) {
 	mk := func(h int) FundingEvent {
 		at := windowStart.Add(time.Duration(h) * time.Hour)
 		return FundingEvent{
-			Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures, ContractType: ContractTypePerpetual,
+			Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures, ContractType: ContractTypePerpetual,
 			Environment: EnvironmentProductionPublic, SourceKind: SourceRESTPublic,
 			FundingTime: at, FundingRate: MustParseDec("0.0001"), Settlement: FundingSettled,
 			Temporal: Temporal{SourceEventTime: at, ObservedAt: at, IngestedAt: at, AvailabilityAt: at},

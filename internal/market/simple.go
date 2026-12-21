@@ -167,7 +167,7 @@ func (c *SimpleBackfillConfig) Validate() error {
 	}
 	if c.Identity.Exchange != string(ExchangeBinance) ||
 		c.Identity.MarketType != string(MarketTypeUSDMFutures) ||
-		c.Identity.ContractType != AllowedContractType ||
+		c.Identity.ContractType != string(ActiveContractType()) ||
 		c.Identity.Environment != string(EnvironmentProductionPublic) {
 		return fmt.Errorf("%w: identity is outside the approved scope", ErrSimpleConfigInvalid)
 	}

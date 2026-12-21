@@ -437,6 +437,12 @@ type SymbolFilters struct {
 	MinNotional       string `json:"min_notional"`
 	MarketMaxQty      string `json:"market_max_qty"`
 	OrderTypes        string `json:"order_types"`
+	// Provenance of the read these filters came from: the host that answered,
+	// when it answered, and the SHA-256 of the exact payload parsed. A filter
+	// set without provenance cannot be audited after the fact.
+	Host          string    `json:"host,omitempty"`
+	FetchedAtUTC  time.Time `json:"fetched_at_utc,omitempty"`
+	PayloadSHA256 string    `json:"payload_sha256,omitempty"`
 }
 
 // ExchangeFilters reads the Demo exchange filters for one symbol. This is a
@@ -453,7 +459,8 @@ func (c *Client) ExchangeFilters(ctx context.Context, symbol string) (SymbolFilt
 			Filters           []map[string]any
 		} `json:"symbols"`
 	}
-	if err := c.getJSON(ctx, PathExchangeInfo, url.Values{"symbol": {symbol}}, &p); err != nil {
+	var proof ReadProvenance
+	if err := c.readJSON(ctx, PathExchangeInfo, url.Values{"symbol": {symbol}}, &p, &proof); err != nil {
 		return SymbolFilters{}, err
 	}
 	for _, s := range p.Symbols {
@@ -483,6 +490,9 @@ func (c *Client) ExchangeFilters(ctx context.Context, symbol string) (SymbolFilt
 				out.MinNotional = str("notional")
 			}
 		}
+		// The provenance of THIS read, carried with the filters it produced.
+		out.Host, out.FetchedAtUTC = proof.Host, proof.AtUTC
+		out.PayloadSHA256 = proof.PayloadSHA256
 		return out, nil
 	}
 	return SymbolFilters{}, fmt.Errorf("%w: symbol %s absent from exchangeInfo", ErrVenuePayload, symbol)

@@ -3,6 +3,7 @@ package market
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -21,7 +22,53 @@ type Temporal struct {
 	AvailabilityAt  time.Time
 }
 
+// RequestBinding records what was actually requested, so that a payload which
+// carries no identity of its own gets its identity from the REQUEST.
+//
+// Kline and mark-kline rows are bare JSON arrays with no symbol field (see
+// decodeKlineRows). No symbol field is therefore read from, or invented in,
+// such a payload: the pinned host, the exact query sent, the fetch time and the
+// payload digest are recorded here instead.
+type RequestBinding struct {
+	// Host is the pinned public host the request was sent to.
+	Host string
+	// Path is the allowlisted request path.
+	Path string
+	// Query is the exact encoded query string that was sent.
+	Query string
+	// Symbol is the symbol named in that query.
+	Symbol string
+	// Interval is the kline interval named in that query, when present.
+	Interval string
+	// RequestedAt is when this process issued the request.
+	RequestedAt time.Time
+	// PayloadSHA is the SHA-256 of the response body the rows were decoded from.
+	PayloadSHA string
+}
+
+// Validate rejects an incomplete binding. A row whose provenance cannot be
+// stated is a refusal, not a row with blank provenance.
+func (b RequestBinding) Validate() error {
+	switch {
+	case strings.TrimSpace(b.Host) == "":
+		return fmt.Errorf("%w: host", ErrIncompleteRequestBinding)
+	case strings.TrimSpace(b.Path) == "":
+		return fmt.Errorf("%w: path", ErrIncompleteRequestBinding)
+	case strings.TrimSpace(b.Query) == "":
+		return fmt.Errorf("%w: query", ErrIncompleteRequestBinding)
+	case strings.TrimSpace(b.Symbol) == "":
+		return fmt.Errorf("%w: symbol", ErrIncompleteRequestBinding)
+	case b.RequestedAt.IsZero():
+		return fmt.Errorf("%w: requested-at", ErrIncompleteRequestBinding)
+	case strings.TrimSpace(b.PayloadSHA) == "":
+		return fmt.Errorf("%w: payload digest", ErrIncompleteRequestBinding)
+	}
+	return nil
+}
+
 var (
+	// ErrIncompleteRequestBinding is returned when request provenance is missing.
+	ErrIncompleteRequestBinding = errors.New("market: request binding is incomplete")
 	// ErrIncompleteTemporal is returned when required time facts are missing.
 	ErrIncompleteTemporal = errors.New("market: record is missing required time facts")
 	// ErrInvalidOHLC is returned when the OHLC relationships do not hold.
@@ -59,6 +106,9 @@ type TradeCandle struct {
 	Revision           int32
 	SourcePayloadSHA   string
 	Temporal           Temporal
+	// Request is the request this bar was decoded from. A kline payload has no
+	// per-bar symbol field, so identity and provenance come from here.
+	Request RequestBinding
 }
 
 // MarkCandle is a mark-price OHLC bar. It deliberately has NO volume field:
@@ -76,6 +126,9 @@ type MarkCandle struct {
 	Revision           int32
 	SourcePayloadSHA   string
 	Temporal           Temporal
+	// Request is the request this bar was decoded from, for the same reason as
+	// on TradeCandle: mark-kline rows carry no symbol field either.
+	Request RequestBinding
 }
 
 // FundingSettlement separates an actually settled funding event from an

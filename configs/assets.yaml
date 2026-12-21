@@ -3,8 +3,14 @@
 registry_version: "1"
 exchange_default: binance_public
 assets:
-  - symbol: BTCUSDT
+  - symbol: XAUUSDT
     enabled: true
+    base: XAU
+    quote: USDT
+    market: TRADIFI_PERPETUAL
+    aliases: [XAU, gold]
+  - symbol: BTCUSDT
+    enabled: false
     base: BTC
     quote: USDT
     market: spot

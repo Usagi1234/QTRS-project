@@ -383,6 +383,54 @@ func (r *AIRunner) ManageDecisionNow(ctx context.Context, a *Accounting, req AIR
 	return ManageProposal{}, lastErr
 }
 
+// PreflightCall performs EXACTLY ONE paid call through the ordinary per-call
+// path: the same budget gate, the same invoke (which records the model, the
+// context and the reported usage in demo_ai_calls), the same charge (which
+// books the call, the tokens, the cost and an UNKNOWN usage) and the same
+// validation as a real decision.
+//
+// EXT-R3-04: the preflight stage used to call the adapters directly, so two
+// real paid calls produced zero demo_ai_calls rows and left AICallsToday at 0.
+// A call that the accounting cannot see is an unaccounted spend, whether or not
+// a trade could follow it.
+//
+// There is NO retry here on purpose: the preflight proves the providers answer
+// under the declared framing, and a retry would be an additional paid call the
+// stage never declared. A failed or usage-unknown call is still charged and
+// still recorded, and the error is returned for the report.
+func (r *AIRunner) PreflightCall(ctx context.Context, a *Accounting, ad Adapter, req AIRequest,
+	b Brief) (EntryProposal, RawResponse, error) {
+	if ad == nil {
+		return EntryProposal{}, RawResponse{}, ErrProviderUnavailable
+	}
+	if bl := r.BudgetBlockers(*a); len(bl) > 0 {
+		return EntryProposal{}, RawResponse{}, fmt.Errorf("%w: %s", ErrProviderUnavailable, bl[0])
+	}
+	cctx, cancel := context.WithTimeout(ctx, *r.cfg.AI.ProposalTimeout)
+	b.Context = req
+	raw, err := r.invoke(cctx, a, ad, b, 0, false)
+	cancel()
+	if errors.Is(err, errSpendBlocked) {
+		// No call was made, so nothing is charged.
+		return EntryProposal{}, raw, err
+	}
+	// Charge first: an attempt that failed may still have been billed.
+	if cerr := r.charge(a, raw, err); cerr != nil {
+		return EntryProposal{}, raw, cerr
+	}
+	if err != nil {
+		return EntryProposal{}, raw, err
+	}
+	p, verr := ValidateEntry(ad.Name(), req, raw, r.now().UTC())
+	if verr != nil {
+		return EntryProposal{}, raw, verr
+	}
+	if berr := p.BindsTo(req, r.now().UTC()); berr != nil {
+		return EntryProposal{}, raw, berr
+	}
+	return p, raw, nil
+}
+
 // EntryDecisionNow asks the proposer and, when agreement is required, the
 // checker, and resolves the result through DecideEntry.
 //

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"qtrs/internal/demo"
+	"qtrs/internal/market"
 )
 
 // THE SUBMISSION QUOTE SOURCE (DMVP-01, DMVP-07).
@@ -51,7 +52,7 @@ func NewDemoQuotes(reader DemoQuoteReader, symbol string, now func() time.Time) 
 	if reader == nil {
 		return nil, fmt.Errorf("%w: a Demo quote needs a read client", ErrInvalidQuote)
 	}
-	if strings.TrimSpace(symbol) == "" {
+	if symbol != market.ActiveSymbol() {
 		return nil, fmt.Errorf("%w: a Demo quote needs a symbol", ErrInvalidQuote)
 	}
 	if now == nil {
@@ -69,6 +70,9 @@ func (d *DemoQuotes) Quote(ctx context.Context, decisionPrice float64) (Quote, e
 	book, err := d.reader.BookTicker(ctx, d.symbol)
 	if err != nil {
 		return Quote{}, fmt.Errorf("%w: the Demo book could not be read: %v", ErrInvalidQuote, err)
+	}
+	if book.Symbol != d.symbol {
+		return Quote{}, ErrInvalidQuote
 	}
 	bid, err := ParseDec(strings.TrimSpace(book.BidPrice))
 	if err != nil {
@@ -89,6 +93,9 @@ func (d *DemoQuotes) Quote(ctx context.Context, decisionPrice float64) (Quote, e
 	}
 	filters, err := filterSetFrom(raw, at)
 	if err != nil {
+		return Quote{}, err
+	}
+	if err = filters.Validate(d.symbol, at, 0); err != nil {
 		return Quote{}, err
 	}
 	d.lastFilters = filters
@@ -137,7 +144,9 @@ func filterSetFrom(raw demo.SymbolFilters, at time.Time) (FilterSet, error) {
 		}
 		return d, nil
 	}
-	out := FilterSet{Symbol: strings.ToUpper(raw.Symbol), AsOfUTC: at}
+	out := FilterSet{Symbol: strings.ToUpper(raw.Symbol), AsOfUTC: at,
+		ContractType: strings.ToUpper(strings.TrimSpace(raw.ContractType)),
+		Host:         raw.Host, FetchedAtUTC: raw.FetchedAtUTC, PayloadSHA256: raw.PayloadSHA256}
 	var err error
 	if out.TickSize, err = parse("tickSize", raw.TickSize); err != nil {
 		return FilterSet{}, err

@@ -547,6 +547,9 @@ type batchWriter func(ctx context.Context, tx pgx.Tx, seriesID int64) (ApplyResu
 //	                                     is rejected and rolled back
 func (s *Store) runBatch(ctx context.Context, b Batch, gaps []Gap, rateHeaders map[string]string, write batchWriter) (ApplyResult, error) {
 	var res ApplyResult
+	if err := RequireSymbolInScope(b.Series.Symbol); err != nil {
+		return res, err
+	}
 	if err := s.WritesAuthorized(ctx); err != nil {
 		return res, err
 	}
@@ -1711,42 +1714,62 @@ type SnapshotUnits struct {
 	TimeBasis    string
 }
 
-// DefaultUnits describes the USDⓈ-M BTCUSDT perpetual series units.
-func DefaultUnits() SnapshotUnits {
+// unitsOf resolves the base and quote unit names of the asset a ROW or REQUEST
+// names. Units are never taken from the active asset: a BTC row read back
+// through this reader reports BTC units, and an XAU row reports XAU units, so
+// stored history can never be relabelled by a later asset change. An
+// unrecognised symbol yields explicitly unknown units rather than a guess.
+func unitsOf(symbol string) (base, quote string) {
+	a, err := LookupAsset(symbol)
+	if err != nil {
+		return "unknown base unit (unrecognised symbol)", "unknown quote unit (unrecognised symbol)"
+	}
+	return a.BaseUnit, a.QuoteUnit
+}
+
+// DefaultUnits describes a trade series, with units taken from the identity of
+// the series being read.
+func DefaultUnits(id SeriesIdentity) SnapshotUnits {
+	base, quote := unitsOf(id.Symbol)
 	return SnapshotUnits{
-		Price:       "USDT per BTC",
-		BaseVolume:  "BTC",
-		QuoteVolume: "USDT",
+		Price:       quote + " per " + base,
+		BaseVolume:  base,
+		QuoteVolume: quote,
 		TimeBasis:   "UTC, open inclusive, close exclusive",
 	}
 }
 
-// MarkUnits describes a mark series. There is no volume unit because a mark
-// series has no volume at all.
-func MarkUnits() SnapshotUnits {
+// MarkUnits describes a mark series, with units taken from the identity of the
+// series being read. There is no volume unit because a mark series has no
+// volume at all.
+func MarkUnits(id SeriesIdentity) SnapshotUnits {
+	base, quote := unitsOf(id.Symbol)
 	return SnapshotUnits{
-		Price:     "USDT per BTC (mark price, not traded price)",
+		Price:     quote + " per " + base + " (mark price, not traded price)",
 		TimeBasis: "UTC, open inclusive, close exclusive",
 	}
 }
 
-// FundingUnits describes funding rows.
-func FundingUnits() SnapshotUnits {
+// FundingUnits describes funding rows for the symbol being read.
+func FundingUnits(symbol string) SnapshotUnits {
+	base, quote := unitsOf(symbol)
 	return SnapshotUnits{
-		Price:       "USDT per BTC (mark price at funding, when supplied)",
+		Price:       quote + " per " + base + " (mark price at funding, when supplied)",
 		FundingRate: "fraction per funding event (not annualized, not a percentage)",
 		TimeBasis:   "UTC instants of actual venue funding events; interval observed, never assumed",
 	}
 }
 
-// OpenInterestUnits describes open-interest rows for the given unit.
-func OpenInterestUnits(u OIUnit) SnapshotUnits {
+// OpenInterestUnits describes open-interest rows of the given unit for the
+// symbol being read.
+func OpenInterestUnits(symbol string, u OIUnit) SnapshotUnits {
+	base, quote := unitsOf(symbol)
 	unit := "unknown"
 	switch u {
 	case OIUnitBaseContracts:
-		unit = "BTC (base contracts)"
+		unit = base + " (base contracts)"
 	case OIUnitQuoteUSDT:
-		unit = "USDT (quote notional)"
+		unit = quote + " (quote notional)"
 	}
 	return SnapshotUnits{
 		OpenInterest: unit,
@@ -1778,7 +1801,7 @@ func (s *Store) readOnlyTx(ctx context.Context) (pgx.Tx, error) {
 
 // TradeCandlesAsOf returns finalized trade candles visible at asOf.
 func (s *Store) TradeCandlesAsOf(ctx context.Context, id SeriesIdentity, from, toExclusive, asOf time.Time) (Snapshot, error) {
-	out := Snapshot{Series: id, AsOf: asOf.UTC(), StalenessSeconds: -1, Units: DefaultUnits()}
+	out := Snapshot{Series: id, AsOf: asOf.UTC(), StalenessSeconds: -1, Units: DefaultUnits(id)}
 	if err := id.Validate(); err != nil {
 		return out, err
 	}
@@ -1879,7 +1902,7 @@ ORDER BY c.open_time_utc, c.revision DESC`,
 
 // MarkCandlesAsOf returns finalized mark candles visible at asOf.
 func (s *Store) MarkCandlesAsOf(ctx context.Context, id SeriesIdentity, from, toExclusive, asOf time.Time) (MarkSnapshot, error) {
-	out := MarkSnapshot{Series: id, AsOf: asOf.UTC(), StalenessSeconds: -1, Units: MarkUnits()}
+	out := MarkSnapshot{Series: id, AsOf: asOf.UTC(), StalenessSeconds: -1, Units: MarkUnits(id)}
 	if err := id.Validate(); err != nil {
 		return out, err
 	}
@@ -1970,8 +1993,10 @@ ORDER BY c.open_time_utc, c.revision DESC`,
 
 // FundingEventsAsOf returns settled funding events visible at asOf.
 func (s *Store) FundingEventsAsOf(ctx context.Context, symbol string, from, toExclusive, asOf time.Time) (FundingSnapshot, error) {
-	out := FundingSnapshot{Symbol: symbol, AsOf: asOf.UTC(), StalenessSeconds: -1, Units: FundingUnits()}
-	if err := RequireSymbolInScope(symbol); err != nil {
+	out := FundingSnapshot{Symbol: symbol, AsOf: asOf.UTC(), StalenessSeconds: -1, Units: FundingUnits(symbol)}
+	// A READ may name the active asset or a historical read-only asset; only
+	// collection and writing are active-only.
+	if _, err := LookupAsset(symbol); err != nil {
 		return out, err
 	}
 	tx, err := s.readOnlyTx(ctx)
@@ -2077,8 +2102,8 @@ func sortInt64(v []int64) {
 // OpenInterestAsOf returns venue open-interest observations visible at asOf.
 func (s *Store) OpenInterestAsOf(ctx context.Context, symbol, period string, unit OIUnit, from, toExclusive, asOf time.Time) (OpenInterestSnapshot, error) {
 	out := OpenInterestSnapshot{Symbol: symbol, Period: period, Unit: unit,
-		AsOf: asOf.UTC(), StalenessSeconds: -1, Units: OpenInterestUnits(unit)}
-	if err := RequireSymbolInScope(symbol); err != nil {
+		AsOf: asOf.UTC(), StalenessSeconds: -1, Units: OpenInterestUnits(symbol, unit)}
+	if _, err := LookupAsset(symbol); err != nil {
 		return out, err
 	}
 	if unit != OIUnitBaseContracts && unit != OIUnitQuoteUSDT {
@@ -2169,8 +2194,8 @@ ORDER BY observed_event_at_utc, revision DESC`,
 // OpenInterestAggregatesAsOf returns locally derived aggregates visible at asOf.
 func (s *Store) OpenInterestAggregatesAsOf(ctx context.Context, symbol, timeframe string, unit OIUnit, from, toExclusive, asOf time.Time) (OpenInterestAggregateSnapshot, error) {
 	out := OpenInterestAggregateSnapshot{Symbol: symbol, Timeframe: timeframe, Unit: unit,
-		AsOf: asOf.UTC(), StalenessSeconds: -1, Units: OpenInterestUnits(unit)}
-	if err := RequireSymbolInScope(symbol); err != nil {
+		AsOf: asOf.UTC(), StalenessSeconds: -1, Units: OpenInterestUnits(symbol, unit)}
+	if _, err := LookupAsset(symbol); err != nil {
 		return out, err
 	}
 	if _, err := ParseTimeframe(timeframe); err != nil {

@@ -2,6 +2,7 @@ package mvp
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"qtrs/internal/market"
 )
 
 // THE DURABLE REPOSITORY (DMVP-02).
@@ -65,12 +68,22 @@ var (
 var demoTables = []string{
 	"demo_sessions", "demo_entry_intents", "demo_order_events", "demo_reconciliations",
 	"demo_decisions", "demo_accounting_days", "demo_audit_events", "demo_snapshots",
-	"demo_ai_calls", "demo_fills", "demo_income_events", "demo_control_commands",
+	"demo_ai_calls", "demo_fills", "demo_income_events", "demo_control_commands", "demo_position_episodes",
 }
 
 // PGStore is the pgx-backed Store.
 type PGStore struct {
 	db PGConn
+	// fixture marks a store whose writes cannot be durable on their own: the
+	// connection is a caller-owned transaction (pgx.Tx) or a connection type
+	// that cannot open its own transaction. r2 reported such a store DURABLE,
+	// and the engine sent an order while its intent existed only inside an
+	// uncommitted outer transaction (R2-B).
+	fixture bool
+	// AllowFixtureSends is the explicit, test-only permission for a fixture
+	// store to back an engine that sends to a SIMULATED venue. It is set only
+	// by NewRollbackFixtureStore and never by production composition.
+	AllowFixtureSends bool
 	// PolicyVersion is recorded with each session.
 	PolicyVersion string
 	// Writes counts statements that actually committed, so a report can state a
@@ -84,12 +97,37 @@ func NewPGStore(db PGConn, policyVersion string) (*PGStore, error) {
 	if db == nil {
 		return nil, ErrRepositoryTarget
 	}
-	return &PGStore{db: db, PolicyVersion: policyVersion}, nil
+	s := &PGStore{db: db, PolicyVersion: policyVersion}
+	if _, tx := db.(pgx.Tx); tx {
+		s.fixture = true
+	} else if _, ok := db.(txBeginner); !ok {
+		s.fixture = true
+	}
+	return s, nil
 }
 
-// Durable reports true: every write is a committed statement against a real
-// target, and a failure is returned rather than hidden.
-func (s *PGStore) Durable() bool { return true }
+// NewRollbackFixtureStore builds a store over a caller-owned transaction that
+// the caller will ROLL BACK. It is non-durable by construction and says so; it
+// only additionally permits an engine over a simulated venue to proceed, so a
+// rolled-back fixture can exercise the recording path end to end.
+func NewRollbackFixtureStore(tx pgx.Tx, policyVersion string) (*PGStore, error) {
+	if tx == nil {
+		return nil, ErrRepositoryTarget
+	}
+	s := &PGStore{db: tx, PolicyVersion: policyVersion, fixture: true, AllowFixtureSends: true}
+	return s, nil
+}
+
+// txBeginner is what lets the store open and COMMIT its own transaction.
+// *pgxpool.Pool and *pgx.Conn satisfy it.
+type txBeginner interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+// Durable reports whether a write that returned nil is COMMITTED. It is false
+// for a store inside a caller-owned transaction, whatever that transaction
+// later does.
+func (s *PGStore) Durable() bool { return !s.fixture }
 
 // VerifySchema proves every demo_* table this repository writes exists, and
 // names the ones that do not. It is a READ, and it creates nothing.
@@ -212,11 +250,16 @@ func (s *PGStore) OpenSession(ctx context.Context, sessionID string, startedUTC 
 		return fmt.Errorf("%w: a session must record the policy version it ran under",
 			ErrRecorderUnavailable)
 	}
+	// The session records the ASSET it is bound to. Recovery compares that
+	// recorded identity against the active asset and refuses to resume a
+	// session recorded against another one, rather than inferring the identity
+	// from whatever is configured at restart.
 	return s.exec(ctx, `
-		INSERT INTO demo_sessions (session_id, policy_version, started_at_utc, control_state)
-		VALUES ($1, $2, $3, 'STARTED')
+		INSERT INTO demo_sessions (session_id, policy_version, started_at_utc, control_state,
+		                           symbol, contract_type)
+		VALUES ($1, $2, $3, 'STARTED', $4, $5)
  ON CONFLICT (session_id) DO NOTHING`,
-		sessionID, version, utc(startedUTC))
+		sessionID, version, utc(startedUTC), market.ActiveSymbol(), string(market.ActiveContractType()))
 }
 
 // CloseSession records the end of a session, including whether it ended flat.
@@ -264,15 +307,62 @@ func (s *PGStore) CommitIntent(ctx context.Context, in Intent) error {
 	if created.IsZero() {
 		created = time.Now().UTC()
 	}
-	return s.exec(ctx, `
+	args := []any{in.IntentID, in.SessionID, in.ClientOrderID, strings.ToUpper(in.Symbol), string(in.Side),
+		qty, ref, stop, tp, nullText(in.DecisionNote), utc(created)}
+	// A single statement owns both identities, including on the rollback path.
+	statement := "WITH entry AS (" + insertIntentSQL + ` RETURNING intent_id,session_id,client_order_id,symbol,created_at_utc)
+ INSERT INTO demo_position_episodes(episode_id,session_id,symbol,contract_type,intent_id,client_order_id,opened_at_utc)
+ SELECT 'episode-'||intent_id,session_id,symbol,$12,intent_id,client_order_id,created_at_utc FROM entry`
+	args = append(args, string(market.ActiveContractType()))
+	if s.fixture {
+		return s.exec(ctx, statement, args...)
+	}
+	return s.commitOwn(ctx, statement, args...)
+}
+
+// commitOwn runs ONE statement in the store's OWN transaction and returns only
+// after COMMIT answered. The raw commit error is returned unwrapped, so
+// ClassifyCommit sees the transport or SQLSTATE that decides the verdict.
+func (s *PGStore) commitOwn(ctx context.Context, sql string, args ...any) error {
+	b, ok := s.db.(txBeginner)
+	if !ok {
+		return fmt.Errorf("%w: the connection cannot open its own transaction", ErrRecorderUnavailable)
+	}
+	if c, isConn := unwrapConn(s.db).(*pgx.Conn); isConn && c.PgConn().TxStatus() != 'I' {
+		// A single connection already inside someone else's transaction: a
+		// "commit" here would be a savepoint, not durability.
+		return &pgconn.PgError{Code: "25001", Message: "the recording connection is already inside a transaction"}
+	}
+	// The intent transaction has its own client deadline as a whole (R2-A).
+	ctx, cancel := context.WithTimeout(ctx, DefaultSQLOperationTimeout)
+	defer cancel()
+	tx, err := b.Begin(ctx)
+	if err != nil {
+		// Nothing was written: BEGIN itself failed.
+		return &pgconn.PgError{Code: "25000", Message: "the intent transaction could not begin: " + err.Error()}
+	}
+	tag, err := tx.Exec(ctx, sql, args...)
+	if err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) {
+			return pgErr
+		}
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	s.Writes += int(tag.RowsAffected())
+	return nil
+}
+
+const insertIntentSQL = `
 		INSERT INTO demo_entry_intents
 			(intent_id, session_id, client_order_id, symbol, side, base_quantity, reference_price,
 			 stop_price, take_profit_price, decision_note, created_at_utc)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		`,
-		in.IntentID, in.SessionID, in.ClientOrderID, strings.ToUpper(in.Symbol), string(in.Side),
-		qty, ref, stop, tp, nullText(in.DecisionNote), utc(created))
-}
+		`
 
 // exactOrFloat prefers the exact decimal and falls back to the float mirror.
 func exactOrFloat(exact Dec, mirror float64, name string) (string, error) {
@@ -338,6 +428,157 @@ func (s *PGStore) RecordUnknownAcknowledgement(ctx context.Context, clientOrderI
 	return s.recordOrderEvent(ctx, "", clientOrderID, "ENTRY_ACK_UNKNOWN", "", nil, nil, atUTC)
 }
 
+// EntryTrail is the recorded history of ONE entry identity, as the production
+// recovery guard sees it. It is read before and after a settlement, so a
+// settlement can be shown to have changed exactly what it claims to change and
+// to have removed nothing (EXT-R4-02).
+type EntryTrail struct {
+	// IntentCommitted reports that the entry intent row exists.
+	IntentCommitted bool
+	// Unresolved reports that the production recovery guard would still return
+	// this intent as an intent a restart must settle.
+	Unresolved bool
+	// Kinds is every recorded order-event kind of this identity, in order,
+	// including the UNKNOWN and fault history, which a settlement must retain.
+	Kinds []string
+	// Statuses is the matching status text of each kind.
+	Statuses []string
+}
+
+// EntryTrail reads the recorded history of one entry identity. It writes
+// nothing.
+func (s *PGStore) EntryTrail(ctx context.Context, clientOrderID string) (EntryTrail, error) {
+	var out EntryTrail
+	if strings.TrimSpace(clientOrderID) == "" {
+		return out, fmt.Errorf("%w: an entry trail needs the stable client order id",
+			ErrRecorderUnavailable)
+	}
+	if err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM demo_entry_intents WHERE client_order_id = $1),
+		       EXISTS (SELECT 1 FROM demo_entry_intents i
+		                WHERE i.client_order_id = $1
+		                  AND NOT EXISTS (SELECT 1 FROM demo_order_events e
+		                                   WHERE e.client_order_id = i.client_order_id
+		                                     AND e.kind IN ('ENTRY_ACK', 'PROTECTION_ACK', 'EXIT_ACK')))`,
+		clientOrderID).Scan(&out.IntentCommitted, &out.Unresolved); err != nil {
+		return out, translateReadError(err)
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT kind, COALESCE(status, '') FROM demo_order_events
+		 WHERE client_order_id = $1 ORDER BY event_id`, clientOrderID)
+	if err != nil {
+		return out, translateReadError(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, status string
+		if err := rows.Scan(&kind, &status); err != nil {
+			return out, err
+		}
+		out.Kinds = append(out.Kinds, kind)
+		out.Statuses = append(out.Statuses, status)
+	}
+	return out, rows.Err()
+}
+
+// AbsentEntryEvidence is the identity-specific proof that ONE entry never
+// reached the venue: the venue's own stable client-order-id lookup says no such
+// order exists, a COMPLETE reconciliation proves the account flat with no order
+// of this identity anywhere, and the package book holds no wire attempt for it.
+// Nothing here is assumed: every field is filled from a real read, and a
+// settlement is refused unless all of them hold (EXT-R4-02).
+type AbsentEntryEvidence struct {
+	IntentID      string
+	ClientOrderID string
+	// LookupSupported and LookupFound come from the venue's own history lookup
+	// for EXACTLY this client order id.
+	LookupSupported bool
+	LookupFound     bool
+	// FlatProven and PositionBaseQty come from a complete reconciliation.
+	FlatProven      bool
+	PositionBaseQty float64
+	// OpenOrdersForID is how many open or orphan orders carry this identity.
+	OpenOrdersForID int
+	// WireAttempts is how many outbound order attempts the package book
+	// recorded for this identity. A settlement requires zero.
+	WireAttempts int
+	// BookProvenNoSend is the store-only route (EXT-R4-02/N2c): there is no
+	// venue leg in scope at all, and the persistent package book - which is
+	// written and fsynced BEFORE every outbound attempt - holds no attempt of
+	// any kind for this identity. It is set only when the book was really
+	// readable, and it NEVER substitutes for a venue read in a case where an
+	// order could have gone out: it says that no wire path was ever entered.
+	BookProvenNoSend bool
+	// Source names what produced the evidence, and AtUTC when it was read.
+	Source string
+	AtUTC  time.Time
+}
+
+// fingerprint is the short, stable digest of the evidence, recorded with the
+// settlement so the row can be traced back to the reads that justified it.
+func (ev AbsentEntryEvidence) fingerprint() string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%v|%v|%v|%.8f|%d|%d|%v|%s|%s", ev.IntentID,
+		ev.ClientOrderID, ev.LookupSupported, ev.LookupFound, ev.FlatProven, ev.PositionBaseQty,
+		ev.OpenOrdersForID, ev.WireAttempts, ev.BookProvenNoSend, ev.Source,
+		ev.AtUTC.UTC().Format(time.RFC3339Nano))))
+	return fmt.Sprintf("%x", sum[:8])
+}
+
+// valid reports whether the evidence actually proves absence.
+//
+// Zero wire attempts, a named source and a real read time are required on every
+// route. On top of that exactly one of two proofs must hold: the venue's own
+// lookup of this identity reports no such order and a complete reconciliation
+// proves the account flat with no order of this identity, OR the case has no
+// venue leg at all and the persistent book proves no attempt was ever made.
+func (ev AbsentEntryEvidence) valid() bool {
+	base := strings.TrimSpace(ev.IntentID) != "" && strings.TrimSpace(ev.ClientOrderID) != "" &&
+		ev.WireAttempts == 0 && !ev.AtUTC.IsZero() && strings.TrimSpace(ev.Source) != ""
+	venueProven := ev.LookupSupported && !ev.LookupFound && ev.FlatProven &&
+		ev.PositionBaseQty == 0 && ev.OpenOrdersForID == 0
+	return base && (venueProven || ev.BookProvenNoSend)
+}
+
+// SettleAbsentEntry settles ONE unresolved entry through the ORDINARY recorded
+// path, in the production vocabulary already used for a known-absent entry: an
+// appended ENTRY_ACK row whose status says RESOLVED_ABSENT_NO_WIRE and carries
+// the evidence fingerprint.
+//
+// It appends. It never updates or deletes a row, never touches another
+// identity, and never resends anything: the UNKNOWN acknowledgement and any
+// fault history of this identity stay exactly where they are, which is what
+// lets a reviewer see that the intent was settled rather than erased
+// (EXT-R4-02). A settlement is refused unless the evidence proves absence, the
+// intent of exactly this client order id is committed, it is still unresolved,
+// and no settlement of it exists yet.
+func (s *PGStore) SettleAbsentEntry(ctx context.Context, ev AbsentEntryEvidence) error {
+	if !ev.valid() {
+		return fmt.Errorf("%w: the absence of %s is not proven, so it is not settled",
+			ErrUnknownAck, ev.ClientOrderID)
+	}
+	var committed bool
+	if err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM demo_entry_intents
+		                WHERE intent_id = $1 AND client_order_id = $2)`,
+		ev.IntentID, ev.ClientOrderID).Scan(&committed); err != nil {
+		return translateReadError(err)
+	}
+	if !committed {
+		return fmt.Errorf("%w: no committed intent carries the identity %s/%s", ErrUnknownAck,
+			ev.IntentID, ev.ClientOrderID)
+	}
+	trail, err := s.EntryTrail(ctx, ev.ClientOrderID)
+	if err != nil {
+		return err
+	}
+	if !trail.Unresolved {
+		return fmt.Errorf("%w: the identity %s is not unresolved, so there is nothing to settle",
+			ErrUnknownAck, ev.ClientOrderID)
+	}
+	return s.recordOrderEvent(ctx, ev.IntentID, ev.ClientOrderID, "ENTRY_ACK",
+		"RESOLVED_ABSENT_NO_WIRE|"+ev.fingerprint(), nil, nil, ev.AtUTC)
+}
+
 func (s *PGStore) recordOrderEvent(ctx context.Context, intentID, clientOrderID, kind, status string,
 	filled, avg any, atUTC time.Time) error {
 	if strings.TrimSpace(clientOrderID) == "" {
@@ -375,6 +616,252 @@ func (s *PGStore) RecordFill(ctx context.Context, sessionID string, f VenueFill)
 		strings.ToUpper(f.Symbol), strings.ToUpper(f.Side), price, qty,
 		mustDecStr(f.RealizedQuote), mustDecStr(f.Commission), f.CommissionAsset, f.IsMaker,
 		utc(f.AtUTC))
+}
+
+// --- Position episodes (XAU Group F) ---------------------------------------
+//
+// THE HOLDING CLOCK BELONGS TO AN EPISODE, NOT TO A SESSION.
+//
+// The holding deadline runs from the first PROVEN fill of the current
+// run-owned position episode. A session-wide MIN(filled_at_utc) would anchor a
+// new position on a fill belonging to a position that is already closed, which
+// is why the anchor is written and read per episode, bound to a provable
+// intent, client order id, session and symbol.
+//
+// The settlement count is separate evidence, never derived from a fill
+// timestamp and never from the latest funding rate. The absence of a funding
+// income row is NOT proof that no settlement occurred, so an episode whose
+// evidence cannot be restored is restored as UNKNOWN, which refuses every new
+// entry while protection and reconciliation keep running.
+
+// OpenEpisode records a NEW position episode, before any fill is proven.
+func (s *PGStore) OpenEpisode(ctx context.Context, ep EpisodeRecord) error {
+	if strings.TrimSpace(ep.EpisodeID) == "" || strings.TrimSpace(ep.SessionID) == "" {
+		return fmt.Errorf("%w: an episode needs its own id and the session it belongs to",
+			ErrRecorderUnavailable)
+	}
+	if ep.IntentID == "" || ep.ClientOrderID == "" {
+		return ErrConfigInvalid
+	}
+	if ep.OpenedUTC.IsZero() {
+		return fmt.Errorf("%w: an episode needs an open time", ErrRecorderUnavailable)
+	}
+	var venueOrder any
+	if ep.VenueOrderID != 0 {
+		venueOrder = ep.VenueOrderID
+	}
+	return s.exec(ctx, `
+		INSERT INTO demo_position_episodes
+			(episode_id, session_id, symbol, contract_type, intent_id, client_order_id,
+			 venue_order_id, opened_at_utc, settlements_evidenced, settlement_evidence_known)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, FALSE)`,
+		ep.EpisodeID, ep.SessionID, market.ActiveSymbol(), string(market.ActiveContractType()),
+		nullText(ep.IntentID), nullText(ep.ClientOrderID), venueOrder, utc(ep.OpenedUTC))
+}
+
+// AnchorEpisodeFromFills anchors the episode on the EARLIEST recorded fill row
+// that belongs to it, so the holding clock starts from PROVEN exposure and from
+// the row's own identity rather than from any local timestamp.
+//
+// Identity: the fills of the episode's own venue order when that id is known,
+// otherwise an exact client identity or recorded entry acknowledgement. The write is
+// still conditional on the anchor being unset, so a later fill — a partial top
+// up, or a protective fill — never moves the clock forward.
+//
+// No recorded fill yet is NOT an error: it reports anchored=false, and the
+// episode stays unanchored until the venue proves a fill.
+func (s *PGStore) AnchorEpisodeFromFills(ctx context.Context, episodeID, sessionID string,
+	venueOrderID int64, openedUTC time.Time) (time.Time, bool, error) {
+	if strings.TrimSpace(episodeID) == "" || strings.TrimSpace(sessionID) == "" {
+		return time.Time{}, false, fmt.Errorf(
+			"%w: anchoring an episode needs its id and its session", ErrRecorderUnavailable)
+	}
+	var order any
+	if venueOrderID != 0 {
+		order = venueOrderID
+	}
+	var opened any
+	if !openedUTC.IsZero() {
+		opened = utc(openedUTC)
+	}
+	var at time.Time
+	err := s.db.QueryRow(ctx, `
+		UPDATE demo_position_episodes AS e
+		   SET first_proven_fill_utc = f.filled_at_utc, venue_trade_id = f.venue_trade_id, venue_order_id=f.venue_order_id
+		  FROM (SELECT d.venue_trade_id, d.filled_at_utc,d.venue_order_id
+ FROM demo_fills d JOIN demo_position_episodes p ON p.episode_id=$1 AND p.session_id=d.session_id AND p.symbol=d.symbol
+ JOIN demo_entry_intents i ON i.intent_id=p.intent_id AND i.session_id=p.session_id AND i.symbol=p.symbol AND i.client_order_id=p.client_order_id
+ AND (p.venue_order_id IS NULL OR p.venue_order_id=d.venue_order_id)
+ AND (d.client_order_id IS NULL OR d.client_order_id=i.client_order_id)
+ AND NOT EXISTS(SELECT 1 FROM demo_order_events ack WHERE ack.kind='ENTRY_ACK' AND ack.client_order_id=i.client_order_id AND ack.venue_order_id IS NOT NULL AND ack.venue_order_id<>d.venue_order_id)
+ AND (d.client_order_id=i.client_order_id OR p.venue_order_id=d.venue_order_id OR $4::BIGINT=d.venue_order_id OR EXISTS
+ (SELECT 1 FROM demo_order_events a WHERE a.client_order_id=i.client_order_id AND a.kind='ENTRY_ACK' AND a.venue_order_id=d.venue_order_id))
+		         WHERE d.session_id = $2 AND d.symbol = $3 AND p.closed_at_utc IS NULL AND d.filled_at_utc>=p.opened_at_utc
+		           AND ($4::BIGINT IS NULL OR d.venue_order_id = $4::BIGINT)
+		           AND ($5::TIMESTAMPTZ IS NULL OR filled_at_utc >= $5::TIMESTAMPTZ)
+		         ORDER BY d.filled_at_utc, d.venue_trade_id
+		         LIMIT 1) AS f
+		 WHERE e.episode_id = $1
+		   AND e.first_proven_fill_utc IS NULL
+		RETURNING e.first_proven_fill_utc`,
+		episodeID, sessionID, market.ActiveSymbol(), order, opened).Scan(&at)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return time.Time{}, false, nil
+	case err != nil:
+		return time.Time{}, false, translatePGError(err)
+	}
+	return at.UTC(), true, nil
+}
+
+// RecordEpisodeSettlements records the EVIDENCED settlement count and the
+// schedule that count was made against.
+//
+// known=false records UNKNOWN explicitly. That is a different fact from zero
+// settlements, and it is the fact that refuses new entries.
+func (s *PGStore) RecordEpisodeSettlements(ctx context.Context, episodeID string, count int,
+	known bool, schedule []time.Time, readAtUTC time.Time) error {
+	if strings.TrimSpace(episodeID) == "" {
+		return fmt.Errorf("%w: settlement evidence needs the episode id", ErrRecorderUnavailable)
+	}
+	if count < 0 {
+		return fmt.Errorf("%w: a negative settlement count is not evidence", ErrRecorderUnavailable)
+	}
+	var sched any
+	if len(schedule) > 0 {
+		parts := make([]string, 0, len(schedule))
+		for _, t := range schedule {
+			parts = append(parts, t.UTC().Format(time.RFC3339))
+		}
+		sched = strings.Join(parts, ",")
+	}
+	var readAt any
+	if !readAtUTC.IsZero() {
+		readAt = utc(readAtUTC)
+	}
+	return s.exec(ctx, `
+		UPDATE demo_position_episodes
+		   SET settlements_evidenced = $2, settlement_evidence_known = $3,
+		       settlement_schedule = $4, schedule_read_at_utc = $5
+		 WHERE episode_id = $1`,
+		episodeID, count, known, sched, readAt)
+}
+
+// CloseEpisode records that an episode is over. It does not delete it: the
+// closed episode's anchor must stay readable, and must never anchor the next.
+func (s *PGStore) CloseEpisode(ctx context.Context, episodeID string, closedUTC time.Time,
+	reason string) error {
+	if strings.TrimSpace(episodeID) == "" {
+		return fmt.Errorf("%w: closing an episode needs its id", ErrRecorderUnavailable)
+	}
+	return s.exec(ctx, `
+		UPDATE demo_position_episodes
+		   SET closed_at_utc = $2, close_reason = $3
+		 WHERE episode_id = $1
+		   AND closed_at_utc IS NULL`,
+		episodeID, utc(closedUTC), nullText(reason))
+}
+
+// EpisodeRecord is one position episode as it is written.
+type EpisodeRecord struct {
+	EpisodeID     string
+	SessionID     string
+	IntentID      string
+	ClientOrderID string
+	VenueOrderID  int64
+	OpenedUTC     time.Time
+}
+
+// OpenEpisodeState is the OPEN episode as recovery reads it back.
+type OpenEpisodeState struct {
+	EpisodeID               string
+	SessionID               string
+	Symbol                  string
+	ContractType            string
+	IntentID                string
+	ClientOrderID           string
+	OpenedUTC               time.Time
+	FirstProvenFillUTC      time.Time
+	SettlementsEvidenced    int
+	SettlementEvidenceKnown bool
+	ScheduleUTC             []time.Time
+	ScheduleReadAtUTC       time.Time
+}
+
+// openEpisode reads the single open episode, if there is one. It writes
+// nothing. More than one open episode is a contradiction of the one-position
+// scope and is reported rather than resolved by picking one.
+func (s *PGStore) openEpisode(ctx context.Context) (*OpenEpisodeState, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT episode_id, session_id, symbol, contract_type, COALESCE(intent_id, ''),
+		       COALESCE(client_order_id, ''), opened_at_utc, first_proven_fill_utc,
+		       settlements_evidenced, settlement_evidence_known, settlement_schedule,
+		       schedule_read_at_utc
+		  FROM demo_position_episodes p
+   WHERE closed_at_utc IS NULL AND symbol=$1 AND contract_type=$2
+     AND EXISTS (SELECT 1 FROM demo_entry_intents i
+       WHERE i.intent_id=p.intent_id AND i.client_order_id=p.client_order_id
+         AND i.session_id=p.session_id AND i.symbol=p.symbol)
+   ORDER BY opened_at_utc DESC`, market.ActiveSymbol(), string(market.ActiveContractType()))
+	if err != nil {
+		return nil, translateReadError(err)
+	}
+	defer rows.Close()
+	var found []*OpenEpisodeState
+	for rows.Next() {
+		var ep OpenEpisodeState
+		var fill, readAt *time.Time
+		var sched *string
+		if err := rows.Scan(&ep.EpisodeID, &ep.SessionID, &ep.Symbol, &ep.ContractType, &ep.IntentID,
+			&ep.ClientOrderID, &ep.OpenedUTC, &fill, &ep.SettlementsEvidenced,
+			&ep.SettlementEvidenceKnown, &sched, &readAt); err != nil {
+			return nil, err
+		}
+		ep.OpenedUTC = ep.OpenedUTC.UTC()
+		if fill != nil {
+			ep.FirstProvenFillUTC = fill.UTC()
+		}
+		if readAt != nil {
+			ep.ScheduleReadAtUTC = readAt.UTC()
+		}
+		if sched != nil && strings.TrimSpace(*sched) != "" {
+			for _, part := range strings.Split(*sched, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				t, perr := time.Parse(time.RFC3339, part)
+				if perr != nil {
+					// A schedule that cannot be parsed is NOT silently
+					// dropped: the evidence is unusable, so it is unknown.
+					ep.SettlementEvidenceKnown = false
+					ep.ScheduleUTC = nil
+					break
+				}
+				ep.ScheduleUTC = append(ep.ScheduleUTC, t.UTC())
+			}
+		}
+		if ep.Symbol != market.ActiveSymbol() || ep.ContractType != string(market.ActiveContractType()) || ep.ClientOrderID == "" || ep.IntentID == "" {
+			return nil, errors.New("episode identity mismatch")
+		}
+		if len(ep.ScheduleUTC) == 0 || ep.ScheduleReadAtUTC.IsZero() {
+			ep.SettlementEvidenceKnown = false
+		}
+		found = append(found, &ep)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	switch len(found) {
+	case 0:
+		return nil, nil
+	case 1:
+		return found[0], nil
+	default:
+		return nil, fmt.Errorf(
+			"mvp: %d position episodes are recorded open at once, which contradicts the single-position "+
+				"scope; the holding anchor is treated as UNKNOWN until this is reconciled", len(found))
+	}
 }
 
 // VenueFill is one fill as the exchange reported it.
@@ -674,6 +1161,9 @@ func (s *PGStore) RecordCommand(ctx context.Context, cmd Command, res CommandRes
 
 // RecoveryState is what a restart needs to know before it does anything.
 type RecoveryState struct {
+	identityErr    error
+	episodeIntent  Intent
+	missingEpisode bool
 	// OpenSessionID is the session that was never closed, if any.
 	OpenSessionID string
 	// OpenSessionStartedUTC is when it started.
@@ -683,10 +1173,62 @@ type RecoveryState struct {
 	UnresolvedIntents []UnresolvedIntent
 	// LastReconciliationUTC is when the exchange was last proven.
 	LastReconciliationUTC time.Time
+	// Latches are the terminal-outcome latches still LATCHED at the last write.
+	Latches []RecoveredLatch
+	// ProtectionIDs are the protective client ids already submitted for the
+	// most recent intent, so a restart never reuses one.
+	ProtectionIDs []string
+	// LatestIntentClientID is the entry client id of the most recent intent
+	// with recorded order events.
+	LatestIntentClientID string
+	// OpenSessionSymbol and OpenSessionContractType are the ASSET the open
+	// session was recorded against. They are compared with the active asset;
+	// a mismatch refuses to resume and takes no market action. They are never
+	// filled in from the current configuration.
+	OpenSessionSymbol       string
+	OpenSessionContractType string
+	// Episode is the holding anchor and settlement evidence of the open
+	// position episode, restored as its own state. An open episode whose
+	// anchor or settlement evidence could not be restored comes back with
+	// Known false, which refuses every new entry while protection and
+	// reconciliation continue.
+	Episode EpisodeAnchor
+	// EpisodeSettlementsEvidenced is the evidenced settlement count of that
+	// episode, and EpisodeSchedule is the schedule the count was made
+	// against, as it was read.
+	EpisodeSettlementsEvidenced int
+	EpisodeSettlementsKnown     bool
+	EpisodeSchedule             []time.Time
+	// EpisodeSessionID and EpisodeOpenedUTC identify the episode's own fill
+	// rows, so a restart can still anchor an episode that was opened before
+	// the process died and filled while it was down.
+	EpisodeClient    string
+	EpisodeSessionID string
+	EpisodeOpenedUTC time.Time
+	// EpisodeNote states, in words, why the episode state is what it is. It is
+	// reported rather than resolved silently.
+	EpisodeNote string
 }
+
+// RecoveredLatch is one persisted terminal-outcome latch.
+type RecoveredLatch struct {
+	Op          string
+	Fingerprint string
+	AtUTC       time.Time
+}
+
+// Recovered operation families. An UnresolvedIntent with an empty Operation is
+// an ENTRY (the r2 meaning, kept for compatibility).
+const (
+	OpEntry      = "ENTRY"
+	OpExit       = "EXIT"
+	OpProtection = "PROTECTION"
+	OpCancel     = "CANCEL"
+)
 
 // UnresolvedIntent is an intent whose order outcome is not known.
 type UnresolvedIntent struct {
+	Symbol        string
 	IntentID      string
 	ClientOrderID string
 	SessionID     string
@@ -699,6 +1241,19 @@ type UnresolvedIntent struct {
 	// UnknownAck is true when an UNKNOWN acknowledgement was recorded for it,
 	// as opposed to no acknowledgement at all.
 	UnknownAck bool
+	// Operation is the family of the unresolved order: ENTRY, EXIT,
+	// PROTECTION or CANCEL. r2 recovered entries only, so an UNKNOWN exit was
+	// forgotten at restart (R2-D). For a non-entry operation ClientOrderID is
+	// the operation's own client id and the intent fields describe its parent
+	// intent when one was recorded.
+	Operation string
+	// LatestAtUTC is when the operation's latest event was recorded.
+	LatestAtUTC time.Time
+}
+
+// RecordLatch persists one latch transition (R2-D).
+func (s *PGStore) RecordLatch(ctx context.Context, intentID, op, state string, atUTC time.Time) error {
+	return s.recordOrderEvent(ctx, intentID, op, "TERMINAL_LATCH", state, nil, nil, atUTC)
 }
 
 // Recover reads back the state a restart must resolve BEFORE it admits
@@ -706,12 +1261,22 @@ type UnresolvedIntent struct {
 func (s *PGStore) Recover(ctx context.Context) (RecoveryState, error) {
 	var out RecoveryState
 
+	var mismatched bool
+	if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM demo_sessions WHERE symbol IS DISTINCT FROM $1 OR contract_type IS DISTINCT FROM $2)
+ OR EXISTS(SELECT 1 FROM demo_entry_intents WHERE symbol IS DISTINCT FROM $1)
+ OR EXISTS(SELECT 1 FROM demo_position_episodes p LEFT JOIN demo_entry_intents i ON i.intent_id=p.intent_id
+ WHERE p.closed_at_utc IS NULL AND (i.intent_id IS NULL OR i.client_order_id IS DISTINCT FROM p.client_order_id OR i.session_id IS DISTINCT FROM p.session_id OR i.symbol IS DISTINCT FROM p.symbol OR p.contract_type IS DISTINCT FROM $2))`, market.ActiveSymbol(), string(market.ActiveContractType())).Scan(&mismatched); err != nil {
+		return out, translateReadError(err)
+	}
+	if mismatched {
+		out.identityErr = fmt.Errorf("%w: foreign or unidentified recording", ErrConfigInvalid)
+	}
 	err := s.db.QueryRow(ctx, `
-		SELECT session_id, started_at_utc
+  SELECT session_id, started_at_utc, symbol, contract_type
 		  FROM demo_sessions
-		 WHERE ended_at_utc IS NULL
-		 ORDER BY started_at_utc DESC
-		 LIMIT 1`).Scan(&out.OpenSessionID, &out.OpenSessionStartedUTC)
+		 WHERE ended_at_utc IS NULL AND symbol=$1 AND contract_type=$2
+   ORDER BY started_at_utc DESC LIMIT 1`, market.ActiveSymbol(), string(market.ActiveContractType())).Scan(&out.OpenSessionID, &out.OpenSessionStartedUTC, &out.OpenSessionSymbol,
+		&out.OpenSessionContractType)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return out, translateReadError(err)
 	}
@@ -720,7 +1285,7 @@ func (s *PGStore) Recover(ctx context.Context) (RecoveryState, error) {
 	// client order id. An explicit UNKNOWN acknowledgement counts as
 	// unresolved; a terminal one does not.
 	rows, qerr := s.db.Query(ctx, `
-		SELECT i.intent_id, i.client_order_id, i.session_id, i.side, i.base_quantity,
+		SELECT i.intent_id, i.client_order_id, i.session_id, i.symbol,i.side, i.base_quantity,
 		       i.stop_price, i.take_profit_price, i.reference_price, i.created_at_utc,
 		       EXISTS (SELECT 1 FROM demo_order_events e
 		                WHERE e.client_order_id = i.client_order_id
@@ -736,12 +1301,16 @@ func (s *PGStore) Recover(ctx context.Context) (RecoveryState, error) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var u UnresolvedIntent
+		u := UnresolvedIntent{Operation: OpEntry}
 		var side string
 		var qty, stop, tp, ref string
-		if err := rows.Scan(&u.IntentID, &u.ClientOrderID, &u.SessionID, &side, &qty, &stop, &tp,
+		if err := rows.Scan(&u.IntentID, &u.ClientOrderID, &u.SessionID, &u.Symbol, &side, &qty, &stop, &tp,
 			&ref, &u.CreatedUTC, &u.UnknownAck); err != nil {
 			return out, err
+		}
+		if u.Symbol != market.ActiveSymbol() || u.SessionID == "" || u.SessionID != out.OpenSessionID {
+			out.identityErr = fmt.Errorf("%w: unidentified recovery operation %s", ErrConfigInvalid, u.ClientOrderID)
+			continue
 		}
 		u.Side = Side(side)
 		// Values come back as the database's own exact decimal text and are
@@ -765,6 +1334,10 @@ func (s *PGStore) Recover(ctx context.Context) (RecoveryState, error) {
 		return out, err
 	}
 
+	if err := s.recoverOperations(ctx, &out); err != nil {
+		return out, err
+	}
+
 	var last *time.Time
 	if err := s.db.QueryRow(ctx,
 		`SELECT MAX(at_utc) FROM demo_reconciliations`).Scan(&last); err != nil {
@@ -773,7 +1346,217 @@ func (s *PGStore) Recover(ctx context.Context) (RecoveryState, error) {
 	if last != nil {
 		out.LastReconciliationUTC = last.UTC()
 	}
-	return out, nil
+
+	// The episode anchor and the settlement evidence are restored SEPARATELY
+	// and are never reconstructed from a fill timestamp. A read failure, a
+	// contradictory state or missing evidence all come back as UNKNOWN, which
+	// blocks new entries without abandoning anything already open.
+	ep, eerr := s.openEpisode(ctx)
+	if eerr != nil {
+		out.identityErr = fmt.Errorf("%w: unresolved episode identity: %v", ErrConfigInvalid, eerr)
+	}
+	if eerr == nil && ep == nil {
+		// Legacy snapshots: a durable intent remains evidence even after its ACK
+		// leaves the unresolved list. Never associate an arbitrary latest order.
+		candidates, err := s.db.Query(ctx, `SELECT i.intent_id,i.client_order_id,i.session_id,i.symbol,i.created_at_utc
+ FROM demo_entry_intents i
+ WHERE NOT EXISTS (SELECT 1 FROM demo_position_episodes p WHERE p.intent_id=i.intent_id)
+ AND NOT EXISTS(SELECT 1 FROM demo_order_events a WHERE a.client_order_id=i.client_order_id AND a.kind='ENTRY_ACK' AND a.status LIKE 'RESOLVED_ABSENT_NO_WIRE|%')
+ LIMIT 2`)
+		if err != nil {
+			return out, err
+		}
+		for candidates.Next() {
+			var c OpenEpisodeState
+			if err := candidates.Scan(&c.IntentID, &c.ClientOrderID, &c.SessionID, &c.Symbol, &c.OpenedUTC); err != nil {
+				candidates.Close()
+				return out, err
+			}
+			out.missingEpisode = true
+			if ep != nil || c.SessionID != out.OpenSessionID || c.Symbol != market.ActiveSymbol() {
+				candidates.Close()
+				return out, fmt.Errorf("%w: unresolved episode identity", ErrConfigInvalid)
+			}
+			c.EpisodeID = "episode-" + c.IntentID
+			ep = &c
+		}
+		candidates.Close()
+		if err := candidates.Err(); err != nil {
+			return out, err
+		}
+	}
+	if ep != nil && eerr == nil {
+		i := &out.episodeIntent
+		var qty, stop, take string
+		err := s.db.QueryRow(ctx, `SELECT i.intent_id,i.client_order_id,i.session_id,i.symbol,i.side,i.base_quantity::text,i.reference_price::float8,i.stop_price::text,i.take_profit_price::text,i.created_at_utc
+ FROM demo_entry_intents i WHERE i.intent_id=$1 AND i.session_id=$2 AND i.client_order_id=$3 AND i.symbol=$4`, ep.IntentID, ep.SessionID, ep.ClientOrderID, market.ActiveSymbol()).Scan(&i.IntentID, &i.ClientOrderID, &i.SessionID, &i.Symbol, &i.Side, &qty, &i.ReferencePx, &stop, &take, &i.CreatedUTC)
+		if err != nil {
+			return out, fmt.Errorf("%w: incomplete episode parent: %v", ErrConfigInvalid, err)
+		}
+		// The Demo order builder requires exact decimals, not just report mirrors.
+		for _, v := range []struct {
+			raw    string
+			exact  *Dec
+			mirror *float64
+		}{
+			{qty, &i.QtyExact, &i.BaseQty}, {stop, &i.StopExact, &i.StopPrice}, {take, &i.TakeProfitExact, &i.TakeProfit},
+		} {
+			d, e := ParseDec(trimNumeric(v.raw))
+			if e != nil || d.Sign() <= 0 {
+				return out, fmt.Errorf("%w: invalid recovered order terms", ErrConfigInvalid)
+			}
+			*v.exact = d
+			*v.mirror = d.Float()
+		}
+		if ep.FirstProvenFillUTC.IsZero() {
+			// A fill can already be durable while its anchor update is missing.
+			var earliest *time.Time
+			err = s.db.QueryRow(ctx, `SELECT min(f.filled_at_utc) FROM demo_fills f WHERE f.session_id=$1 AND f.symbol=$2 AND f.filled_at_utc >= $3
+ AND (f.client_order_id=$4 OR (f.client_order_id IS NULL AND EXISTS(SELECT 1 FROM demo_order_events a WHERE a.kind='ENTRY_ACK' AND a.client_order_id=$4 AND a.venue_order_id=f.venue_order_id)))
+ AND NOT EXISTS (SELECT 1 FROM demo_order_events a WHERE a.kind='ENTRY_ACK' AND a.client_order_id=$4 AND a.venue_order_id IS NOT NULL AND a.venue_order_id<>f.venue_order_id)
+ AND NOT EXISTS (SELECT 1 FROM demo_position_episodes p WHERE p.intent_id=$5 AND p.venue_order_id IS NOT NULL AND p.venue_order_id<>f.venue_order_id)`, i.SessionID, i.Symbol, ep.OpenedUTC, i.ClientOrderID, i.IntentID).Scan(&earliest)
+			if err != nil {
+				return out, err
+			}
+			if earliest != nil {
+				ep.FirstProvenFillUTC = earliest.UTC()
+			}
+		}
+	}
+	switch {
+	case eerr != nil:
+		out.Episode = EpisodeAnchor{Active: true, Known: false}
+		out.EpisodeNote = eerr.Error()
+	case ep == nil:
+		out.Episode = EpisodeAnchor{Active: false, Known: true}
+		out.EpisodeSettlementsKnown = true
+		out.EpisodeNote = "no position episode is recorded open"
+
+	default:
+		out.Episode = EpisodeAnchor{
+			Active:             true,
+			Known:              !ep.FirstProvenFillUTC.IsZero() && ep.SettlementEvidenceKnown,
+			EpisodeID:          ep.EpisodeID,
+			FirstProvenFillUTC: ep.FirstProvenFillUTC,
+			Symbol:             ep.Symbol,
+		}
+		out.EpisodeSettlementsEvidenced = ep.SettlementsEvidenced
+		out.EpisodeSettlementsKnown = ep.SettlementEvidenceKnown
+		out.EpisodeSchedule = ep.ScheduleUTC
+		out.EpisodeClient = ep.ClientOrderID
+		out.EpisodeSessionID = ep.SessionID
+		out.EpisodeOpenedUTC = ep.OpenedUTC
+		switch {
+		case ep.FirstProvenFillUTC.IsZero():
+			out.EpisodeNote = "episode " + ep.EpisodeID + " has no proven fill row, so its exposure is " +
+				"unproven: reconcile first and admit nothing new. The clock is not re-anchored."
+		case !ep.SettlementEvidenceKnown:
+			out.EpisodeNote = "episode " + ep.EpisodeID + " has no restorable settlement evidence, so the " +
+				"count is UNKNOWN: no new entry is admitted and the exposure keeps its protection."
+		default:
+			out.EpisodeNote = "episode " + ep.EpisodeID + " restored: anchor " +
+				ep.FirstProvenFillUTC.Format(time.RFC3339) + ", settlements evidenced " +
+				fmt.Sprint(ep.SettlementsEvidenced)
+		}
+	}
+	return out, out.identityErr
+}
+
+// recoverOperations reads the NON-ENTRY operations whose latest recorded event
+// is a submission or an UNKNOWN outcome, the active latches, and the protective
+// ids already used. It writes nothing.
+func (s *PGStore) recoverOperations(ctx context.Context, out *RecoveryState) error {
+	rows, err := s.db.Query(ctx, `
+		WITH latest AS (
+			SELECT DISTINCT ON (e.client_order_id, split_part(e.kind, '_', 1))
+			       e.client_order_id, split_part(e.kind, '_', 1) AS family, e.kind, e.intent_id, e.at_utc
+			  FROM demo_order_events e
+			 WHERE split_part(e.kind, '_', 1) IN ('EXIT', 'PROTECTION', 'CANCEL')
+			 ORDER BY e.client_order_id, split_part(e.kind, '_', 1), e.event_id DESC)
+		SELECT l.client_order_id, l.family, l.kind LIKE '%_UNKNOWN', l.at_utc,
+		       COALESCE(i.intent_id, ''), COALESCE(i.session_id, ''), COALESCE(i.symbol,''),COALESCE(i.side, ''),
+		       COALESCE(i.base_quantity::text, '0'), COALESCE(i.created_at_utc, l.at_utc)
+		  FROM latest l
+		  LEFT JOIN demo_entry_intents i ON i.intent_id = l.intent_id
+		 WHERE l.kind LIKE '%_SUBMITTED' OR l.kind LIKE '%_ACK_UNKNOWN'
+		 ORDER BY l.at_utc`)
+	if err != nil {
+		return translateReadError(err)
+	}
+	for rows.Next() {
+		var u UnresolvedIntent
+		var side, qty string
+		if err := rows.Scan(&u.ClientOrderID, &u.Operation, &u.UnknownAck, &u.LatestAtUTC, &u.IntentID,
+			&u.SessionID, &u.Symbol, &side, &qty, &u.CreatedUTC); err != nil {
+			rows.Close()
+			return err
+		}
+		if u.Symbol != market.ActiveSymbol() || u.SessionID == "" || u.SessionID != out.OpenSessionID {
+			out.identityErr = fmt.Errorf("%w: unidentified recovery operation %s", ErrConfigInvalid, u.ClientOrderID)
+			continue
+		}
+		u.Side = Side(side)
+		if d, perr := ParseDec(trimNumeric(qty)); perr == nil {
+			u.BaseQty = d.Float()
+		}
+		out.UnresolvedIntents = append(out.UnresolvedIntents, u)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	lrows, err := s.db.Query(ctx, `
+		SELECT DISTINCT ON (client_order_id) client_order_id, COALESCE(status, ''), at_utc
+		  FROM demo_order_events
+		 WHERE kind = 'TERMINAL_LATCH'
+		 ORDER BY client_order_id, event_id DESC`)
+	if err != nil {
+		return translateReadError(err)
+	}
+	for lrows.Next() {
+		var op, state string
+		var at time.Time
+		if err := lrows.Scan(&op, &state, &at); err != nil {
+			lrows.Close()
+			return err
+		}
+		if fp, ok := strings.CutPrefix(state, "LATCHED|"); ok {
+			out.Latches = append(out.Latches, RecoveredLatch{Op: op, Fingerprint: fp, AtUTC: at.UTC()})
+		}
+	}
+	lrows.Close()
+	if err := lrows.Err(); err != nil {
+		return err
+	}
+
+	var latestIntent, entryClient string
+	err = s.db.QueryRow(ctx, `
+		SELECT i.intent_id, i.client_order_id
+		  FROM demo_order_events e JOIN demo_entry_intents i ON i.intent_id = e.intent_id
+		 ORDER BY e.event_id DESC LIMIT 1`).Scan(&latestIntent, &entryClient)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return translateReadError(err)
+	}
+	out.LatestIntentClientID = entryClient
+	prows, err := s.db.Query(ctx, `
+		SELECT DISTINCT client_order_id FROM demo_order_events
+		 WHERE kind = 'PROTECTION_SUBMITTED' AND intent_id = $1`, latestIntent)
+	if err != nil {
+		return translateReadError(err)
+	}
+	defer prows.Close()
+	for prows.Next() {
+		var id string
+		if err := prows.Scan(&id); err != nil {
+			return err
+		}
+		out.ProtectionIDs = append(out.ProtectionIDs, id)
+	}
+	return prows.Err()
 }
 
 // trimNumeric drops the trailing zeros PostgreSQL NUMERIC text carries, so the

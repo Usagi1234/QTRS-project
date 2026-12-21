@@ -353,7 +353,7 @@ func TestSimpleCanonicalOIKeepsOneRowPerPeriodAndReportsDiscards(t *testing.T) {
 	mk := func(at time.Time) OpenInterestObservation {
 		v := MustParseDec("1000.5")
 		return OpenInterestObservation{
-			Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures, ContractType: AllowedContractType,
+			Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures, ContractType: ActiveContractType(),
 			Environment: EnvironmentProductionPublic, SourceKind: SourceRESTPublic,
 			Period: "5m", ObservedEventAt: at, OpenInterestBase: &v, Unit: OIUnitBaseContracts,
 			SourcePayloadSHA: "oi", Temporal: Temporal{SourceEventTime: at, ObservedAt: at.Add(time.Second),
@@ -399,7 +399,7 @@ func TestSimpleCanonicalCandlesSortDedupAndDropOutOfWindow(t *testing.T) {
 	mk := func(at time.Time) TradeCandle {
 		return TradeCandle{
 			Series: SeriesIdentity{Exchange: ExchangeBinance, MarketType: MarketTypeUSDMFutures,
-				Symbol: AllowedSymbol, ContractType: AllowedContractType, SeriesKind: SeriesKindTrade,
+				Symbol: ActiveSymbol(), ContractType: ActiveContractType(), SeriesKind: SeriesKindTrade,
 				Timeframe: "1m", Environment: EnvironmentProductionPublic, Provenance: ProvenanceNative},
 			OpenTime: at, CloseTimeExclusive: at.Add(time.Minute),
 			Open: MustParseDec("1.0"), High: MustParseDec("2.0"), Low: MustParseDec("0.5"),
@@ -467,7 +467,7 @@ func TestSimpleWriteBoundaryRefusesAnOutOfWindowRecord(t *testing.T) {
 		id: "simple-probe", series: id, stream: StreamOpenInterest, period: "5m",
 		fromOpen: w.Start, toClose: w.EndExclusive,
 		oi: []OpenInterestObservation{{
-			Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures, ContractType: AllowedContractType,
+			Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures, ContractType: ActiveContractType(),
 			Environment: EnvironmentProductionPublic, SourceKind: SourceRESTPublic,
 			Period: "5m", ObservedEventAt: at, OpenInterestBase: &v, Unit: OIUnitBaseContracts,
 			SourcePayloadSHA: "oi", Temporal: Temporal{SourceEventTime: at, ObservedAt: at.Add(time.Second),

@@ -52,7 +52,11 @@ const MaxRationaleRunes = 600
 // PromptVersion identifies the prompt contract this build asks under. It is
 // recorded with every decision so a stored answer can be traced to the exact
 // question that produced it.
-const PromptVersion = "demo-mvp-r2.1"
+// It is bumped whenever the question itself changes: r3.0 adds the labelled
+// instrument block (plane, instrument, price type, observed-at, index session
+// regime, holiday status and the absence of macro context), which changes what
+// a model is being asked about.
+const PromptVersion = "demo-mvp-r3.0"
 
 // Purposes a provider call can serve. The set is closed.
 const (
@@ -146,6 +150,13 @@ type Brief struct {
 	// state that was asked about.
 	Context AIRequest `json:"-"`
 
+	// Instrument labels what these figures actually are: which plane they come
+	// from, which contract this is, which price type each number is, when it
+	// was observed, which index session regime was in force, what is unverified
+	// about holidays and what context is absent. A symbol string alone invites
+	// a model to answer about spot gold instead of this perpetual.
+	Instrument BriefInstrument `json:"instrument"`
+
 	Symbol    string  `json:"symbol"`
 	Timeframe string  `json:"timeframe"`
 	AsOfUTC   string  `json:"as_of_utc"`
@@ -211,6 +222,7 @@ func BriefFor(cfg *Config, s Snapshot) Brief {
 		RejectedBars: s.RejectedBars, MissingWarmupBars: s.MissingBars,
 		StopDistanceBps: *cfg.Risk.StopDistanceBps, TakeProfitBps: *cfg.Risk.TakeProfitBps,
 		SchemaVersion: PromptVersion, ResponseContract: ResponseContract,
+		Instrument: InstrumentContextFor(s.Symbol, s.AsOfUTC),
 	}
 	attach := func(o MarketObservation, val **float64, age **int64) {
 		if !o.Present {

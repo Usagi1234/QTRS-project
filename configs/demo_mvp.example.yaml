@@ -1,12 +1,8 @@
 # QTRS Accelerated Demo MVP — EXAMPLE runtime policy (QTRS-DEMO-MVP-001).
 #
 # ============================== READ THIS FIRST ==============================
-# Every number in this file is a PLACEHOLDER chosen only so that the loader has
-# something syntactically complete to validate against. NONE of these values is
-# an Owner-approved trading parameter. The Owner has approved development of
-# the MVP; the Owner has NOT yet approved any numeric risk, budget or session
-# value, and this task is explicitly forbidden from inventing one.
-#
+# Configurable experimental defaults for offline validation only.
+# No trading performance is implied. No external action is authorized.
 # Consequences, enforced by code and not only by this comment:
 #   * trading_enabled is false, so the engine refuses every new entry.
 #   * ai.providers_enabled is false, so no provider call is ever attempted and
@@ -29,11 +25,14 @@ config_version: "demo-mvp-r1-example-placeholders"
 trading_enabled: false
 
 account:
-  # The only symbol in scope.
-  symbol: "BTCUSDT"
-  # These three are VERIFIED against the Demo account, never applied to it.
+  # The only ACTIVE symbol in scope. BTCUSDT remains readable as HISTORICAL
+  # research data only; there is no active fallback to it.
+  symbol: "XAUUSDT"
+  # Verify current leverage within 3..20, margin and position modes. Never change settings.
   # A mismatch blocks new entries; it never triggers a settings change.
-  expected_leverage: 1           # PLACEHOLDER pending Owner approval
+  # CONFIGURABLE EXPERIMENTAL DEFAULT, not a proven strategy parameter. The
+  # leverage is only ever VERIFIED against the account, never set on it.
+  expected_leverage: 3 # offline fixture default, never substituted for an account read
   expected_margin_type: "CROSSED"
   expected_hedge_mode: false     # one-way mode: one position maximum
   # Diagnosis of 2026-12-11: /fapi/v3/account does NOT send canTrade at all,
@@ -49,16 +48,19 @@ risk:
   # or partially filled slot, and no pyramiding.
   max_concurrent_positions: 1
 
-  # --- All values below are PLACEHOLDERS pending Owner numeric approval. ---
-  max_position_notional_quote: 200.0
-  risk_per_trade_quote: 5.0
-  max_daily_loss_quote: 6.0
-  max_session_loss_quote: 4.0
+  # --- CONFIGURABLE EXPERIMENTAL DEFAULTS, NOT A PROVEN STRATEGY. ---
+  # Every number below is a starting point for an offline experiment on
+  # XAUUSDT. None of them is a researched edge, a backtested parameter or a
+  # recommendation, and every one of them is meant to be changed.
+  max_position_notional_quote: 60.0
+  risk_per_trade_quote: 0.55
+  max_daily_loss_quote: 3.80
+  max_session_loss_quote: 2.54
   max_orders_per_session: 24
   max_orders_per_day: 60
   max_session_duration: 4h
-  stop_distance_bps: 50.0
-  take_profit_bps: 75.0
+  stop_distance_bps: 100.0
+  take_profit_bps: 150.0
   max_slippage_bps: 10.0
   max_spread_bps: 5.0
   # Public production snapshot prices and Demo execution quotes are separate
@@ -66,9 +68,48 @@ risk:
   # venue that would fill the order.
   max_public_demo_basis_bps: 25.0
   max_data_age: 3m
-  # Keeps a submission clear of the exchange minimum notional (50 USDT for
-  # BTCUSDT as observed on 2026-12-11; re-read at submission, never assumed).
-  min_notional_buffer_quote: 10.0
+  # Keeps a submission clear of the exchange minimum notional (5 USDT for
+  # XAUUSDT as observed on 2026-12-13; re-read at submission, never assumed).
+  min_notional_buffer_quote: 2.0
+
+  # --- CAPITAL, COST, FUNDING AND HOLDING (admission affordability) ---
+  #
+  # These bound what the account can actually AFFORD, in quote cash. They are
+  # CONFIGURABLE EXPERIMENTAL DEFAULTS as well. The all-in figure is an
+  # admission ESTIMATE budget, not a cost ceiling: a gap, the actual exit
+  # slippage and the actual funding charged can all exceed it after admission.
+  capital:
+    # The Owner's capital in THB. It is converted at the Owner-supplied rate
+    # and used ONLY to test whether the fixed quote amounts still fit.
+    capital_thb: 1000.0
+    # Fixed and untouchable: usable = min(capital, available margin) - this.
+    capital_reserve_quote: 6.25
+    all_in_per_trade_budget_quote: 1.60
+    # ASSUMED, never presented as observed. An observed fee ABOVE this
+    # REFUSES admission: it is a floor on cost, not a cap on reality.
+    assumed_fee_bps_per_side: 5.0
+    assumed_slippage_bps_per_side: 10.0
+    # The venue's observed funding cap per settlement (XAUUSDT, 8 h, as
+    # observed on 2026-12-13). A larger value read fresh at admission
+    # overrides it upward, never downward.
+    funding_cap_rate_bps: 112.5
+    # An INDEPENDENT predicate: raising the all-in budget does NOT admit a
+    # second settlement. A PLANNED cap, not a hard guarantee.
+    max_funding_settlements_per_position: 1
+    # Measured from the first proven fill of the position EPISODE. A deadline
+    # to BEGIN closeout by, not a promise of being flat.
+    max_holding_duration: 4h
+    closeout_lead: 15m
+    fx_rate_validity: 24h
+    # THE OWNER-SUPPLIED THB/USD RATE. Deliberately ABSENT here: this package
+    # adds no FX provider, and an example file must not ship a rate that looks
+    # like evidence. While it is absent, admission refuses every new entry and
+    # says why. To supply one, set ALL THREE, with a real observation time and
+    # a real source:
+    #
+    #   fx_rate_thb_per_usd: 32.0
+    #   fx_rate_observed_at_utc: 2026-12-13T00:00:00Z
+    #   fx_rate_source: "owner-supplied"
 
   flatten_policy:
     # What to do when a FILLED position has no confirmed protection.
@@ -93,7 +134,14 @@ ai:
   max_retries_per_decision: 1
   max_calls_per_session: 48
   max_calls_per_day: 144
-  max_tokens_per_call: 2000
+  # The brief now carries the LABELLED INSTRUMENT BLOCK (what the contract is,
+  # which plane each figure came from, which price type it is, the index
+  # session regime, the unverified holiday status and the absence of macro
+  # input), and an entry brief for the active asset estimates at roughly 2.4k
+  # tokens because of it. The ceiling bounds the real prompt, so it moved with
+  # the brief rather than the brief being trimmed back into it. A configurable
+  # EXPERIMENTAL default, not a tuned value.
+  max_tokens_per_call: 3200
   max_tokens_per_day: 150000
   max_cost_per_day_usd: 2.0
 
@@ -102,14 +150,28 @@ ai:
   providers_enabled: false
 
 discord:
-  # Only this user id may issue /start, /stop, /status or /close-session.
+  # WHO may issue /start, /stop, /status and /close-session.
+  #
+  #   owner_user       (default) only owner_user_id, in the approved channel.
+  #   channel_members            any signed HUMAN user of the approved
+  #                              application + guild + channel. It requires
+  #                              application_id and guild_id to be pinned, and
+  #                              owner_user_id then becomes optional.
+  #
+  # channel_members widens the IDENTITY check only. The Discord signature,
+  # freshness, application/guild/channel bindings, replay protection and every
+  # stage, risk, loss, deadline and budget gate are unchanged, and approval
+  # authority outside the runtime stays the Owner's alone.
+  control_authorization: "owner_user"
+  # The Owner identity. Required under owner_user; optional (and still
+  # authorized) under channel_members.
   # Any other user id, or the right user in the wrong channel, is refused.
   owner_user_id: "REPLACE_WITH_OWNER_DISCORD_USER_ID"
   channel_id: "REPLACE_WITH_OWNER_DISCORD_CHANNEL_ID"
   # The NAME of an environment variable. The webhook URL is a secret and is
   # never written into configuration; loading fails if a URL appears here.
   webhook_url_env: "DISCORD_WEBHOOK_URL"
-  command_timeout: 10s
+  command_timeout: 2s
   # The server and application the INCOMING slash commands must come from.
   # A webhook is outgoing only: it cannot receive a command, so incoming
   # commands arrive as signed interactions instead.

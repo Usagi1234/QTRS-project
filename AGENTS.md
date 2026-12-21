@@ -1,8 +1,10 @@
 # AGENTS.md — QTRS
 
-**Version:** 1.4
+**Version:** 1.5
 
 Standing rules for all agents working on the QTRS project.
+
+This revision takes effect only after explicit Project Owner approval. An unapproved draft is not an active instruction. Within its subject and approved milestone scope, the Owner-approved v1.5 policy and milestone authorization supersede conflicting older phase-only, market-scope, context-access, and fixed review-round restrictions in project or role-specific instructions. Preserve unrelated role permissions, safety rules, machine-readable contracts, evidence, and historical acceptance records. Identify remaining conflicts; do not silently change unrelated requirements.
 
 Read this file before every task. Read only project documentation relevant to the assigned task, including applicable requirements, dependencies, and acceptance criteria.
 
@@ -88,9 +90,9 @@ All human-readable reports addressed to the Project Owner must be written in Tha
 - Create, edit, and maintain project files.
 - Implement only approved requirements.
 - Write unit and integration tests.
-- Fix issues reported by Reviewer within the approved remediation scope.
+- Resolve internal blockers and Reviewer findings within the approved milestone, including related components and underlying causes, without separate approval for routine implementation decisions, bug fixes, or tests.
 - Update documentation and development progress.
-- Reuse existing components and avoid unnecessary refactoring.
+- Reuse existing components. Perform necessary refactoring and related-component changes within the approved milestone; defer unrelated improvements.
 - Provide concise implementation reports with relevant evidence references.
 
 ### Researcher
@@ -119,28 +121,48 @@ All human-readable reports addressed to the Project Owner must be written in Tha
 ## Project Scope
 
 - QTRS is a quantitative crypto research platform.
-- Starting asset: BTC/USDT.
-- Market: Spot Trading.
-- Starting virtual capital: 1,000 THB.
-- Live trading is forbidden in this scope.
-- Research and statistical validation must pass before any automated trading is considered.
+- Current delivery priority: a functional Binance Demo Trading MVP for XAUUSDT USDⓈ-M TradFi Perpetual Futures (`TRADIFI_PERPETUAL`), the single active asset. BTCUSDT USDⓈ-M Perpetual remains HISTORICAL read-only data: its stored rows stay readable in their own units, and it is never an active fallback for the active asset. All trading parameters for the active asset are configurable experimental defaults, not a proven strategy.
+- Initial research capital: equivalent to 1,000 THB. Record the conversion source/time when used; distinguish capital, margin, gross notional, fees, funding, slippage, and loss capacity. Do not silently enlarge capital or approve leverage to satisfy venue minimums. Report infeasible sizing honestly.
+- Stack for this milestone: Go Backend, Neon PostgreSQL, GPT and Claude market analysis, Discord session control, macOS development and Windows runtime.
+- No mandatory Local ML or Local LLM. Existing Python, Next.js, Docker, research and other components remain available but do not become prerequisites unless the approved milestone needs them.
+- Phase 3 remains NOT_READY / PAUSED, Schedule OFF. Its news workflow is not resumed by implementing MVP Discord session control. Preserve its evidence.
+- Live trading remains disabled and outside this scope. Demo development approval is not Demo order authorization.
+- Quantitative research and statistical validation remain required for their approved claims and future live-trading decisions. Completion of unrelated historical phases is not a prerequisite for approved Demo MVP implementation.
 
 ## Development Rules
 
-- Follow `docs/QTRS_ROADMAP.md`.
-- Read only relevant documentation and changed sections unless broader review is required.
-- Work only on the currently approved phase.
-- Do not start the next phase without Project Owner approval.
-- Keep a modular monolith architecture.
-- Prefer the simplest solution that satisfies approved requirements and acceptance criteria.
-- Avoid unnecessary complexity.
-- Reuse existing components where appropriate.
-- Do not expand architecture or infrastructure without a demonstrated requirement.
-- Defer non-blocking improvements instead of expanding the current task.
-- Do not edit unrelated files.
-- Do not delete existing files without Project Owner approval.
-- Do not commit or push without Project Owner approval.
-- Update progress after finishing approved work.
+- Execute approved milestones with measurable deliverables and acceptance criteria. Use `docs/QTRS_ROADMAP.md` as planning and historical context, interpreted with the latest explicit Owner decisions.
+- Do not begin an unapproved milestone or expand scope. Independent work within the approved milestone may progress without waiting for unrelated phases; actual dependencies and shared mutable state still govern sequencing.
+- Developer may independently diagnose and resolve internal blockers, inspect dependencies, change related components, and perform necessary refactoring to deliver the approved runtime and order lifecycle.
+- Routine implementation choices, bug fixes, dependency-compatible code changes, and tests within the approved milestone do not need new Owner approval. Dependency installation and external effects remain subject to the Approval Policy.
+- Keep the existing modular monolith / single-process MVP architecture. Material architecture or technology-stack expansion requires Owner approval; internal refactoring within that architecture does not.
+- Prefer the simplest working solution that satisfies approved requirements and acceptance criteria. Reuse completed components; do not recreate them unnecessarily.
+- Inspect related source code and runtime behavior as broadly as needed for debugging and root-cause analysis. Explain material cross-component changes in the completion report.
+- Defer unrelated non-blocking improvements. Preserve existing files, data, immutable migrations and prior evidence; deletion requires explicit Owner approval.
+- Update directly affected documentation and progress concisely. Preserve historical FAIL reports and distinguish corrected current status from historical claims.
+- Do not commit or push without explicit Project Owner approval.
+
+## Approval Policy
+
+- Consolidate development authorization at milestone level and reuse valid authorization within its exact scope, conditions, and validity. Do not create duplicate or unnecessary approval gates.
+- Explicit Owner authorization is required for external side effects, Neon writes or migrations, Binance Demo orders/test orders/cancellations/protection, destructive operations, paid services, Git commits/pushes, scope expansion, material architecture/stack changes, unauthorized dependency installation, production changes, and automated schedule activation.
+- Existing authorization for a specific read, isolated test, or external action may be reused only while its original target, limits and conditions remain valid. Code approval alone grants no external execution permission.
+- Preparing adapters, configuration validation, a disabled production entrypoint, and offline integration tests is implementation; deploying public ingress, registering/posting Discord commands or messages, executing provider calls, and mutating exchange/database state are separately scoped external effects.
+- Ordinary local builds, fixtures and authorized isolated tests do not need repeated approval. Do not provision another database or reinterpret rollback-only permission as committed-write permission.
+- Keep all external activation disabled by default. Before external validation, consolidate the exact targets/accounts, operations, numeric risk/session limits, provider budgets, Discord scope, Neon schema/write scope and cleanup permissions into one reviewable authorization package.
+- Live trading requires separate future explicit authorization and remains disabled.
+- Readiness, test success, configuration values, or general discussion do not constitute authorization. Do not bypass native approval mechanisms.
+
+## Review and Correction Policy
+
+- Preserve independent Reviewer acceptance review and revision verification.
+- Continue correction and review cycles while measurable progress is being made within authorized scope and resource limits. There is no fixed review-round limit.
+- Consolidate related findings and correct underlying causes across the runtime and order lifecycle rather than patching isolated symptoms.
+- Demonstrate progress through reproducible failing cases becoming passing, operational paths becoming functional, and independent verification of affected requirements.
+- Stop and escalate when progress stalls, the same root cause repeatedly fails, resource limits are reached, or additional authorization is required. Report evidence, impact and the concrete decision needed; do not loop indefinitely.
+- Reuse valid passing evidence. Changed artifacts require affected re-verification and mandatory regression coverage; do not weaken independent assertions to manufacture progress.
+- Read-only planning critique may occur earlier, but implementation acceptance review requires a functional runtime, integrated components and end-to-end validation for the authorized test environment. Library-only tests or constructor checks are insufficient.
+- Unapproved external tests remain pending and unverified. Offline E2E may support implementation review but cannot be called real Binance/Neon/provider/Discord integration proof. Final integrated activation readiness requires the relevant explicitly authorized validation and resolved blockers.
 
 ## Code Quality
 
@@ -180,7 +202,8 @@ All human-readable reports addressed to the Project Owner must be written in Tha
 - Researcher owns assigned news and market research.
 - Owner Liaison owns consolidated Owner-facing communication.
 - Agents must not repeat answers without an assigned task.
-- Limit substantive review and correction cycles to two rounds unless explicitly authorized.
+- Use existing agents only. Do not create additional agents or workflows for the Demo MVP milestone.
+- Follow the Review and Correction Policy; use progress and escalation criteria rather than a fixed round count.
 - Escalate unresolved disagreements to the Project Owner.
 - Stop when the assigned task is complete.
 
@@ -190,9 +213,9 @@ All human-readable reports addressed to the Project Owner must be written in Tha
 
 ### Context and Documentation
 
-- Use only the context necessary for the assigned task.
+- Use the context necessary to solve the assigned task, including broader source inspection when dependencies, runtime behavior, debugging, or root-cause analysis require it.
 - Reference existing files, task IDs, revisions, and evidence instead of copying their full contents.
-- Read relevant file sections rather than entire directories unless required.
+- Start with relevant file sections; expand inspection when necessary. Token efficiency must not constrain necessary context discovery or debugging.
 - Reuse valid context and avoid repeatedly reading unchanged files.
 - Do not repeat conversation history or previously established decisions.
 - Do not load unrelated documentation, source code, or historical reports.
@@ -259,8 +282,8 @@ All human-readable reports addressed to the Project Owner must be written in Tha
 - Do not introduce unrelated improvements, refactoring, abstractions, or infrastructure.
 - Record non-blocking improvements as deferred work.
 - Avoid repeated polling, recursive delegation, unnecessary retries, and duplicate execution.
-- Stop when blocked and report the exact missing requirement.
-- Do not automatically restart failed or interrupted tasks.
+- Resolve internal blockers independently within the milestone. Escalate only when the Review and Correction Policy stop criteria apply, naming the missing authorization, resource, or decision.
+- Resume failed implementation within the approved milestone when the cause can be corrected and authorization remains valid; do not restart completed work or work stopped by the Owner.
 - Do not install additional tools or introduce paid services outside the approved scope.
 
 ### Safety and Quality Precedence
@@ -318,7 +341,7 @@ Distinguish these orchestration states from existing domain-specific status valu
 
 ### Developer Completion Gate
 
-Developer must complete the authorized implementation before Reviewer begins acceptance review.
+Developer must deliver the functional runtime, integration and end-to-end validation available within the authorized environment before Reviewer begins implementation acceptance review. State separately which external validation still requires authorization.
 
 The completion report must include:
 
@@ -382,20 +405,20 @@ Reuse valid implementation and review evidence. Do not independently repeat comp
 
 ### Retry and Loop Prevention
 
-- Maximum two substantive review and correction rounds unless explicitly authorized.
-- Waiting for a dependency does not count as a substantive review round.
+- Continue correction and independent review under the Review and Correction Policy while measurable progress is demonstrated; escalate on its stop criteria.
+- Waiting for a dependency is a waiting state, not implementation progress or review completion.
 - Do not repeatedly poll or reassign an active task.
 - Do not automatically rerun completed work.
 - Do not create duplicate tasks for the same objective.
-- Do not automatically restart failed or interrupted work.
+- Continue authorized correction work under the Review and Correction Policy; never resume work stopped by the Owner without a new request.
 - Consolidate necessary corrections into one remediation plan where practical.
-- Stop and escalate unresolved blockers to the Project Owner.
+- Developer resolves internal blockers within the milestone. Stop and escalate stalled progress, repeated root-cause failures, reached resource limits, or missing authorization.
 
 ### Owner Approval
 
 Readiness does not constitute authorization.
 
-Do not begin the next development phase without explicit Project Owner approval.
+Do not begin an unapproved milestone or expand its scope. Approved independent milestone work does not wait for unrelated phase closure; Phase 3 remains paused.
 
 Existing approvals may be reused only when the authorized action, scope, conditions, and validity period remain applicable.
 
@@ -417,10 +440,19 @@ Preserve existing machine-readable workflow contracts and mandatory report field
 
 - Required files exist in the correct workspace locations.
 - Implementation meets approved acceptance criteria.
-- Relevant tests pass when applicable.
+- Functional runtime, integration and end-to-end tests pass for the claimed environment; required external tests are executed only with explicit authorization and are not replaced by offline claims.
 - Mandatory verification requirements are satisfied.
 - Reviewer review is complete.
 - Chief Analyst has delivered the final report.
 - Material limitations and deferred findings are documented.
-- Required Owner acceptance has been obtained before marking a phase as OWNER_APPROVED or CLOSED.
+- Required Owner acceptance has been obtained before marking a milestone or phase as OWNER_APPROVED or CLOSED. Completing a milestone does not silently close unrelated phases or authorize the next milestone.
 - No unauthorized changes or actions have been performed.
+
+## Current Priority — Integrated Demo MVP Remediation
+
+- Resolve the outstanding Demo MVP HIGH findings as one integrated work package, including related runtime, recording, exposure/protection, recovery, and Discord control components.
+- Use the frozen QTRS-DEMO-MVP-001/r2 final review as the baseline. Include its related Neon connector and order-budget arithmetic conditions. Preserve resolved findings and valid evidence.
+- Require a runnable single-process entrypoint and lifecycle, committed-intent boundary before entry submission, fresh protection for actual exposure, bounded and recoverable order outcomes, and responsive authenticated session control.
+- Preserve deterministic exposure management during stop, restart, session expiry, AI/DB outage and entry blocking. Unknown outcomes remain explicit and require reconciliation before resend.
+- Developer owns implementation; Reviewer owns independent verification; Chief Analyst coordinates and consolidates results. No additional agents or workflows.
+- This priority identifies work; the Owner-approved milestone authorization defines execution permissions. It grants no implicit external effects, Neon writes, Demo orders, paid calls, schedules, commit/push or live trading.

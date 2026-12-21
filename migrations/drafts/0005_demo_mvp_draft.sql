@@ -10,11 +10,8 @@
 -- this file into migrations/sql/ until the Owner approves applying it, and
 -- then only against the target named in that approval.
 --
--- This file is NOT applied by any code in this task, not by the migrator, not
--- by a test and not by a CLI. It exists so the Owner can review the exact
--- shape of the recording tables BEFORE anything is created, and so the
--- repository interfaces in internal/mvp/store.go have a concrete target to be
--- implemented against in a future, separately authorized activation.
+-- Pin the exact bytes for the attended rehearsal. The caller owns the
+-- transaction. Never run the general migrator to install this draft.
 --
 -- Guarantees of this draft:
 --   * It is ADDITIVE ONLY. It creates new tables and indexes and nothing else.
@@ -27,6 +24,12 @@
 --     the market_* history tables, because Demo quotes and fills must never be
 --     served as public market history.
 --
+-- Asset: the Demo execution plane of this draft is bound to the ONE ACTIVE
+-- asset, XAUUSDT TRADIFI_PERPETUAL. The historical BTCUSDT PERPETUAL bytes of
+-- this draft are archived unchanged at
+-- migrations/archive/0005_demo_mvp_draft_btc_47e2b218.sql, because the
+-- installer pins this file's SHA-256 and a comment cannot preserve a pin.
+--
 -- Coverage: the draft holds a typed row for each thing the Owner must be able
 -- to audit after the fact — the data snapshot, the decision, the model call
 -- with its prompt version and ACTUAL reported usage, the entry intent, the
@@ -37,7 +40,6 @@
 -- Naming: every table is prefixed demo_ so that the Demo execution plane is
 -- visibly separate from the public market-data plane at a glance.
 
-BEGIN;
 
 -- One control session, opened by /start and closed explicitly.
 CREATE TABLE IF NOT EXISTS demo_sessions (
@@ -50,6 +52,11 @@ CREATE TABLE IF NOT EXISTS demo_sessions (
     -- The control state at the last write, for a crash-restart to read back.
     control_state           TEXT        NOT NULL
         CHECK (control_state IN ('STARTED', 'STOPPED')),
+    -- The ASSET the session is bound to. Recovery compares it against the
+    -- active asset and refuses to resume a session recorded against another
+    -- one, instead of guessing the identity from the current configuration.
+    symbol                  TEXT        NOT NULL CHECK (symbol = 'XAUUSDT'),
+    contract_type           TEXT        NOT NULL CHECK (contract_type = 'TRADIFI_PERPETUAL'),
     CONSTRAINT demo_sessions_end_after_start
         CHECK (ended_at_utc IS NULL OR ended_at_utc >= started_at_utc)
 );
@@ -63,7 +70,7 @@ CREATE TABLE IF NOT EXISTS demo_entry_intents (
     -- A STABLE client order id used to LOOK UP an order after an uncertain
     -- send. It is deliberately NOT treated as venue-side idempotency.
     client_order_id         TEXT        NOT NULL UNIQUE,
-    symbol                  TEXT        NOT NULL CHECK (symbol = 'BTCUSDT'),
+    symbol                  TEXT        NOT NULL CHECK (symbol = 'XAUUSDT'),
     side                    TEXT        NOT NULL CHECK (side IN ('LONG', 'SHORT')),
     base_quantity           NUMERIC(38, 18) NOT NULL CHECK (base_quantity > 0),
     reference_price         NUMERIC(38, 18) NOT NULL CHECK (reference_price > 0),
@@ -83,10 +90,14 @@ CREATE TABLE IF NOT EXISTS demo_order_events (
     client_order_id         TEXT        NOT NULL,
     venue_order_id          BIGINT,
     kind                    TEXT        NOT NULL
-        CHECK (kind IN ('ENTRY_SUBMITTED', 'ENTRY_ACK', 'ENTRY_ACK_UNKNOWN',
+        CHECK (kind IN ('TEST_NOT_SENT', 'ENTRY_SUBMITTED', 'ENTRY_ACK', 'ENTRY_ACK_UNKNOWN',
                         'PROTECTION_SUBMITTED', 'PROTECTION_ACK', 'PROTECTION_ACK_UNKNOWN',
                         'EXIT_SUBMITTED', 'EXIT_ACK', 'EXIT_ACK_UNKNOWN',
-                        'CANCEL_SUBMITTED', 'CANCEL_ACK', 'EMERGENCY_EXIT')),
+                        'CANCEL_SUBMITTED', 'CANCEL_ACK', 'EMERGENCY_EXIT',
+                        -- r3 (DRAFT, additive): an unknown cancel outcome and a
+                        -- persisted terminal-outcome latch (status LATCHED|<fp>
+                        -- or CLEARED|<fp>, client_order_id = the operation).
+                        'CANCEL_ACK_UNKNOWN', 'TERMINAL_LATCH')),
     status                  TEXT,
     filled_base_quantity    NUMERIC(38, 18) CHECK (filled_base_quantity IS NULL OR filled_base_quantity >= 0),
     average_price           NUMERIC(38, 18) CHECK (average_price IS NULL OR average_price > 0),
@@ -191,7 +202,7 @@ CREATE INDEX IF NOT EXISTS demo_audit_events_at_idx
 -- merely records "last close was X" cannot be re-derived; this can.
 CREATE TABLE IF NOT EXISTS demo_snapshots (
     snapshot_id             TEXT PRIMARY KEY,
-    symbol                  TEXT        NOT NULL CHECK (symbol = 'BTCUSDT'),
+    symbol                  TEXT        NOT NULL CHECK (symbol = 'XAUUSDT'),
     timeframe               TEXT        NOT NULL,
     as_of_utc               TIMESTAMPTZ NOT NULL,
     last_close_time_utc     TIMESTAMPTZ NOT NULL,
@@ -282,7 +293,7 @@ CREATE TABLE IF NOT EXISTS demo_fills (
     venue_order_id          BIGINT      NOT NULL,
     client_order_id         TEXT,
     session_id              TEXT        REFERENCES demo_sessions (session_id),
-    symbol                  TEXT        NOT NULL CHECK (symbol = 'BTCUSDT'),
+    symbol                  TEXT        NOT NULL CHECK (symbol = 'XAUUSDT'),
     side                    TEXT        NOT NULL CHECK (side IN ('BUY', 'SELL')),
     price                   NUMERIC(38, 18) NOT NULL CHECK (price > 0),
     base_quantity           NUMERIC(38, 18) NOT NULL CHECK (base_quantity > 0),
@@ -315,6 +326,57 @@ CREATE TABLE IF NOT EXISTS demo_income_events (
 
 CREATE INDEX IF NOT EXISTS demo_income_events_day_idx ON demo_income_events (utc_day, income_kind);
 
+-- ONE POSITION EPISODE: the holding anchor and the funding-settlement
+-- evidence of a single run-owned position, separately from the fills.
+--
+-- Why this table exists at all. The holding deadline runs from the FIRST
+-- PROVEN FILL OF THE CURRENT EPISODE, not from the session: one session can
+-- contain two entry episodes, and MIN(filled_at_utc) over a session would
+-- anchor a new position on a fill belonging to a position that is already
+-- closed. A restart must restore the anchor it had, never restart the clock.
+--
+-- And why the settlement count lives here rather than being derived. A fill
+-- timestamp is not evidence of how many funding settlements a position has
+-- lived through, funding income lands in demo_income_events, and the ABSENCE
+-- of an income row is not proof that no settlement occurred. So the count and
+-- the schedule actually used for counting are recorded as their own evidence,
+-- with an explicit flag for "this is not known", which refuses new entries
+-- rather than guessing.
+CREATE TABLE IF NOT EXISTS demo_position_episodes (
+    episode_id              TEXT PRIMARY KEY,
+    session_id              TEXT        NOT NULL REFERENCES demo_sessions (session_id),
+    symbol                  TEXT        NOT NULL CHECK (symbol = 'XAUUSDT'),
+    contract_type           TEXT        NOT NULL CHECK (contract_type = 'TRADIFI_PERPETUAL'),
+    -- The entry intent and the venue order the anchor is bound to, so the
+    -- anchor is provable rather than asserted.
+    intent_id               TEXT        REFERENCES demo_entry_intents (intent_id),
+    client_order_id         TEXT,
+    venue_order_id          BIGINT,
+    opened_at_utc           TIMESTAMPTZ NOT NULL,
+    -- The first PROVEN fill of this episode. NULL means no fill row has been
+    -- written yet, which is unproven exposure: reconcile first, admit nothing.
+    first_proven_fill_utc   TIMESTAMPTZ,
+    venue_trade_id          BIGINT,
+    -- Settlement evidence, recorded from the execution plane or an evidenced
+    -- reconciliation result. settlement_evidence_known FALSE means UNKNOWN.
+    settlements_evidenced   INTEGER     NOT NULL DEFAULT 0
+        CHECK (settlements_evidenced >= 0),
+    settlement_evidence_known BOOLEAN   NOT NULL DEFAULT FALSE,
+    -- The funding schedule actually used for counting, as read, in exact
+    -- RFC3339 instants. It is evidence of WHAT was counted against.
+    settlement_schedule     TEXT,
+    schedule_read_at_utc    TIMESTAMPTZ,
+    closed_at_utc           TIMESTAMPTZ,
+    close_reason            TEXT,
+    CONSTRAINT demo_position_episodes_close_after_open
+        CHECK (closed_at_utc IS NULL OR closed_at_utc >= opened_at_utc),
+    CONSTRAINT demo_position_episodes_fill_after_open
+        CHECK (first_proven_fill_utc IS NULL OR first_proven_fill_utc >= opened_at_utc)
+);
+
+CREATE INDEX IF NOT EXISTS demo_position_episodes_session_idx
+    ON demo_position_episodes (session_id, opened_at_utc);
+
 -- EVERY control command, accepted or refused, keyed by the transport's own
 -- interaction id so a redelivery is visible as one.
 CREATE TABLE IF NOT EXISTS demo_control_commands (
@@ -331,5 +393,3 @@ CREATE TABLE IF NOT EXISTS demo_control_commands (
 );
 
 CREATE INDEX IF NOT EXISTS demo_control_commands_at_idx ON demo_control_commands (at_utc);
-
-COMMIT;

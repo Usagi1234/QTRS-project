@@ -376,8 +376,8 @@ func TestAdoptedReviewerTradeCannotResolveOpenInterestGap(t *testing.T) {
 	// observation for that window exists and the scope is the OI stream.
 	v := MustParseDec("1234.5")
 	obs := []OpenInterestObservation{{
-		Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures,
-		ContractType: AllowedContractType, Environment: EnvironmentProductionPublic,
+		Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures,
+		ContractType: ActiveContractType(), Environment: EnvironmentProductionPublic,
 		SourceKind: SourceRESTPublic, Period: TF5m.Code, ObservedEventAt: w.Start,
 		OpenInterestBase: &v, Unit: OIUnitBaseContracts, SourcePayloadSHA: "adopted-oi",
 		Temporal: Temporal{SourceEventTime: w.Start, ObservedAt: w.Start.Add(time.Second),

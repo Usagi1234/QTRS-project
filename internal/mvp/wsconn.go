@@ -49,9 +49,11 @@ const maxWSFrameBytes = 4 << 20
 
 // WSConn is one open client connection.
 type WSConn struct {
-	conn net.Conn
-	br   *bufio.Reader
-	host string
+	conn    net.Conn
+	br      *bufio.Reader
+	host    string
+	release func() bool
+	charge  func(int64) error
 }
 
 // DialWS opens a websocket to an approved stream host and path.
@@ -59,20 +61,37 @@ func DialWS(ctx context.Context, host, path string) (*WSConn, error) {
 	if host != PublicStreamHost && host != DemoStreamHost {
 		return nil, fmt.Errorf("%w: %s", ErrWSHostNot, host)
 	}
+	return openWS(ctx, host, path, (&net.Dialer{}).DialContext, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+}
+
+func openWS(parent context.Context, host, path string, dial func(context.Context, string, string) (net.Conn, error), cfg *tls.Config) (*WSConn, error) {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
 	u := url.URL{Scheme: "wss", Host: host, Path: path}
-	d := &net.Dialer{Timeout: 10 * time.Second}
-	raw, err := d.DialContext(ctx, "tcp", host+":443")
+	raw, err := dial(ctx, "tcp", host+":443")
 	if err != nil {
 		return nil, fmt.Errorf("%w: dial", ErrWSHandshake)
 	}
-	tlsConn := tls.Client(raw, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	okOpen := false
+	defer func() {
+		if !okOpen {
+			stop()
+			_ = raw.Close()
+		}
+	}()
+	deadline, _ := ctx.Deadline()
+	if raw.SetDeadline(deadline) != nil {
+		return nil, ErrWSHandshake
+	}
+	tlsConn := tls.Client(raw, cfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
 		return nil, fmt.Errorf("%w: tls", ErrWSHandshake)
 	}
 	key := make([]byte, 16)
 	if _, err := rand.Read(key); err != nil {
-		_ = tlsConn.Close()
+		_ = raw.Close()
 		return nil, fmt.Errorf("%w: key", ErrWSHandshake)
 	}
 	nonce := base64.StdEncoding.EncodeToString(key)
@@ -86,27 +105,31 @@ func DialWS(ctx context.Context, host, path string) (*WSConn, error) {
 		_ = tlsConn.SetDeadline(dl)
 	}
 	if _, err := io.WriteString(tlsConn, req); err != nil {
-		_ = tlsConn.Close()
+		_ = raw.Close()
 		return nil, fmt.Errorf("%w: request", ErrWSHandshake)
 	}
 	br := bufio.NewReaderSize(tlsConn, 64<<10)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
-		_ = tlsConn.Close()
+		_ = raw.Close()
 		return nil, fmt.Errorf("%w: response", ErrWSHandshake)
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		_ = tlsConn.Close()
+		_ = raw.Close()
 		return nil, fmt.Errorf("%w: status %d", ErrWSHandshake, resp.StatusCode)
 	}
 	sum := sha1.Sum([]byte(nonce + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 	if resp.Header.Get("Sec-WebSocket-Accept") != base64.StdEncoding.EncodeToString(sum[:]) {
-		_ = tlsConn.Close()
+		_ = raw.Close()
 		return nil, fmt.Errorf("%w: accept mismatch", ErrWSHandshake)
 	}
-	_ = tlsConn.SetDeadline(time.Time{})
-	return &WSConn{conn: tlsConn, br: br, host: host}, nil
+	if !stop() || ctx.Err() != nil || !time.Now().Before(deadline) || raw.SetDeadline(time.Time{}) != nil {
+		return nil, ErrWSHandshake
+	}
+	okOpen = true
+	release := context.AfterFunc(parent, func() { _ = raw.Close() })
+	return &WSConn{conn: tlsConn, br: br, host: host, release: release}, nil
 }
 
 // NewWSConnFromNetConn wraps an already-connected transport. Tests use it with
@@ -117,6 +140,9 @@ func NewWSConnFromNetConn(c net.Conn, host string) *WSConn {
 
 // Close sends a close frame and closes the transport.
 func (w *WSConn) Close() error {
+	if w.release != nil {
+		w.release()
+	}
 	_ = w.conn.SetWriteDeadline(time.Now().Add(time.Second))
 	_ = w.writeFrame(0x8, []byte{0x03, 0xe8})
 	return w.conn.Close()
@@ -183,6 +209,9 @@ func (w *WSConn) readFrame() (fin bool, opcode byte, data []byte, err error) {
 	}
 	if length < 0 || length > maxWSFrameBytes {
 		return false, 0, nil, fmt.Errorf("%w: frame of %d bytes exceeds the cap", ErrWSProtocol, length)
+	}
+	if w.charge != nil && w.charge(length) != nil {
+		return false, 0, nil, errTrial
 	}
 	var mask [4]byte
 	if masked {

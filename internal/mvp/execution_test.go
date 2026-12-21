@@ -104,7 +104,7 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatalf("NewController: %v", err)
 	}
-	plan, err := PlanSubmission(cfg, ActionLong, baseQuote(100000), now)
+	plan, err := PlanSubmission(cfg, ActionLong, baseQuote(goldPx), FixtureCapital(cfg, now), now)
 	if err != nil {
 		t.Fatalf("PlanSubmission: %v", err)
 	}
@@ -116,7 +116,7 @@ func newHarness(t *testing.T) *harness {
 }
 
 func (h *harness) intent(id string) Intent {
-	return Intent{IntentID: "intent-" + id, ClientOrderID: "entry-" + id, SessionID: "s1", Symbol: "BTCUSDT"}
+	return Intent{IntentID: "intent-" + id, ClientOrderID: "entry-" + id, SessionID: "s1", Symbol: "XAUUSDT"}
 }
 
 func countCalls(calls []string, prefix string) int {

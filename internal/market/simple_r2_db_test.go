@@ -93,7 +93,7 @@ func simpleMarkAt(id SeriesIdentity, at time.Time, tf Timeframe) MarkCandle {
 func simpleFundingAt(at time.Time, rate string) FundingEvent {
 	mark := MustParseDec("60000.0")
 	return FundingEvent{
-		Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures, ContractType: AllowedContractType,
+		Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures, ContractType: ActiveContractType(),
 		Environment: EnvironmentProductionPublic, SourceKind: SourceRESTPublic,
 		Settlement: FundingSettled, FundingTime: at, FundingRate: MustParseDec(rate),
 		MarkPrice: &mark, SourcePayloadSHA: "probe-funding", Temporal: simpleTemporal(at),
@@ -103,7 +103,7 @@ func simpleFundingAt(at time.Time, rate string) FundingEvent {
 func simpleOIAt(at time.Time, period, base string) OpenInterestObservation {
 	v := MustParseDec(base)
 	return OpenInterestObservation{
-		Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures, ContractType: AllowedContractType,
+		Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures, ContractType: ActiveContractType(),
 		Environment: EnvironmentProductionPublic, SourceKind: SourceRESTPublic,
 		Period: period, ObservedEventAt: at, OpenInterestBase: &v, Unit: OIUnitBaseContracts,
 		SourcePayloadSHA: "probe-oi", Temporal: simpleTemporal(at),

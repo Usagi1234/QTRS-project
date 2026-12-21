@@ -106,7 +106,7 @@ func (f *fakeDemoOrderer) Activation() demo.Activation { return f.activation }
 
 func demoVenue(t *testing.T, r *fakeDemoReader, o *fakeDemoOrderer) *DemoVenue {
 	t.Helper()
-	v, err := NewDemoVenue(r, o, "BTCUSDT")
+	v, err := NewDemoVenue(r, o, "XAUUSDT")
 	if err != nil {
 		t.Fatalf("building the Demo venue failed: %v", err)
 	}
@@ -114,10 +114,10 @@ func demoVenue(t *testing.T, r *fakeDemoReader, o *fakeDemoOrderer) *DemoVenue {
 }
 
 func TestTheDemoVenueNeedsBothAReadAndAnOrderClient(t *testing.T) {
-	if _, err := NewDemoVenue(nil, &fakeDemoOrderer{}, "BTCUSDT"); err == nil {
+	if _, err := NewDemoVenue(nil, &fakeDemoOrderer{}, "XAUUSDT"); err == nil {
 		t.Fatal("a venue was built with no read client: reconciliation is not optional")
 	}
-	if _, err := NewDemoVenue(&fakeDemoReader{}, nil, "BTCUSDT"); err == nil {
+	if _, err := NewDemoVenue(&fakeDemoReader{}, nil, "XAUUSDT"); err == nil {
 		t.Fatal("a venue was built with no order client")
 	}
 	if _, err := NewDemoVenue(&fakeDemoReader{}, &fakeDemoOrderer{}, " "); err == nil {
@@ -317,8 +317,15 @@ func TestCancellingSomethingThatIsNotThereIsSuccess(t *testing.T) {
 			cancel:     &demo.VenueError{Status: http.StatusBadRequest, Code: code},
 		}
 		v := demoVenue(t, &fakeDemoReader{}, o)
-		if err := v.CancelOrder(context.Background(), "c-1"); err != nil {
+		// r4 (R3-02): absence is success only for an id whose endpoint family
+		// is KNOWN, here from the engine's own id grammar.
+		if err := v.CancelOrder(context.Background(), "qtrs-long-1"); err != nil {
 			t.Fatalf("cancelling an absent order (code %d) produced %v", code, err)
+		}
+		// For an id of unknown family the same answer may mean "on the other
+		// endpoint", so it is UNKNOWN, not success.
+		if err := v.CancelOrder(context.Background(), "c-1"); !errors.Is(err, ErrUnknownAck) {
+			t.Fatalf("an unknown-family unknown-order answer (code %d) produced %v", code, err)
 		}
 	}
 	// Any other failure is NOT success.
@@ -386,8 +393,8 @@ func TestTheStandardAndConditionalSourcesAreReadAsSeparateCalls(t *testing.T) {
 
 func TestThePositionReadRefusesANonExactAmountAndCarriesTheUnrealizedResult(t *testing.T) {
 	r := &fakeDemoReader{positions: []demo.Position{
-		{Symbol: "BTCUSDT", PositionAmt: "0", EntryPrice: "0", UnrealizedProfit: "0"},
-		{Symbol: "BTCUSDT", PositionAmt: "-0.002", EntryPrice: "100000.0", UnrealizedProfit: "-1.25"},
+		{Symbol: "XAUUSDT", PositionAmt: "0", EntryPrice: "0", UnrealizedProfit: "0"},
+		{Symbol: "XAUUSDT", PositionAmt: "-0.002", EntryPrice: "100000.0", UnrealizedProfit: "-1.25"},
 	}}
 	v := demoVenue(t, r, &fakeDemoOrderer{})
 	pos, err := v.Position(context.Background())
@@ -469,7 +476,7 @@ func TestTheIncomeReadKeepsRealizedFeesAndFundingApartAndSignsCostsAsCosts(t *te
 func TestTheOrderLookupDistinguishesAbsenceFromAFailedRead(t *testing.T) {
 	o := &fakeDemoOrderer{lookup: func(id string) (demo.OrderReport, bool, error) {
 		if id == "known" {
-			return demo.OrderReport{OrderID: 7, ClientOrderID: id, Status: "FILLED", Side: "BUY",
+			return demo.OrderReport{OrderID: 7, ClientOrderID: id, Symbol: "XAUUSDT", Status: "FILLED", Side: "BUY",
 				OrigQty: "0.002", ExecutedQty: "0.002", Type: "MARKET"}, true, nil
 		}
 		if id == "broken" {
@@ -523,7 +530,7 @@ func (f *fakeQuoteReader) ExchangeFilters(context.Context, string) (demo.SymbolF
 
 func goodFilters() demo.SymbolFilters {
 	return demo.SymbolFilters{
-		Symbol: "BTCUSDT", Status: "TRADING", TickSize: "0.10", StepSize: "0.0001",
+		Symbol: "XAUUSDT", ContractType: "TRADIFI_PERPETUAL", Status: "TRADING", TickSize: "0.10", StepSize: "0.0001",
 		MinQty: "0.0001", MaxQty: "1000", MinNotional: "50", MarketMaxQty: "120",
 	}
 }
@@ -531,11 +538,11 @@ func goodFilters() demo.SymbolFilters {
 func TestTheSubmissionQuoteIsReadFreshFromTheExecutionPlaneWithItsOwnFilters(t *testing.T) {
 	at := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
 	r := &fakeQuoteReader{
-		book: demo.BookTicker{Symbol: "BTCUSDT", BidPrice: "100499.9", AskPrice: "100500.1",
+		book: demo.BookTicker{Symbol: "XAUUSDT", BidPrice: "100499.9", AskPrice: "100500.1",
 			Time: at.Add(-2 * time.Second).UnixMilli()},
 		filters: goodFilters(),
 	}
-	q, err := NewDemoQuotes(r, "BTCUSDT", func() time.Time { return at })
+	q, err := NewDemoQuotes(r, "XAUUSDT", func() time.Time { return at })
 	if err != nil {
 		t.Fatalf("building the quote source failed: %v", err)
 	}
@@ -554,7 +561,7 @@ func TestTheSubmissionQuoteIsReadFreshFromTheExecutionPlaneWithItsOwnFilters(t *
 	if got.PublicMark != 100500 {
 		t.Fatalf("the public mark was not attached: %+v", got)
 	}
-	if got.Symbol != "BTCUSDT" || got.Source == "" {
+	if got.Symbol != "XAUUSDT" || got.Source == "" {
 		t.Fatalf("the quote does not name its market and plane: %+v", got)
 	}
 	// The VENUE'S timestamp, not ours: a local clock cannot make a stale quote
@@ -594,14 +601,14 @@ func TestAQuoteIsRefusedWheneverItCannotBeTrusted(t *testing.T) {
 		return MarketObservation{Present: true, Value: 100500, AsOfUTC: at, Source: "mark"}
 	}
 	build := func(r *fakeQuoteReader, m func(context.Context) MarketObservation) *DemoQuotes {
-		q, err := NewDemoQuotes(r, "BTCUSDT", func() time.Time { return at })
+		q, err := NewDemoQuotes(r, "XAUUSDT", func() time.Time { return at })
 		if err != nil {
 			t.Fatalf("building the quote source failed: %v", err)
 		}
 		q.MarkPrice = m
 		return q
 	}
-	goodBook := demo.BookTicker{Symbol: "BTCUSDT", BidPrice: "100499.9", AskPrice: "100500.1"}
+	goodBook := demo.BookTicker{Symbol: "XAUUSDT", BidPrice: "100499.9", AskPrice: "100500.1"}
 
 	cases := map[string]struct {
 		reader *fakeQuoteReader
@@ -611,10 +618,10 @@ func TestAQuoteIsRefusedWheneverItCannotBeTrusted(t *testing.T) {
 		"the filter read failed": {&fakeQuoteReader{book: goodBook,
 			filtErr: errors.New("boom")}, mark},
 		"the bid is not an exact decimal": {&fakeQuoteReader{
-			book:    demo.BookTicker{Symbol: "BTCUSDT", BidPrice: "1.0e5", AskPrice: "100500.1"},
+			book:    demo.BookTicker{Symbol: "XAUUSDT", BidPrice: "1.0e5", AskPrice: "100500.1"},
 			filters: goodFilters()}, mark},
 		"the ask is not an exact decimal": {&fakeQuoteReader{
-			book:    demo.BookTicker{Symbol: "BTCUSDT", BidPrice: "100499.9", AskPrice: "abc"},
+			book:    demo.BookTicker{Symbol: "XAUUSDT", BidPrice: "100499.9", AskPrice: "abc"},
 			filters: goodFilters()}, mark},
 		"no mark price source is wired": {&fakeQuoteReader{book: goodBook, filters: goodFilters()}, nil},
 		"the mark price is unavailable": {&fakeQuoteReader{book: goodBook, filters: goodFilters()},
@@ -651,7 +658,7 @@ func TestAQuoteIsRefusedWheneverItCannotBeTrusted(t *testing.T) {
 	}
 
 	// A quote source cannot be built without a reader or a symbol.
-	if _, err := NewDemoQuotes(nil, "BTCUSDT", nil); err == nil {
+	if _, err := NewDemoQuotes(nil, "XAUUSDT", nil); err == nil {
 		t.Fatal("a quote source was built with no reader")
 	}
 	if _, err := NewDemoQuotes(&fakeQuoteReader{}, " ", nil); err == nil {
@@ -662,10 +669,10 @@ func TestAQuoteIsRefusedWheneverItCannotBeTrusted(t *testing.T) {
 func TestAQuoteWithNoDecisionPriceStatesThatTheSlippageCheckIsANoOp(t *testing.T) {
 	at := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
 	r := &fakeQuoteReader{
-		book:    demo.BookTicker{Symbol: "BTCUSDT", BidPrice: "100499.9", AskPrice: "100500.1"},
+		book:    demo.BookTicker{Symbol: "XAUUSDT", BidPrice: "100499.9", AskPrice: "100500.1"},
 		filters: goodFilters(),
 	}
-	q, err := NewDemoQuotes(r, "BTCUSDT", func() time.Time { return at })
+	q, err := NewDemoQuotes(r, "XAUUSDT", func() time.Time { return at })
 	if err != nil {
 		t.Fatalf("building the quote source failed: %v", err)
 	}

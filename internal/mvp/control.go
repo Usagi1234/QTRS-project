@@ -24,7 +24,13 @@ import (
 
 // Control errors.
 var (
-	ErrNotOwner       = errors.New("mvp: control commands are accepted from the Owner identity only")
+	ErrNotOwner = errors.New("mvp: control commands are accepted from the Owner identity only")
+	// ErrUnauthorizedControl is the refusal under the channel-scoped policy,
+	// where the authorized set is the approved channel's signed users rather
+	// than one Owner id. Like every other scope refusal it names nothing that
+	// was configured.
+	ErrUnauthorizedControl = errors.New("mvp: control commands are accepted from authorized identities in the " +
+		"approved channel only")
 	ErrWrongChannel   = errors.New("mvp: control commands are accepted from the configured channel only")
 	ErrUnknownCommand = errors.New("mvp: unknown control command")
 )
@@ -130,15 +136,47 @@ type StatusReport struct {
 	StopPrice               float64 `json:"confirmed_stop_price"`
 	ProtectedBaseQty        float64 `json:"protected_base_qty"`
 	ReplayedCommands        int     `json:"replayed_commands"`
+	// Latches are terminal outcomes that are not resent until the exchange
+	// state changes.
+	Latches []string `json:"terminal_latches,omitempty"`
+	// ReadIncomplete says the last reconciliation could not read every source,
+	// so no coverage is claimed.
+	ReadIncomplete bool `json:"read_incomplete"`
+	// RecoveredUnresolved are operations from before a restart whose outcome
+	// is still unknown (R2-D); entries stay blocked while any remains.
+	RecoveredUnresolved []string `json:"recovered_unresolved,omitempty"`
+	// AsOfUTC is when this status was computed.
+	AsOfUTC string `json:"as_of_utc,omitempty"`
 }
 
 // Controller applies Owner commands to one engine.
 type Controller struct {
-	serial      sync.Mutex
-	stopPending atomic.Bool
-	cfg         *Config
-	engine      *Engine
-	now         func() time.Time
+	startInventory func(context.Context) error
+	trial          *trialBook
+	serial         serialLock
+	stopPending    atomic.Bool
+	// shuttingDown is set once, the instant the runtime's context ends. It
+	// blocks new entries exactly like a pending /stop, but unlike stopPending
+	// no command handler ever resets it (R3-01).
+	shuttingDown atomic.Bool
+	// admission is the service's shutdown signal (r5, R4-01). RunService
+	// closes it the instant shutdown begins, BEFORE the interaction listener
+	// drains and before the runtime loop's context is cancelled. It is read
+	// synchronously by every entry gate, so no goroutine scheduling delay can
+	// let an entry through after the signal.
+	admission atomic.Pointer[admissionSignal]
+	// stopQueued is set while a /stop that could not take the serial lock
+	// within its deadline waits to be applied. At most ONE such stop waits.
+	stopQueued atomic.Bool
+	// waiting bounds how many commands may wait for the serial lock at once.
+	waiting atomic.Int32
+	// lastStatus is the most recent /status computed UNDER the serial lock. A
+	// command that cannot take the lock in time answers from it, labelled as a
+	// snapshot, instead of reading engine state without the lock.
+	lastStatus atomic.Pointer[StatusReport]
+	cfg        *Config
+	engine     *Engine
+	now        func() time.Time
 
 	// Refusals records rejected commands, so an unauthorized attempt is
 	// visible without being answered in detail.
@@ -165,8 +203,62 @@ func NewController(cfg *Config, e *Engine, now func() time.Time) (*Controller, e
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	return &Controller{cfg: cfg, engine: e, now: now, handled: map[string]CommandResult{}}, nil
+	c := &Controller{cfg: cfg, engine: e, now: now, handled: map[string]CommandResult{}}
+	// r3: the pending /stop is wired HERE, by the controller that sets it, so
+	// every engine with a controller refuses entries the instant a /stop is
+	// accepted. r2 wired it only in NewRuntime.
+	e.stopPending = c.entryBlocked
+	e.entryBlockReason = c.entryBlockReason
+	return c, nil
 }
+
+// admissionSignal wraps the service shutdown signal channel.
+type admissionSignal struct{ done <-chan struct{} }
+
+// bindAdmission attaches the service's admission signal, if ctx carries one.
+// Binding is idempotent; the first signal bound wins.
+func (c *Controller) bindAdmission(ctx context.Context) {
+	done := admissionDone(ctx)
+	if done == nil {
+		return
+	}
+	c.admission.CompareAndSwap(nil, &admissionSignal{done: done})
+}
+
+// shutdownBegun reports that the process is shutting down: the runtime's
+// context ended, or the service closed entry admission. Once true it stays
+// true; no command handler resets it.
+func (c *Controller) shutdownBegun() bool {
+	if c.shuttingDown.Load() {
+		return true
+	}
+	if s := c.admission.Load(); s != nil {
+		select {
+		case <-s.done:
+			c.shuttingDown.Store(true)
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+// entryBlocked reports a pending /stop or a process shutdown in progress.
+func (c *Controller) entryBlocked() bool {
+	return c.stopPending.Load() || c.shutdownBegun()
+}
+
+// entryBlockReason names why entryBlocked is true.
+func (c *Controller) entryBlockReason() string {
+	if c.shutdownBegun() {
+		return shutdownBlocker
+	}
+	return "a /stop is pending"
+}
+
+// shutdownBlocker is the entry blocker reported while the service shuts down.
+const shutdownBlocker = "the service is shutting down; new entries are closed (protection, exits and the " +
+	"emergency flatten remain active)"
 
 // remember stores the answer for a delivery identity.
 func (c *Controller) remember(key string, res CommandResult) CommandResult {
@@ -184,18 +276,129 @@ func (c *Controller) remember(key string, res CommandResult) CommandResult {
 	return res
 }
 
+// serialLock is the runtime's one serialization point. Unlike sync.Mutex it
+// can be acquired under a DEADLINE, so a control command never waits longer
+// than its own timeout behind a cycle that is doing exchange I/O (R2-E).
+type serialLock struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (l *serialLock) c() chan struct{} {
+	l.once.Do(func() { l.ch = make(chan struct{}, 1) })
+	return l.ch
+}
+
+// Lock waits without bound. Only the runtime cycle uses it.
+func (l *serialLock) Lock() { l.c() <- struct{}{} }
+
+// LockCtx waits until the lock is free or the context ends.
+func (l *serialLock) LockCtx(ctx context.Context) error {
+	select {
+	case l.c() <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Unlock releases the lock.
+func (l *serialLock) Unlock() {
+	select {
+	case <-l.c():
+	default:
+		panic("mvp: unlock of an unlocked serial lock")
+	}
+}
+
+// maxWaitingCommands bounds the commands queued behind one cycle.
+const maxWaitingCommands = 4
+
 // Handle authorizes and applies one command.
+//
+// It never waits longer than ctx allows. /stop takes effect for new entries
+// the instant it arrives (stopPending is consulted before every send), and when
+// the serial lock is busy the stop is QUEUED and applied as soon as the current
+// cycle ends; the Owner is told so rather than kept waiting. Any other command
+// that cannot take the lock in time is answered promptly: /status from the last
+// locked snapshot, everything else with "busy, not applied".
 func (c *Controller) Handle(ctx context.Context, cmd Command) CommandResult {
-	stop := strings.EqualFold(strings.TrimPrefix(cmd.Name, "/"), "stop") && cmd.UserID == c.cfg.Discord.OwnerUserID && cmd.ChannelID == c.cfg.Discord.ChannelID && (c.cfg.Discord.GuildID == "" || cmd.GuildID == c.cfg.Discord.GuildID)
+	stop := strings.EqualFold(strings.TrimPrefix(cmd.Name, "/"), "stop") && c.cfg.Discord.authorizedControlUser(cmd.UserID) && cmd.ChannelID == c.cfg.Discord.ChannelID && (c.cfg.Discord.GuildID == "" || cmd.GuildID == c.cfg.Discord.GuildID)
 	if stop {
 		c.stopPending.Store(true)
+	}
+	if c.waiting.Add(1) > maxWaitingCommands {
+		c.waiting.Add(-1)
+		return c.busy(cmd, stop)
+	}
+	err := c.serial.LockCtx(ctx)
+	c.waiting.Add(-1)
+	if err != nil {
+		return c.busy(cmd, stop)
+	}
+	defer c.serial.Unlock()
+	if stop && !c.stopQueued.Load() {
 		defer c.stopPending.Store(false)
 	}
-	c.serial.Lock()
-	defer c.serial.Unlock()
 	if ctx.Err() != nil && !stop {
 		return CommandResult{Refusal: "command expired"}
 	}
+	return c.handleLocked(ctx, cmd)
+}
+
+// busy answers a command that could not take the serial lock in time.
+func (c *Controller) busy(cmd Command, stop bool) CommandResult {
+	name := "/" + strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cmd.Name)), "/")
+	res := CommandResult{Command: name}
+	var st *StatusReport
+	if p := c.lastStatus.Load(); p != nil {
+		cp := *p
+		st = &cp
+	}
+	switch {
+	case stop:
+		// New entries are ALREADY blocked: stopPending is set and every send
+		// path refuses while it is. The STOPPED state itself is applied as soon
+		// as the current cycle releases the lock, by exactly one waiter.
+		if c.stopQueued.CompareAndSwap(false, true) {
+			go c.applyQueuedStop(cmd)
+		}
+		res.Accepted = true
+		res.Message = "new entries are blocked now; the runtime is mid-cycle, so STOPPED is applied the moment " +
+			"the cycle ends. Protection, exits and the emergency flatten remain active"
+	case name == "/status":
+		res.Accepted = true
+		res.Message = "the runtime is mid-cycle; this is the last snapshot taken under the cycle lock"
+		if st == nil {
+			res.Message = "the runtime is mid-cycle and no status snapshot exists yet; ask again shortly"
+		}
+	default:
+		res.Refusal = "the runtime is mid-cycle and the command could not be applied within its deadline; " +
+			"nothing was changed, send it again"
+	}
+	if st != nil {
+		if c.entryBlocked() {
+			st.NewEntryAllowed = false
+			st.EntryBlockers = append(append([]string{}, st.EntryBlockers...), c.entryBlockReason())
+		}
+		res.Status = st
+	}
+	return res
+}
+
+// applyQueuedStop applies a /stop that arrived while a cycle held the lock.
+func (c *Controller) applyQueuedStop(cmd Command) {
+	c.serial.Lock()
+	defer c.serial.Unlock()
+	defer c.stopQueued.Store(false)
+	defer c.stopPending.Store(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c.handleLocked(ctx, cmd)
+}
+
+// handleLocked runs one command with the serial lock held.
+func (c *Controller) handleLocked(ctx context.Context, cmd Command) CommandResult {
 	db, _ := c.engine.recorder.(*PGStore)
 	if db != nil && cmd.InteractionID == "" {
 		return CommandResult{Refusal: "interaction id required"}
@@ -228,9 +431,12 @@ func (c *Controller) handle(ctx context.Context, cmd Command) CommandResult {
 	res := CommandResult{Command: "/" + name}
 
 	// Authorization first, and the refusal never echoes the configured values.
-	if cmd.UserID != c.cfg.Discord.OwnerUserID {
-		c.Refusals = append(c.Refusals, fmt.Sprintf("/%s refused: not the Owner identity", name))
+	if !c.cfg.Discord.authorizedControlUser(cmd.UserID) {
+		c.Refusals = append(c.Refusals, fmt.Sprintf("/%s refused: not an authorized control identity", name))
 		res.Refusal = ErrNotOwner.Error()
+		if c.cfg.Discord.channelScopedControl() {
+			res.Refusal = ErrUnauthorizedControl.Error()
+		}
 		return res
 	}
 	if cmd.ChannelID != c.cfg.Discord.ChannelID {
@@ -266,6 +472,24 @@ func (c *Controller) handle(ctx context.Context, cmd Command) CommandResult {
 
 	switch name {
 	case "start":
+		if c.trial != nil && !c.trial.canStart() {
+			res.Refusal = "EXT-001 entry closed"
+			return res
+		}
+		// r5 (R4-01): a /start delivered, or delayed in the lock queue, after
+		// the service shutdown signal is refused. It cannot reopen admission:
+		// nothing is reconciled, no session is opened and the gate stays shut.
+		if c.shutdownBegun() {
+			res.Refusal = "the service is shutting down; /start was not applied and no new entry is admitted"
+			st := c.Status(ctx)
+			res.Status = &st
+			return res
+		}
+		// Refuse before opening a session or clearing an emergency halt.
+		if len(c.engine.AuditIncomplete) != 0 {
+			res.Refusal = "recording incomplete; new entry blocked"
+			return res
+		}
 		// Idempotent: a second /start does not open a second session.
 		if c.engine.Health().ControlState == ControlStarted && c.engine.Accounting().SessionID != "" {
 			res.Accepted = true
@@ -273,6 +497,12 @@ func (c *Controller) handle(ctx context.Context, cmd Command) CommandResult {
 			st := c.Status(ctx)
 			res.Status = &st
 			return c.remember(key, res)
+		}
+		if c.startInventory != nil {
+			if err := c.startInventory(ctx); err != nil {
+				res.Refusal = err.Error()
+				return c.remember(key, res)
+			}
 		}
 		sessionID := fmt.Sprintf("demo-%s", c.now().UTC().Format("20060102T150405Z"))
 		// An emergency halt is cleared ONLY here, by a deliberate Owner
@@ -396,6 +626,9 @@ func (c *Controller) Status(ctx context.Context) StatusReport {
 		StopPrice:               exp.Protection.StopPrice,
 		ProtectedBaseQty:        exp.Protection.CoveredBaseQty,
 		ReplayedCommands:        c.Replays,
+		Latches:                 e.Latches(),
+		ReadIncomplete:          e.readIncomplete,
+		RecoveredUnresolved:     e.RecoveredOperations(),
 	}
 	if snap, ok := e.Snapshot(); ok {
 		st.SnapshotID = snap.SnapshotID
@@ -417,6 +650,9 @@ func (c *Controller) Status(ctx context.Context) StatusReport {
 	if p := e.Prerequisites(); !p.ReconciledUTC.IsZero() {
 		st.LastReconcileUTC = p.ReconciledUTC.UTC().Format(time.RFC3339)
 	}
+	st.AsOfUTC = c.now().UTC().Format(time.RFC3339)
+	cp := st
+	c.lastStatus.Store(&cp)
 	return st
 }
 
@@ -489,7 +725,11 @@ func (c *Controller) RunMaintenance(ctx context.Context) (*Reconciliation, error
 	exp := c.engine.Exposure()
 	due := p.ReconciledUTC.IsZero() ||
 		c.now().UTC().Sub(p.ReconciledUTC) >= *c.cfg.Feed.ReconcileInterval ||
-		exp.State == SlotAmbiguous || exp.EmergencyUnresolved
+		exp.State == SlotAmbiguous || exp.EmergencyUnresolved ||
+		// THE MANAGEMENT CADENCE (R2-C): while the slot holds capacity, every
+		// cycle re-reads the exchange. Coverage proven at the last candle
+		// reconcile says nothing about a fill that landed since.
+		exp.State.HoldsCapacity() || exp.FilledBaseQty > 0
 	if !due {
 		return nil, nil
 	}

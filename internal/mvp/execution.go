@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -72,6 +73,11 @@ const (
 func ClassifyCommit(err error) CommitOutcome {
 	if err == nil {
 		return CommitCommitted
+	}
+	// pgx reports a COMMIT the server answered with ROLLBACK: proven not
+	// committed.
+	if errors.Is(err, pgx.ErrTxCommitRollback) {
+		return CommitRejected
 	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
@@ -299,6 +305,9 @@ type Intent struct {
 	TakeProfitExact Dec
 	CreatedUTC      time.Time
 	DecisionNote    string
+	// ProtectionSeq selects the client ids of one protective placement (see
+	// protectionClientIDs). It is set by the engine, never by a caller.
+	ProtectionSeq int
 }
 
 // AuditRecord is a post-hoc record of something that already happened. Writing
@@ -362,6 +371,7 @@ type OrderAck struct {
 
 // VenueOrder is a resting order as reconciliation sees it.
 type VenueOrder struct {
+	ExecutionID   int64
 	OrderID       int64
 	ClientOrderID string
 	Side          Side
@@ -491,13 +501,19 @@ type Reconciliation struct {
 
 // Engine runs one Demo MVP session.
 type Engine struct {
-	orphanCount   int
-	incomeUnknown bool
-	stopPending   func() bool
-	cfg           *Config
-	venue         ExecutionVenue
-	recorder      Recorder
-	now           func() time.Time
+	entryOrderID      int64
+	reductions        map[string]reductionRef
+	reductionConflict bool
+	identityBlocked   bool
+	orphanCount       int
+	incomeUnknown     bool
+	stopPending       func() bool
+	// entryBlockReason names why stopPending is true (r5).
+	entryBlockReason func() string
+	cfg              *Config
+	venue            ExecutionVenue
+	recorder         Recorder
+	now              func() time.Time
 
 	exposure   Exposure
 	accounting Accounting
@@ -525,6 +541,18 @@ type Engine struct {
 	lastError string
 	// haltReason latches new entries off after an emergency exit.
 	haltReason string
+	// readIncomplete is set by a reconciliation that could not read every
+	// source. While it is set no protective order is sent blind: the exchange
+	// must be read completely first, or a stop that already rests would be
+	// duplicated.
+	readIncomplete bool
+	// latch holds TERMINAL outcomes across cycles (see latch.go).
+	latch map[string]latchEntry
+	// protSeq is the next protective placement sequence for the current entry.
+	protSeq int
+	// recovered are non-entry operations with an unknown outcome read back at
+	// restart (R2-D).
+	recovered []UnresolvedIntent
 }
 
 // NewEngine builds an engine. The venue and the recorder are injected, so the
@@ -539,12 +567,16 @@ func NewEngine(cfg *Config, venue ExecutionVenue, rec Recorder, now func() time.
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	return &Engine{
+	e := &Engine{
 		cfg: cfg, venue: venue, recorder: rec, now: now,
 		exposure: Exposure{State: SlotFree, Side: SideFlat},
 		// A restart begins STOPPED. Exposure is still reconciled and managed.
 		health: Health{ControlState: ControlStopped},
-	}, nil
+	}
+	if v, ok := venue.(*DemoVenue); ok {
+		v.reducing = e.reductionEvent
+	}
+	return e, nil
 }
 
 func (e *Engine) logf(f string, a ...any) { e.Events = append(e.Events, fmt.Sprintf(f, a...)) }
@@ -557,6 +589,17 @@ func (e *Engine) fail(err error) error {
 	return err
 }
 
+// fixtureSendAllowed is the ONLY exception to "a non-durable repository never
+// backs a send": an explicit rolled-back fixture store over the in-process
+// simulated venue. A fixture store never backs a real venue adapter.
+func fixtureSendAllowed(pg *PGStore, v ExecutionVenue) bool {
+	if !pg.AllowFixtureSends {
+		return false
+	}
+	_, sim := v.(*SimVenue)
+	return sim
+}
+
 // Exposure returns the current slot.
 func (e *Engine) Exposure() Exposure { return e.exposure }
 
@@ -567,7 +610,14 @@ func (e *Engine) Accounting() Accounting { return e.accounting }
 func (e *Engine) Health() Health { return e.health }
 
 // SetHealth replaces the operational state (feed, AI, database, control).
-func (e *Engine) SetHealth(h Health) { e.health = h }
+//
+// A new health sample cannot repair a gap in this engine’s audit trail.
+func (e *Engine) SetHealth(h Health) {
+	if len(e.AuditIncomplete) > 0 {
+		h.DatabaseAvailable = false
+	}
+	e.health = h
+}
 
 // SetAccounting replaces the accounting state.
 func (e *Engine) SetAccounting(a Accounting) { e.accounting = a }
@@ -635,9 +685,25 @@ func (e *Engine) CurrentGate() Gate {
 		s.Readiness.Blockers = []string{"stale snapshot"}
 	}
 	g := EvaluateGate(e.cfg, s, e.exposure, e.accounting, e.prereq, e.health, e.now().UTC())
+	if e.identityBlocked {
+		g.NewEntryAllowed = false
+		g.EntryBlockers = append(g.EntryBlockers, "unresolved recovery identity: handover required")
+	}
 	if e.orphanCount > 0 || e.incomeUnknown {
 		g.NewEntryAllowed = false
 		g.EntryBlockers = append(g.EntryBlockers, "unresolved orders or incomplete income")
+	}
+	if e.stopPending != nil && e.stopPending() {
+		g.NewEntryAllowed = false
+		why := "a /stop is pending"
+		if e.entryBlockReason != nil {
+			why = e.entryBlockReason()
+		}
+		g.EntryBlockers = append(g.EntryBlockers, why)
+	}
+	if b := e.recoveredBlocker(); b != "" {
+		g.NewEntryAllowed = false
+		g.EntryBlockers = append(g.EntryBlockers, b)
 	}
 	return g
 }
@@ -662,6 +728,7 @@ func (e *Engine) Reconcile(ctx context.Context) (Reconciliation, error) {
 	r := Reconciliation{AtUTC: e.now().UTC()}
 	pos, err := e.venue.Position(ctx)
 	if err != nil {
+		e.invalidateIncompleteRead(nil, r.AtUTC)
 		return r, fmt.Errorf("reconcile position: %w", err)
 	}
 	r.Position = pos
@@ -670,6 +737,7 @@ func (e *Engine) Reconcile(ctx context.Context) (Reconciliation, error) {
 	// is set only by the call that actually succeeded.
 	standard, serr := e.venue.OpenOrders(ctx)
 	if serr != nil {
+		e.invalidateIncompleteRead(&pos, r.AtUTC)
 		return r, fmt.Errorf("reconcile standard orders: %w", serr)
 	}
 	r.StandardSeen = true
@@ -678,12 +746,14 @@ func (e *Engine) Reconcile(ctx context.Context) (Reconciliation, error) {
 	conditional, cerr := e.venue.ConditionalOrders(ctx)
 	if cerr != nil {
 		// The position and the standard orders are known, but the conditional
-		// source is not. That is an INCOMPLETE reconciliation and it is reported
-		// as such: new entries stay blocked.
+		// source is not. That is an INCOMPLETE reconciliation: the position that
+		// WAS read is applied, and every earlier coverage claim is withdrawn.
 		r.Notes = append(r.Notes, fmt.Sprintf(
 			"the conditional order source could not be read (%v), so protection cannot be proven", cerr))
+		e.invalidateIncompleteRead(&pos, r.AtUTC)
 		return r, fmt.Errorf("reconcile conditional orders: %w", cerr)
 	}
+	e.readIncomplete = false
 	r.ConditionalSeen = true
 	r.SourcesRead = append(r.SourcesRead, "conditional_open_orders")
 
@@ -901,14 +971,16 @@ func (e *Engine) Reconcile(ctx context.Context) (Reconciliation, error) {
 	}
 	if e.exposure.FilledBaseQty > 0 && !e.exposure.Protection.Covers(e.exposure.FilledBaseQty) {
 		if e.exposure.Protection.UnprotectedSince.IsZero() {
-			e.exposure.Protection.UnprotectedSince = prev.Protection.UnprotectedSince
-			if e.exposure.Protection.UnprotectedSince.IsZero() {
-				e.exposure.Protection.UnprotectedSince = r.AtUTC
-			}
+			e.exposure.Protection.UnprotectedSince = unprotectedOrigin(prev, e.exposure.FilledBaseQty, r.AtUTC)
 		}
 	} else {
 		e.exposure.Protection.UnprotectedSince = time.Time{}
 	}
+	for _, o := range r.Protective {
+		e.noteProtectionID(o.ClientOrderID)
+	}
+	e.pruneLatches(ctx, r)
+	e.resolveRecovered(ctx)
 	e.exposure.ReconciledUTC = r.AtUTC
 	e.prereq.ReconciledUTC = r.AtUTC
 	e.prereq.StandardOrdersSeen = r.StandardSeen
@@ -932,6 +1004,64 @@ func (e *Engine) Reconcile(ctx context.Context) (Reconciliation, error) {
 	return r, nil
 }
 
+// unprotectedOrigin is when an exposure that is not covered NOW became
+// uncovered, judged conservatively. When the previous state was a VERIFIED
+// coverage of a smaller quantity and the position has since grown, nothing
+// proves when the growth happened, so the unprotected clock starts at the last
+// verification and not at this read. A growth discovered late therefore counts
+// against the unprotected bound instead of restarting it.
+func unprotectedOrigin(prev Exposure, filled float64, at time.Time) time.Time {
+	if !prev.Protection.UnprotectedSince.IsZero() {
+		return prev.Protection.UnprotectedSince
+	}
+	grew := filled > prev.Protection.CoveredBaseQty+1e-12
+	if grew && prev.Protection.StopConfirmed && !prev.Protection.LastVerifiedUTC.IsZero() &&
+		prev.Protection.LastVerifiedUTC.Before(at) {
+		return prev.Protection.LastVerifiedUTC
+	}
+	return at
+}
+
+// invalidateIncompleteRead applies what an INCOMPLETE reconciliation did learn
+// and withdraws every coverage claim it could not re-prove.
+//
+// r2 returned early on a failed order read and kept the previous "protected"
+// state, so a position read that showed growth was discarded and the stale
+// coverage stayed reported as protection. A read that cannot see the orders
+// cannot confirm a stop: the coverage becomes unqualified, the order sources
+// are marked unseen, and the unprotected clock runs.
+func (e *Engine) invalidateIncompleteRead(pos *VenuePosition, at time.Time) {
+	e.readIncomplete = true
+	prev := e.exposure
+	if pos != nil && pos.BaseQty > 0 {
+		e.exposure.Side = pos.Side
+		e.exposure.FilledBaseQty = pos.BaseQty
+		if pos.EntryPrice > 0 {
+			e.exposure.EntryPrice = pos.EntryPrice
+		}
+		switch e.exposure.State {
+		case SlotAmbiguous, SlotClosing, SlotPartiallyFilled:
+		default:
+			e.exposure.State = SlotFilled
+		}
+		if e.exposure.OpenedUTC.IsZero() {
+			e.exposure.OpenedUTC = at
+		}
+	}
+	e.exposure.Protection.StopConfirmed = false
+	e.exposure.Protection.TakeProfitConfirmed = false
+	e.exposure.Protection.StopOrderIDs = nil
+	e.exposure.Protection.CoveredBaseQty = 0
+	e.exposure.Protection.TakeProfitBaseQty = 0
+	if e.exposure.FilledBaseQty > 0 && e.exposure.Protection.UnprotectedSince.IsZero() {
+		e.exposure.Protection.UnprotectedSince = unprotectedOrigin(prev, e.exposure.FilledBaseQty, at)
+	}
+	e.prereq.StandardOrdersSeen = false
+	e.prereq.ConditionalOrdersSeen = false
+	e.logf("reconciliation INCOMPLETE at %s: coverage is unqualified, filled %.8f is treated as unprotected",
+		at.Format(time.RFC3339), e.exposure.FilledBaseQty)
+}
+
 // Start handles /start: it reconciles positions AND orders — standard,
 // conditional and orphan — before admitting any new entry.
 func (e *Engine) Start(ctx context.Context, sessionID string) (Reconciliation, error) {
@@ -941,6 +1071,13 @@ func (e *Engine) Start(ctx context.Context, sessionID string) (Reconciliation, e
 		// management of what may already exist.
 		e.health.ControlState = ControlStopped
 		return r, fmt.Errorf("%w: %v", ErrReconcileRequired, err)
+	}
+	// Reconcile existing exposure first, even when admission is latched off.
+	if len(e.AuditIncomplete) > 0 {
+		e.health.ControlState = ControlStopped
+		return r, fmt.Errorf("%w: the recording of %v is incomplete, so no new entry is admitted; "+
+			"exposure management, protection and exits stay active", ErrRecorderUnavailable,
+			e.AuditIncomplete)
 	}
 	e.health.ControlState = ControlStarted
 	e.health.SessionExpired = false
@@ -1044,6 +1181,15 @@ func (e *Engine) OpenEntry(ctx context.Context, plan SubmissionPlan, gate Gate, 
 	in.QtyExact, in.StopExact, in.TakeProfitExact = plan.QtyExact, plan.StopExact, plan.TakeProfitExact
 	in.CreatedUTC = e.now().UTC()
 
+	// 0. A repository that cannot commit on its own never backs a send. r2
+	//    accepted a store over a caller-owned transaction as durable, so an
+	//    order could leave while its intent existed only in a transaction that
+	//    was later rolled back (R2-B).
+	if pg, ok := e.recorder.(*PGStore); ok && !pg.Durable() && !fixtureSendAllowed(pg, e.venue) {
+		e.logf("intent %s not recorded: the repository is inside a caller-owned transaction and cannot "+
+			"commit; nothing was sent", in.IntentID)
+		return e.fail(fmt.Errorf("%w: the repository cannot commit independently", ErrIntentNotDurable))
+	}
 	// 1. Durable intent BEFORE the send.
 	err := e.recorder.CommitIntent(ctx, in)
 	switch ClassifyCommit(err) {
@@ -1087,6 +1233,10 @@ func (e *Engine) OpenEntry(ctx context.Context, plan SubmissionPlan, gate Gate, 
 	e.exposure.PlannedStopPrice = plan.StopPrice
 	e.exposure.PlannedTakeProfit = plan.TakeProfit
 	e.persistedIntent = in
+	e.entryOrderID = 0
+	e.reductions = nil
+	e.reductionConflict = false
+	e.protSeq = 0
 
 	// 2. Send. The slot already holds capacity, so a crash here still leaves a
 	//    reconcilable record. The SUBMISSION is recorded first, so a crash
@@ -1101,12 +1251,17 @@ func (e *Engine) OpenEntry(ctx context.Context, plan SubmissionPlan, gate Gate, 
 	}
 	ack, serr := e.venue.SubmitEntry(ctx, in)
 	e.accounting.RecordOrderAttempt(false)
+	// The send has happened. What it produced is recorded even when the
+	// process context ended during the send: dropping the acknowledgement of
+	// a fill because shutdown began is how r3 lost track of it (R3-01).
+	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultShutdownSafetyBound)
+	defer rcancel()
 	if serr != nil {
 		switch ClassifyVenueError(serr) {
 		case VenueUnknown:
 			e.exposure.State = SlotAmbiguous
-			e.noteOrderEvent(ctx, "the UNKNOWN entry outcome", func(r OrderEventRecorder) error {
-				return r.RecordUnknownAcknowledgement(ctx, in.ClientOrderID, e.now().UTC())
+			e.noteOrderEvent(rctx, "the UNKNOWN entry outcome", func(r OrderEventRecorder) error {
+				return r.RecordUnknownAcknowledgement(rctx, in.ClientOrderID, e.now().UTC())
 			})
 			e.logf("entry %s outcome UNKNOWN (%v): the slot is AMBIGUOUS, capacity is HELD, and the "+
 				"exchange must be read before any resend", in.ClientOrderID, serr)
@@ -1125,9 +1280,10 @@ func (e *Engine) OpenEntry(ctx context.Context, plan SubmissionPlan, gate Gate, 
 		}
 	}
 
-	e.noteOrderEvent(ctx, "the entry acknowledgement", func(r OrderEventRecorder) error {
-		return r.RecordAcknowledgement(ctx, in.ClientOrderID, ack, e.now().UTC())
+	e.noteOrderEvent(rctx, "the entry acknowledgement", func(r OrderEventRecorder) error {
+		return r.RecordAcknowledgement(rctx, in.ClientOrderID, ack, e.now().UTC())
 	})
+	e.entryOrderID = ack.OrderID
 	e.exposure.ClientID = ack.ClientOrderID
 	e.exposure.FilledBaseQty = ack.FilledBaseQty
 	e.exposure.PendingBaseQty = plan.BaseQty - ack.FilledBaseQty
@@ -1175,9 +1331,23 @@ func (e *Engine) noteOrderEvent(ctx context.Context, what string, write func(Ord
 // The protective order is built from the PERSISTED ENRICHED intent and its
 // placement is CONFIRMED BY A READ, not by an acknowledgement.
 func (e *Engine) EnsureProtection(ctx context.Context, in Intent) error {
+	if e.identityBlocked && !e.verifiedRecoveryOwner(ctx) {
+		return ErrReconcileRequired
+	}
 	e.submitMu.Lock()
 	defer e.submitMu.Unlock()
 
+	// A blind send is never made on an incomplete view: a stop that already
+	// rests would be duplicated, and coverage could not be confirmed anyway.
+	if e.readIncomplete {
+		if _, err := e.Reconcile(ctx); err != nil {
+			if e.exposure.FilledBaseQty > 0 && e.exposure.Protection.UnprotectedSince.IsZero() {
+				e.exposure.Protection.UnprotectedSince = e.now().UTC()
+			}
+			return e.fail(fmt.Errorf("%w: the exchange could not be read completely before protecting: %v",
+				ErrReconcileRequired, err))
+		}
+	}
 	filled := e.exposure.FilledBaseQty
 	if filled <= 0 {
 		return nil
@@ -1185,13 +1355,29 @@ func (e *Engine) EnsureProtection(ctx context.Context, in Intent) error {
 	if e.exposure.Protection.Covers(filled) {
 		return nil
 	}
+	if l, ok := e.latched(LatchProtect); ok {
+		e.logf("protection for %s is LATCHED terminal (%s); it is not resent", l.Fingerprint, l.Reason)
+		return &VenueRejection{Terminal: true, Message: "latched terminal protection refusal: " + l.Reason}
+	}
+	// Only the UNCOVERED part is sent. A position that grew past a VERIFIED stop
+	// gets a top-up for the difference under a new client id; the resting stop
+	// keeps protecting what it covers. Never cancel-and-replace: that would
+	// leave a window with no stop at all.
+	toProtect := filled
+	if p := e.exposure.Protection; p.StopConfirmed && p.CoveredBaseQty > 0 {
+		toProtect = roundTo(filled-p.CoveredBaseQty, 1e-8)
+		if toProtect <= 0 {
+			toProtect = filled
+		}
+	}
 
 	// Build the order from what was RECORDED for this exposure. The caller's
 	// intent is accepted only for its identity fields: in r1 the caller passed
 	// the pre-enrichment intent, whose stop price was 0, and a stop was
 	// "confirmed" at trigger price 0 while the plan said 99500.
 	prot := e.protectiveIntent(in)
-	if err := e.validateProtectiveIntent(prot, filled); err != nil {
+	prot.ProtectionSeq = e.protSeq
+	if err := e.validateProtectiveIntent(prot, toProtect); err != nil {
 		if e.exposure.Protection.UnprotectedSince.IsZero() {
 			e.exposure.Protection.UnprotectedSince = e.now().UTC()
 		}
@@ -1204,7 +1390,9 @@ func (e *Engine) EnsureProtection(ctx context.Context, in Intent) error {
 	if dv != nil {
 		before = dv.Mutations
 	}
-	ack, err := e.venue.SubmitProtection(ctx, prot, filled)
+	ack, err := e.venue.SubmitProtection(ctx, prot, toProtect)
+	e.simReduction(ctx, OpProtection, toProtect, ack, err)
+	e.protSeq++
 	if dv != nil && dv.Mutations-before > 1 {
 		e.accounting.RecordOrderAttempt(true)
 	}
@@ -1226,6 +1414,9 @@ func (e *Engine) EnsureProtection(ctx context.Context, in Intent) error {
 			}
 			return e.fail(fmt.Errorf("%w: %v", ErrUnknownAck, err))
 		default:
+			if ClassifyVenueError(err) == VenueDefinitiveReject {
+				e.setLatch(ctx, LatchProtect, err.Error())
+			}
 			e.logf("protection placement FAILED for filled %.8f (%v): the position is "+
 				"EMERGENCY_UNPROTECTED", filled, err)
 			if e.exposure.Protection.UnprotectedSince.IsZero() {
@@ -1403,25 +1594,38 @@ func (e *Engine) cancelWorkingEntries(ctx context.Context) error {
 		return fmt.Errorf("%w: the exchange could not be read before cancelling entry orders: %v",
 			ErrReconcileRequired, err)
 	}
-	targets := map[string]bool{}
+	if e.identityBlocked && !e.verifiedRecoveryOwner(ctx) {
+		return ErrReconcileRequired
+	}
+	targets := map[string]VenueOrder{}
 	for _, o := range append(append([]VenueOrder{}, r.EntryOrders...), r.Orphans...) {
 		if o.ReduceOnly || o.ClosePosition || !activeOrderStatus(o.Status) {
 			continue
 		}
+		if e.identityBlocked && o.ClientOrderID != e.persistedIntent.ClientOrderID {
+			continue
+		}
 		if o.ClientOrderID != "" {
-			targets[o.ClientOrderID] = true
+			targets[o.ClientOrderID] = o
 		}
 	}
 	if len(targets) == 0 {
 		return nil
 	}
 	var failures []string
-	for id := range targets {
+	for id, o := range targets {
+		if e.cancelLatched(o) {
+			// The venue definitively refused this cancel for this exact order
+			// state; resending it is guaranteed to fail (R3-04).
+			failures = append(failures, fmt.Sprintf("%s: cancel latched as definitively refused", id))
+			continue
+		}
 		cerr := e.venue.CancelOrder(ctx, id)
 		// A cancel is a protective action: it is counted, and it is never
 		// charged against the ENTRY quota.
 		e.accounting.RecordOrderAttempt(true)
 		if cerr != nil {
+			e.latchCancelIfTerminal(ctx, o, cerr)
 			failures = append(failures, fmt.Sprintf("%s: %v", id, cerr))
 			continue
 		}
@@ -1458,12 +1662,16 @@ func (e *Engine) cancelOrphanProtection(ctx context.Context) {
 		return
 	}
 	for _, o := range r.Protective {
-		if !activeOrderStatus(o.Status) || o.ClientOrderID == "" {
+		if !activeOrderStatus(o.Status) || o.ClientOrderID == "" || e.cancelLatched(o) {
+			continue
+		}
+		if ref, ok := e.reductions[o.ClientOrderID]; e.identityBlocked && (!ok || ref.family != OpProtection || ref.orderID != o.OrderID || protectionSeqOf(e.persistedIntent.ClientOrderID, o.ClientOrderID) < 0) {
 			continue
 		}
 		cerr := e.venue.CancelOrder(ctx, o.ClientOrderID)
 		e.accounting.RecordOrderAttempt(true)
 		if cerr != nil {
+			e.latchCancelIfTerminal(ctx, o, cerr)
 			e.AuditIncomplete = append(e.AuditIncomplete, fmt.Sprintf(
 				"protective order %s survives a flat position and could not be cancelled: %v",
 				o.ClientOrderID, cerr))
@@ -1515,8 +1723,19 @@ func (e *Engine) exit(ctx context.Context, reason, auditKind string,
 			e.logf("exit: nothing left to close")
 			break
 		}
+		if e.identityBlocked && !e.verifiedRecoveryOwner(ctx) {
+			return ErrReconcileRequired
+		}
+		if l, ok := e.latched(LatchExit); ok {
+			e.exposure.EmergencyUnresolved = true
+			e.exposure.EmergencyReason = fmt.Sprintf("the exit for %s is LATCHED terminal (%s); it is not "+
+				"resent until the exchange state changes", l.Fingerprint, l.Reason)
+			e.logf("exit: %s", e.exposure.EmergencyReason)
+			return e.fail(errors.New("mvp: " + e.exposure.EmergencyReason))
+		}
 		e.exposure.State = SlotClosing
 		ack, err := e.venue.ClosePosition(ctx, e.exposure.Side, e.exposure.FilledBaseQty)
+		e.simReduction(ctx, OpExit, e.exposure.FilledBaseQty, ack, err)
 		// Every ACTUAL attempt is counted, including a failed one, and a
 		// protective exit is never charged against the ENTRY quota.
 		e.accounting.RecordOrderAttempt(true)
@@ -1542,6 +1761,11 @@ func (e *Engine) exit(ctx context.Context, reason, auditKind string,
 					fmt.Sprintf("a %s completed at the venue but its audit record failed", auditKind))
 			}
 			e.logf("exit attempt %d closed %.8f", i, ack.FilledBaseQty)
+			if e.identityBlocked {
+				if _, rerr := e.Reconcile(ctx); rerr != nil {
+					return rerr
+				}
+			}
 			if e.exposure.FilledBaseQty == 0 {
 				break
 			}
@@ -1596,6 +1820,9 @@ func (e *Engine) exit(ctx context.Context, reason, auditKind string,
 				"the venue definitively refused to close %.8f %s (%v); this needs resolution, not a resend",
 				e.exposure.FilledBaseQty, e.exposure.Side, err)
 			e.logf("exit attempt %d was definitively refused (%v); NOT resending", i, err)
+			if ClassifyVenueError(err) == VenueDefinitiveReject {
+				e.setLatch(ctx, LatchExit, err.Error())
+			}
 			if aerr := e.recorder.RecordAudit(ctx, AuditRecord{
 				SessionID: e.accounting.SessionID, IntentID: e.exposure.IntentID,
 				Kind: "EXIT_REFUSED_EMERGENCY", Detail: e.exposure.EmergencyReason, AtUTC: e.now().UTC(),

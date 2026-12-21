@@ -261,7 +261,7 @@ func cleanupRunFixtures(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
 func tradeSeries(tf string, prov Provenance) SeriesIdentity {
 	return SeriesIdentity{
 		Exchange: ExchangeBinance, MarketType: MarketTypeUSDMFutures,
-		Symbol: AllowedSymbol, ContractType: AllowedContractType,
+		Symbol: ActiveSymbol(), ContractType: ActiveContractType(),
 		SeriesKind: SeriesKindTrade, Timeframe: tf,
 		Environment: EnvironmentProductionPublic, SourceKind: SourceRESTPublic, Provenance: prov,
 	}
@@ -645,8 +645,8 @@ func TestFundingAndOpenInterestPersistAndRead(t *testing.T) {
 	// --- funding: actual events, observed intervals, no 8h assumption ---
 	mk := func(at time.Time, rate string) FundingEvent {
 		return FundingEvent{
-			Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures,
-			ContractType: AllowedContractType, Environment: EnvironmentProductionPublic,
+			Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures,
+			ContractType: ActiveContractType(), Environment: EnvironmentProductionPublic,
 			SourceKind: SourceRESTPublic, FundingTime: at,
 			FundingRate: MustParseDec(rate), Settlement: FundingSettled,
 			SourcePayloadSHA: fmt.Sprintf("f-%d", at.Unix()),
@@ -682,7 +682,7 @@ func TestFundingAndOpenInterestPersistAndRead(t *testing.T) {
 	}
 
 	asOf := events[1].Temporal.AvailabilityAt.Add(time.Minute)
-	fsnap, err := store.FundingEventsAsOf(ctx, AllowedSymbol, win, win.Add(24*time.Hour), asOf)
+	fsnap, err := store.FundingEventsAsOf(ctx, ActiveSymbol(), win, win.Add(24*time.Hour), asOf)
 	if err != nil {
 		t.Fatalf("funding snapshot: %v", err)
 	}
@@ -703,8 +703,8 @@ func TestFundingAndOpenInterestPersistAndRead(t *testing.T) {
 		at := oiBase.Add(time.Duration(i) * 5 * time.Minute)
 		v := MustParseDec(fmt.Sprintf("1234.%03d", i))
 		obs = append(obs, OpenInterestObservation{
-			Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures,
-			ContractType: AllowedContractType, Environment: EnvironmentProductionPublic,
+			Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures,
+			ContractType: ActiveContractType(), Environment: EnvironmentProductionPublic,
 			SourceKind: SourceRESTPublic, Period: TF5m.Code, ObservedEventAt: at,
 			OpenInterestBase: &v, Unit: OIUnitBaseContracts,
 			SourcePayloadSHA: fmt.Sprintf("oi-%d", at.Unix()),
@@ -736,8 +736,8 @@ func TestFundingAndOpenInterestPersistAndRead(t *testing.T) {
 	mixed := append([]OpenInterestObservation{}, obs...)
 	q := MustParseDec("99.5")
 	mixed = append(mixed, OpenInterestObservation{
-		Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures,
-		ContractType: AllowedContractType, Environment: EnvironmentProductionPublic,
+		Symbol: ActiveSymbol(), MarketType: MarketTypeUSDMFutures,
+		ContractType: ActiveContractType(), Environment: EnvironmentProductionPublic,
 		SourceKind: SourceRESTPublic, Period: TF5m.Code,
 		ObservedEventAt: oiBase.Add(15 * time.Minute), OpenInterestQuote: &q,
 		Unit: OIUnitQuoteUSDT, SourcePayloadSHA: "oi-mixed",
@@ -751,7 +751,7 @@ func TestFundingAndOpenInterestPersistAndRead(t *testing.T) {
 	}
 
 	oiAsOf := obs[len(obs)-1].Temporal.AvailabilityAt.Add(time.Minute)
-	osnap, err := store.OpenInterestAsOf(ctx, AllowedSymbol, TF5m.Code, OIUnitBaseContracts,
+	osnap, err := store.OpenInterestAsOf(ctx, ActiveSymbol(), TF5m.Code, OIUnitBaseContracts,
 		oiBase, oiBase.Add(time.Hour), oiAsOf)
 	if err != nil {
 		t.Fatalf("open interest snapshot: %v", err)
@@ -764,7 +764,7 @@ func TestFundingAndOpenInterestPersistAndRead(t *testing.T) {
 	}
 
 	// Aggregates live in their own table and are always derived.
-	asnap, err := store.OpenInterestAggregatesAsOf(ctx, AllowedSymbol, TF15m.Code, OIUnitBaseContracts,
+	asnap, err := store.OpenInterestAggregatesAsOf(ctx, ActiveSymbol(), TF15m.Code, OIUnitBaseContracts,
 		aggs[0].WindowOpen, aggs[0].WindowOpen.Add(time.Hour), aggAsOf.Add(time.Hour))
 	if err != nil {
 		t.Fatalf("aggregate snapshot: %v", err)

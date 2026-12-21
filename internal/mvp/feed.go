@@ -56,6 +56,7 @@ type StreamDialer func(ctx context.Context) (BarStream, error)
 
 // Feed keeps the bounded closed-bar window.
 type Feed struct {
+	guard  *trialBook
 	online bool
 	mu     sync.Mutex
 	cfg    *Config
@@ -113,7 +114,8 @@ func (f *Feed) Bars() []Bar {
 
 // klineEvent is the venue's kline payload, in both plain and combined form.
 type klineEvent struct {
-	Data *struct {
+	Stream string `json:"stream"`
+	Data   *struct {
 		EventTime int64    `json:"E"`
 		Symbol    string   `json:"s"`
 		Kline     klineRow `json:"k"`
@@ -159,6 +161,9 @@ func (f *Feed) Apply(msg StreamMessage) (bool, error) {
 	}
 	if row == nil {
 		return false, fmt.Errorf("mvp: stream payload carries no kline")
+	}
+	if (ev.Stream != "" && ev.Stream != strings.ToLower(f.cfg.Account.Symbol)+"@kline_"+f.cfg.Feed.Timeframe) || (outerSymbol != "" && outerSymbol != f.cfg.Account.Symbol) || (ev.Symbol != "" && ev.Symbol != f.cfg.Account.Symbol) {
+		return false, ErrInvalidMarketData
 	}
 	if row.Symbol == "" {
 		row.Symbol = outerSymbol
@@ -321,6 +326,12 @@ func (f *Feed) Run(ctx context.Context, dial StreamDialer,
 		stream, err := dial(ctx)
 		if err != nil {
 			f.Reconnects++
+			// A dial that failed BECAUSE the context ended is not a reconnect
+			// to schedule: shutdown has begun, so no further backoff and no
+			// further reconciliation read is started (EXT-R3-01/EXT-R3-03).
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
 			if serr := sleep(ctx, backoff); serr != nil {
 				return serr
 			}
@@ -343,6 +354,12 @@ func (f *Feed) Run(ctx context.Context, dial StreamDialer,
 				f.mu.Unlock()
 				_ = stream.Close()
 				f.Reconnects++
+				// A stream that ended BECAUSE the context ended is a shutdown,
+				// not a gap to repair: nothing is read or slept for afterwards
+				// (EXT-R3-01/EXT-R3-03).
+				if cerr := ctx.Err(); cerr != nil {
+					return cerr
+				}
 				// A closed stream is expected; reconcile what the gap cost.
 				_ = f.Reconcile(ctx)
 				nextReconcile = f.now().UTC().Add(*f.cfg.Feed.ReconcileInterval)
@@ -352,7 +369,15 @@ func (f *Feed) Run(ctx context.Context, dial StreamDialer,
 				backoff = nextBackoff(backoff, maxBackoff)
 				break
 			}
-			if _, aerr := f.Apply(msg); aerr != nil {
+			_, aerr := f.Apply(msg)
+			if f.guard != nil {
+				if aerr != nil {
+					f.guard.rejectWS()
+				} else {
+					f.verifyStream(ctx, msg)
+				}
+			}
+			if aerr != nil {
 				// A malformed payload is dropped and noted, never fatal.
 				f.mu.Lock()
 				f.Notes = append(f.Notes, "dropped one unusable stream payload")
@@ -407,4 +432,44 @@ func (f *Feed) Usable() (bool, []string) {
 		why = append(why, "the window has never been reconciled against REST")
 	}
 	return len(why) == 0, why
+}
+
+func (b *trialBook) rejectWS() { b.mu.Lock(); b.wsInvalid = true; b.mu.Unlock() }
+func (f *Feed) verifyStream(ctx context.Context, msg StreamMessage) {
+	b := f.guard
+	var ev klineEvent
+	if json.Unmarshal(msg, &ev) != nil {
+		b.rejectWS()
+		return
+	}
+	row := ev.Kline
+	if ev.Data != nil {
+		row = &ev.Data.Kline
+	}
+	if row == nil || row.Interval != "15m" || row.Symbol != "XAUUSDT" {
+		b.rejectWS()
+		return
+	}
+	if !row.Final {
+		return
+	}
+	bar, err := barFromRow(*row)
+	if err != nil || ValidateBar(bar, "XAUUSDT", f.tf, f.now().UTC()) != nil {
+		b.rejectWS()
+		return
+	}
+	bars, err := f.rest.ClosedBars(ctx, bar.OpenTimeUTC, bar.CloseTimeExclusive)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err != nil || len(bars) != 1 || (!b.wsMatched && !b.now().Before(b.wsUntil)) {
+		b.wsInvalid = true
+		return
+	}
+	rest := bars[0]
+	rest.Source = bar.Source
+	if rest != bar {
+		b.wsInvalid = true
+		return
+	}
+	b.wsMatched = true
 }

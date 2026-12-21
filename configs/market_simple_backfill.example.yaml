@@ -19,8 +19,10 @@ config_version: "simple-backfill-r1"
 identity:
   exchange: binance
   market_type: futures_usdm
-  symbol: BTCUSDT
-  contract_type: PERPETUAL
+  # The ACTIVE asset. BTCUSDT/PERPETUAL rows stay readable as history and are
+  # never collected under this configuration.
+  symbol: XAUUSDT
+  contract_type: TRADIFI_PERPETUAL
   environment: production_public
 
 streams:

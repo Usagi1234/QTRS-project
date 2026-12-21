@@ -1,5 +1,5 @@
 // Package mvp is the Accelerated Demo MVP decision, risk and execution core
-// for QTRS-DEMO-MVP-001 (BTCUSDT USDⓈ-M PERPETUAL, DEMO ONLY).
+// for QTRS-DEMO-MVP-001 (XAUUSDT USDⓈ-M TRADIFI_PERPETUAL, DEMO ONLY).
 //
 // Three rules shape every type in this package:
 //
@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"qtrs/internal/market"
 )
 
 // ErrConfigInvalid is the single sentinel for a configuration that cannot be
@@ -45,8 +47,7 @@ type EntryPolicy struct {
 // position mode are checked, never changed.
 type AccountPolicy struct {
 	Symbol string `yaml:"symbol"`
-	// ExpectedLeverage is the leverage the Owner has already set on the Demo
-	// account. A mismatch blocks new entries and is never corrected here.
+	// ExpectedLeverage sets the offline example. Runtime sizing requires a fresh verified value in range.
 	ExpectedLeverage *int `yaml:"expected_leverage"`
 	// ExpectedMarginType is CROSSED or ISOLATED, as already set by the Owner.
 	ExpectedMarginType string `yaml:"expected_margin_type"`
@@ -101,6 +102,87 @@ type RiskPolicy struct {
 	MinNotionalBufferQuote *float64 `yaml:"min_notional_buffer_quote"`
 	// FlattenPolicy decides what happens when protection cannot be placed.
 	FlattenPolicy *FlattenPolicy `yaml:"flatten_policy"`
+	// Capital is the affordability policy: the fixed reserve, the all-in
+	// admission estimate budget, the cost assumptions, the funding settlement
+	// cap and the planned holding window. Before it existed, nothing in the
+	// sizing path read a balance at all.
+	Capital *CapitalPolicy `yaml:"capital"`
+}
+
+// CapitalPolicy holds the affordability amounts.
+//
+// Every value is a CONFIGURABLE EXPERIMENTAL DEFAULT, not a proven strategy.
+// The amounts are absolute quote (USDT) figures, because capital-relative
+// rules have no representation anywhere else in this configuration: a "2 % of
+// capital" rule could not be enforced by any existing gate. Capital itself is
+// read fresh at admission and a predicate refuses when the fixed set no longer
+// fits.
+type CapitalPolicy struct {
+	// CapitalTHB is the Owner's capital in THB. It is converted to quote
+	// units at the Owner-supplied FX rate, and is used ONLY to test whether
+	// the fixed quote amounts still fit.
+	CapitalTHB *float64 `yaml:"capital_thb"`
+	// CapitalReserveQuote is fixed and untouchable: usable capital is
+	// min(capital, available margin) MINUS this reserve.
+	CapitalReserveQuote *float64 `yaml:"capital_reserve_quote"`
+	// AllInPerTradeBudgetQuote bounds the per-trade admission ESTIMATE of
+	// stop loss plus fees plus slippage plus permitted funding. It is an
+	// admission estimate budget, NOT a cost ceiling: gap, actual exit
+	// slippage and actual funding can exceed it after admission.
+	AllInPerTradeBudgetQuote *float64 `yaml:"all_in_per_trade_budget_quote"`
+	// AssumedFeeBpsPerSide is the Owner-approved conservative fee assumption,
+	// used while no signed fee read is authorized. It is carried as ASSUMED
+	// and never presented as observed, and an observed fee ABOVE it refuses
+	// admission: it is a floor on cost, not a cap on reality.
+	AssumedFeeBpsPerSide *float64 `yaml:"assumed_fee_bps_per_side"`
+	// AssumedSlippageBpsPerSide is the per-side slippage allowance of the
+	// estimate. It matches the max_slippage_bps gate by default.
+	AssumedSlippageBpsPerSide *float64 `yaml:"assumed_slippage_bps_per_side"`
+	// FundingCapRateBps is the venue's funding-rate cap per settlement. A
+	// larger value read fresh at admission overrides it upward, never down.
+	FundingCapRateBps *float64 `yaml:"funding_cap_rate_bps"`
+	// MaxFundingSettlementsPerPosition is an INDEPENDENT predicate, not a
+	// figure derived from the all-in budget: at a small size two settlements
+	// fit inside the budget easily, so raising the budget must not admit a
+	// second settlement. It is a PLANNED cap, not a hard guarantee.
+	MaxFundingSettlementsPerPosition *int `yaml:"max_funding_settlements_per_position"`
+	// MaxHoldingDuration is measured from the first proven fill of the
+	// position EPISODE: holding_deadline = first proven fill + this. It is a
+	// planned deadline, not a guarantee of being flat.
+	MaxHoldingDuration *time.Duration `yaml:"max_holding_duration"`
+	// CloseoutLead is how early closeout begins:
+	// closeout_start = holding_deadline - this.
+	CloseoutLead *time.Duration `yaml:"closeout_lead"`
+	// FXRateValidity bounds how old an Owner-supplied THB/USD rate may be at
+	// admission. Outside the window admission refuses and asks for a fresh
+	// rate; a stale rate is never silently reused.
+	FXRateValidity *time.Duration `yaml:"fx_rate_validity"`
+	// FXRateTHBPerUSD, FXRateObservedAtUTC and FXRateSource are the
+	// OWNER-SUPPLIED rate, its observation time and its provenance. They are
+	// OPTIONAL on purpose: this package adds no FX provider, so a
+	// configuration that carries no rate simply admits no entry, and says so,
+	// rather than inventing one. When they are present they are validated at
+	// every admission against FXRateValidity, and a rate outside that window
+	// refuses rather than being silently reused.
+	FXRateTHBPerUSD     *float64   `yaml:"fx_rate_thb_per_usd"`
+	FXRateObservedAtUTC *time.Time `yaml:"fx_rate_observed_at_utc"`
+	FXRateSource        *string    `yaml:"fx_rate_source"`
+}
+
+// OwnerFX returns the Owner-supplied FX rate of the policy, if the Owner
+// supplied one. The second result is false when no rate is configured, which
+// is NOT an error in the configuration: it means no entry can be admitted
+// until a fresh rate is supplied.
+func (c *CapitalPolicy) OwnerFX() (FXRate, bool) {
+	if c == nil || c.FXRateTHBPerUSD == nil || c.FXRateObservedAtUTC == nil || c.FXRateSource == nil {
+		return FXRate{}, false
+	}
+	return FXRate{
+		RateTHBPerUSD: *c.FXRateTHBPerUSD,
+		ObservedAtUTC: c.FXRateObservedAtUTC.UTC(),
+		Source:        *c.FXRateSource,
+		Label:         EvidenceOwnerSupplied,
+	}, true
 }
 
 // FlattenPolicy bounds the emergency exit. It is deliberately explicit and
@@ -117,6 +199,20 @@ type FlattenPolicy struct {
 	// FlattenRetryBackoff is the wait between those attempts.
 	FlattenRetryBackoff *time.Duration `yaml:"flatten_retry_backoff"`
 }
+
+// Approved experimental leverage range for the active asset.
+//
+// These are CONFIGURABLE EXPERIMENTAL DEFAULTS, not a proven strategy and not
+// a venue limit. Below the minimum, the usable capital cannot carry the
+// venue's minimum notional at all, so every admission would refuse for a
+// reason that is really a configuration mistake; above the maximum, the
+// configured stop distance sits inside the liquidation band, where the stop is
+// no longer the thing that limits the loss. Leverage itself is VERIFIED
+// against the venue and is never set by this process.
+const (
+	MinApprovedLeverage = 3
+	MaxApprovedLeverage = 20
+)
 
 // Flatten policy values.
 const (
@@ -150,9 +246,38 @@ type AIPolicy struct {
 	ProvidersEnabled *bool `yaml:"providers_enabled"`
 }
 
+// Control authorization modes (EXT-R7-01).
+//
+// ControlAuthorizationOwnerUser is the historic policy and stays the DEFAULT:
+// one configured Owner user id is the only identity a control command is
+// accepted from. ControlAuthorizationChannelMembers is the Owner-requested
+// alternative: any signed human interaction identity delivered inside the
+// EXACT approved application, guild and channel may issue the SAME existing
+// commands. It widens the identity check only; the signature, freshness,
+// application, guild, channel, replay, stage, risk, loss, deadline and budget
+// gates are untouched, and approval authority outside the runtime remains the
+// Owner's alone.
+const (
+	ControlAuthorizationOwnerUser      = "owner_user"
+	ControlAuthorizationChannelMembers = "channel_members"
+)
+
 // DiscordPolicy is the owner-scoped control surface.
 type DiscordPolicy struct {
-	// OwnerUserID is the ONLY identity allowed to issue control commands.
+	// ControlAuthorization selects WHICH signed identities may issue control
+	// commands: "owner_user" (default, and what every shipped configuration
+	// keeps) or "channel_members". An empty value means "owner_user", so an
+	// existing configuration keeps the stricter policy without being edited.
+	//
+	// This is NOT a membership lookup: nothing here calls Discord to ask who
+	// is in the channel. The trust comes from the signed interaction itself —
+	// Discord only delivers an interaction whose channel the caller could use,
+	// and the receiver pins the application, guild and channel exactly — so the
+	// authorized set is "whoever the Owner lets into that one channel".
+	ControlAuthorization string `yaml:"control_authorization"`
+	// OwnerUserID is the identity allowed to issue control commands under the
+	// "owner_user" policy, and is required by it. Under "channel_members" it is
+	// optional and, when present, is still an authorized identity.
 	OwnerUserID string `yaml:"owner_user_id"`
 	// ChannelID is the only channel control is accepted from.
 	ChannelID string `yaml:"channel_id"`
@@ -178,6 +303,64 @@ type DiscordPolicy struct {
 	// CommandTimeout bounds one command's handling.
 	CommandTimeout *time.Duration `yaml:"command_timeout"`
 }
+
+// controlMode returns the effective control-authorization policy. An unset
+// value is the historic owner-only policy.
+func (d *DiscordPolicy) controlMode() string {
+	switch strings.ToLower(strings.TrimSpace(d.ControlAuthorization)) {
+	case ControlAuthorizationChannelMembers:
+		return ControlAuthorizationChannelMembers
+	default:
+		return ControlAuthorizationOwnerUser
+	}
+}
+
+// channelScopedControl reports whether control is authorized by channel scope
+// rather than by the single Owner user id.
+func (d *DiscordPolicy) channelScopedControl() bool {
+	return d.controlMode() == ControlAuthorizationChannelMembers
+}
+
+// authorizedControlUser is the ONE identity predicate of the control surface.
+// Every path that decides whether a command may be applied — the transport
+// scope check, the safety reservation class and the controller's own
+// authorization — reads it, so they can never disagree.
+//
+// It authorizes an IDENTITY only. The caller remains responsible for the
+// application, guild and channel bindings, the signature, the freshness and the
+// replay check: an authorized identity outside the approved channel is still
+// refused.
+func (d *DiscordPolicy) authorizedControlUser(userID string) bool {
+	id := strings.TrimSpace(userID)
+	if id == "" {
+		return false
+	}
+	if d.channelScopedControl() {
+		return true
+	}
+	return id == strings.TrimSpace(d.OwnerUserID)
+}
+
+// controlCaller is the identity an IN-PROCESS caller attaches to a control
+// command it synthesizes (the loopback, the rehearsal runner, the simulator).
+// It is the Owner id when one is configured, so nothing about the existing
+// behaviour changes, and a fixed local identity when the channel-scoped policy
+// leaves the Owner id unset. It is never an identity that arrives over the
+// network.
+func (d *DiscordPolicy) controlCaller() string {
+	if id := strings.TrimSpace(d.OwnerUserID); id != "" {
+		return id
+	}
+	if d.channelScopedControl() {
+		return localControlUserID
+	}
+	return ""
+}
+
+// localControlUserID is the in-process control identity. It contains characters
+// a Discord snowflake cannot, so it can never collide with a real user id that
+// arrives over the transport.
+const localControlUserID = "local:in-process-control"
 
 // FeedPolicy bounds the market-data feed that decisions depend on.
 type FeedPolicy struct {
@@ -248,6 +431,9 @@ func bad(field, why string) error {
 
 // Validate refuses any configuration that is incomplete or out of this task's
 // approved scope. It never fills a value in.
+// maxCommandTimeout keeps every interaction answer inside Discord's 3s window.
+const maxCommandTimeout = 2500 * time.Millisecond
+
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.ConfigVersion) == "" {
 		return missing("config_version")
@@ -275,14 +461,19 @@ func (c *Config) validateAccount() error {
 	if a == nil {
 		return missing("account")
 	}
-	if a.Symbol != "BTCUSDT" {
-		return bad("account.symbol", "must be BTCUSDT: no other symbol is in scope")
+	if a.Symbol != market.ActiveSymbol() {
+		return bad("account.symbol", "must be "+market.ActiveSymbol()+": the active asset is the only symbol in scope")
 	}
 	if a.ExpectedLeverage == nil {
 		return missing("account.expected_leverage")
 	}
-	if *a.ExpectedLeverage < 1 {
-		return bad("account.expected_leverage", "must be at least 1")
+	if *a.ExpectedLeverage < MinApprovedLeverage || *a.ExpectedLeverage > MaxApprovedLeverage {
+		return bad("account.expected_leverage", fmt.Sprintf(
+			"must be within the approved experimental range %d..%d for the active asset: below %d the usable "+
+				"capital cannot carry the venue's minimum notional, and above %d the stop distance is inside "+
+				"the liquidation band. These bounds are a CONFIGURABLE EXPERIMENTAL DEFAULT, not a proven "+
+				"setting, and leverage is verified, never set by this process",
+			MinApprovedLeverage, MaxApprovedLeverage, MinApprovedLeverage, MaxApprovedLeverage))
 	}
 	switch a.ExpectedMarginType {
 	case "CROSSED", "ISOLATED":
@@ -412,6 +603,108 @@ func (c *Config) validateRisk() error {
 	if *fp.FlattenRetryBackoff <= 0 {
 		return bad("risk.flatten_policy.flatten_retry_backoff", "must be greater than zero")
 	}
+	return c.validateCapital()
+}
+
+// validateCapital checks the affordability policy. Every value is mandatory:
+// an absent reserve or an absent budget would turn a predicate into a no-op,
+// which is exactly the defect this block was added to remove.
+func (c *Config) validateCapital() error {
+	cp := c.Risk.Capital
+	if cp == nil {
+		return missing("risk.capital")
+	}
+	type pf struct {
+		name string
+		v    *float64
+	}
+	for _, f := range []pf{
+		{"risk.capital.capital_thb", cp.CapitalTHB},
+		{"risk.capital.capital_reserve_quote", cp.CapitalReserveQuote},
+		{"risk.capital.all_in_per_trade_budget_quote", cp.AllInPerTradeBudgetQuote},
+		{"risk.capital.assumed_fee_bps_per_side", cp.AssumedFeeBpsPerSide},
+		{"risk.capital.assumed_slippage_bps_per_side", cp.AssumedSlippageBpsPerSide},
+		{"risk.capital.funding_cap_rate_bps", cp.FundingCapRateBps},
+	} {
+		if f.v == nil {
+			return missing(f.name)
+		}
+		if err := requireFinite(*f.v, f.name); err != nil {
+			return bad(f.name, "must be a finite number: a non-finite bound silently disables every "+
+				"comparison made against it")
+		}
+		if *f.v <= 0 {
+			return bad(f.name, "must be greater than zero: zero is not 'unlimited'")
+		}
+	}
+	if cp.MaxFundingSettlementsPerPosition == nil {
+		return missing("risk.capital.max_funding_settlements_per_position")
+	}
+	if *cp.MaxFundingSettlementsPerPosition < 0 {
+		return bad("risk.capital.max_funding_settlements_per_position", "cannot be negative")
+	}
+	for _, f := range []struct {
+		name string
+		v    *time.Duration
+	}{
+		{"risk.capital.max_holding_duration", cp.MaxHoldingDuration},
+		{"risk.capital.closeout_lead", cp.CloseoutLead},
+		{"risk.capital.fx_rate_validity", cp.FXRateValidity},
+	} {
+		if f.v == nil {
+			return missing(f.name)
+		}
+		if *f.v <= 0 {
+			return bad(f.name, "must be greater than zero")
+		}
+	}
+	// The Owner-supplied FX rate is optional, but a PARTIAL one is a
+	// configuration error: a rate without its observation time or its source
+	// cannot be aged or attributed, and admission would have to guess.
+	fxParts := 0
+	for _, present := range []bool{cp.FXRateTHBPerUSD != nil, cp.FXRateObservedAtUTC != nil,
+		cp.FXRateSource != nil} {
+		if present {
+			fxParts++
+		}
+	}
+	if fxParts != 0 && fxParts != 3 {
+		return bad("risk.capital.fx_rate_thb_per_usd",
+			"an Owner-supplied FX rate needs all three of fx_rate_thb_per_usd, "+
+				"fx_rate_observed_at_utc and fx_rate_source, or none of them: a rate that cannot be aged "+
+				"or attributed is not evidence")
+	}
+	if fxParts == 3 {
+		if err := requireFinite(*cp.FXRateTHBPerUSD, "risk.capital.fx_rate_thb_per_usd"); err != nil {
+			return err
+		}
+		if *cp.FXRateTHBPerUSD <= 0 {
+			return bad("risk.capital.fx_rate_thb_per_usd", "must be greater than zero")
+		}
+		if cp.FXRateObservedAtUTC.IsZero() {
+			return bad("risk.capital.fx_rate_observed_at_utc", "must be a real observation time")
+		}
+		if strings.TrimSpace(*cp.FXRateSource) == "" {
+			return bad("risk.capital.fx_rate_source", "must name where the rate came from")
+		}
+	}
+	if *cp.CloseoutLead >= *cp.MaxHoldingDuration {
+		return bad("risk.capital.closeout_lead",
+			"must be shorter than risk.capital.max_holding_duration: closeout starts inside the holding "+
+				"window, at holding_deadline minus this lead")
+	}
+	// The stop-only risk budget is the sizer's target; the all-in estimate
+	// adds fees, slippage and funding on top of it, so a budget below the risk
+	// per trade could never be satisfied by any size the sizer produces.
+	if *cp.AllInPerTradeBudgetQuote <= *c.Risk.RiskPerTradeQuote {
+		return bad("risk.capital.all_in_per_trade_budget_quote",
+			"must exceed risk.risk_per_trade_quote: the all-in estimate is the stop-only risk PLUS fees, "+
+				"slippage and funding, so a smaller budget admits nothing")
+	}
+	// No static reserve-versus-capital check is made here on purpose: the
+	// reserve is quote (USDT) and capital_thb is THB, so the two are only
+	// comparable after an FX rate that is supplied at admission, not in this
+	// file. Admission refuses when usable capital is not positive.
 	return nil
 }
 
@@ -490,8 +783,32 @@ func (c *Config) validateDiscord() error {
 	if d == nil {
 		return missing("discord")
 	}
-	if strings.TrimSpace(d.OwnerUserID) == "" {
-		return missing("discord.owner_user_id")
+	// The control-authorization policy is validated first: it decides whether
+	// the Owner user id is required, and an unrecognised value must never fall
+	// back to the wider policy by accident.
+	switch strings.ToLower(strings.TrimSpace(d.ControlAuthorization)) {
+	case "", ControlAuthorizationOwnerUser:
+		if strings.TrimSpace(d.OwnerUserID) == "" {
+			return missing("discord.owner_user_id")
+		}
+	case ControlAuthorizationChannelMembers:
+		// Channel-scoped control is only as narrow as its bindings, so the
+		// application and the guild must BOTH be pinned exactly. Without them
+		// a channel id alone is not a scope: channel ids are not unique to an
+		// installation the Owner controls.
+		if strings.TrimSpace(d.ApplicationID) == "" {
+			return bad("discord.control_authorization",
+				"channel_members requires discord.application_id: channel-scoped control must be bound to "+
+					"exactly one application")
+		}
+		if strings.TrimSpace(d.GuildID) == "" {
+			return bad("discord.control_authorization",
+				"channel_members requires discord.guild_id: channel-scoped control must be bound to exactly "+
+					"one server")
+		}
+	default:
+		return bad("discord.control_authorization",
+			"must be \"owner_user\" or \"channel_members\"")
 	}
 	if strings.TrimSpace(d.ChannelID) == "" {
 		return missing("discord.channel_id")
@@ -508,6 +825,13 @@ func (c *Config) validateDiscord() error {
 	}
 	if *d.CommandTimeout <= 0 {
 		return bad("discord.command_timeout", "must be greater than zero")
+	}
+	// Discord requires the initial interaction response within 3 seconds. A
+	// longer bound would let a busy cycle turn a signed /stop into a timeout
+	// the Owner reads as "not received".
+	if *d.CommandTimeout > maxCommandTimeout {
+		return bad("discord.command_timeout", "must be at most 2.5s: Discord expects the interaction "+
+			"response within 3s")
 	}
 	if strings.Contains(d.PublicKeyEnvVar, "://") || len(d.PublicKeyEnvVar) > 128 {
 		return bad("discord.public_key_env", "must name an environment variable")
@@ -637,11 +961,12 @@ func (c *Config) Resolved() map[string]any {
 			"providers_enabled":        *c.AI.ProvidersEnabled,
 		},
 		"discord": map[string]any{
-			"owner_user_id":   c.Discord.OwnerUserID,
-			"channel_id":      c.Discord.ChannelID,
-			"webhook_url_env": c.Discord.WebhookEnvVar,
-			"command_timeout": c.Discord.CommandTimeout.String(),
-			"secret_handling": "the webhook URL is read from the environment at send time and never stored",
+			"control_authorization": c.Discord.controlMode(),
+			"owner_user_id":         c.Discord.OwnerUserID,
+			"channel_id":            c.Discord.ChannelID,
+			"webhook_url_env":       c.Discord.WebhookEnvVar,
+			"command_timeout":       c.Discord.CommandTimeout.String(),
+			"secret_handling":       "the webhook URL is read from the environment at send time and never stored",
 		},
 		"feed": map[string]any{
 			"closed_candles_only":   *c.Feed.ClosedCandlesOnly,

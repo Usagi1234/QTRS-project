@@ -22,7 +22,7 @@ func warmupBars(t *testing.T, cfg *Config, n int) ([]Bar, time.Duration) {
 func TestSnapshotIsReadyWithABoundedWarmupAndNoNinetyDayRequirement(t *testing.T) {
 	cfg := freshConfig(t)
 	bars, tf := warmupBars(t, cfg, *cfg.Feed.WarmupBars)
-	s, err := BuildSnapshot(cfg, "BTCUSDT", tf, bars, fixedNow, false, false)
+	s, err := BuildSnapshot(cfg, "XAUUSDT", tf, bars, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -66,7 +66,7 @@ func TestSnapshotIsReadyWithABoundedWarmupAndNoNinetyDayRequirement(t *testing.T
 func TestDuplicateAndOutOfOrderBarsCannotChangeAnIndicator(t *testing.T) {
 	cfg := freshConfig(t)
 	bars, tf := warmupBars(t, cfg, *cfg.Feed.WarmupBars)
-	clean, err := BuildSnapshot(cfg, "BTCUSDT", tf, bars, fixedNow, false, false)
+	clean, err := BuildSnapshot(cfg, "XAUUSDT", tf, bars, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -84,7 +84,7 @@ func TestDuplicateAndOutOfOrderBarsCannotChangeAnIndicator(t *testing.T) {
 			messy = append(messy, dup)
 		}
 	}
-	got, err := BuildSnapshot(cfg, "BTCUSDT", tf, messy, fixedNow, false, false)
+	got, err := BuildSnapshot(cfg, "XAUUSDT", tf, messy, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestMissingBarsBlockWhenAboveThePolicyLimit(t *testing.T) {
 	// Remove four consecutive bars from the middle: four missing is above the
 	// configured maximum of two.
 	holed := append(append([]Bar{}, bars[:10]...), bars[14:]...)
-	s, err := BuildSnapshot(cfg, "BTCUSDT", tf, holed, fixedNow, false, false)
+	s, err := BuildSnapshot(cfg, "XAUUSDT", tf, holed, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestStaleAndFutureDatedSnapshotsAreRefused(t *testing.T) {
 	tf, _ := TimeframeDuration(cfg.Feed.Timeframe)
 
 	stale := SyntheticBars(*cfg.Feed.WarmupBars, tf, fixedNow.Add(-2*time.Hour), 100000, 25)
-	s, err := BuildSnapshot(cfg, "BTCUSDT", tf, stale, fixedNow, false, false)
+	s, err := BuildSnapshot(cfg, "XAUUSDT", tf, stale, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestStaleAndFutureDatedSnapshotsAreRefused(t *testing.T) {
 	}
 
 	future := SyntheticBars(*cfg.Feed.WarmupBars, tf, fixedNow.Add(time.Hour), 100000, 25)
-	s, err = BuildSnapshot(cfg, "BTCUSDT", tf, future, fixedNow, false, false)
+	s, err = BuildSnapshot(cfg, "XAUUSDT", tf, future, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -144,7 +144,7 @@ func TestStaleAndFutureDatedSnapshotsAreRefused(t *testing.T) {
 func TestIncompleteWarmupIsRefused(t *testing.T) {
 	cfg := freshConfig(t)
 	bars, tf := warmupBars(t, cfg, 5)
-	s, err := BuildSnapshot(cfg, "BTCUSDT", tf, bars, fixedNow, false, false)
+	s, err := BuildSnapshot(cfg, "XAUUSDT", tf, bars, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestIncompleteWarmupIsRefused(t *testing.T) {
 
 func TestNoBarsAtAllIsRefusedWithoutPanicking(t *testing.T) {
 	cfg := freshConfig(t)
-	s, err := BuildSnapshot(cfg, "BTCUSDT", 15*time.Minute, nil, fixedNow, false, false)
+	s, err := BuildSnapshot(cfg, "XAUUSDT", 15*time.Minute, nil, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestRequiredFundingOrOpenInterestBlocksReadinessExplicitly(t *testing.T) {
 	cfg.Feed.RequireOpenInterest = &yes
 	bars, tf := warmupBars(t, cfg, *cfg.Feed.WarmupBars)
 
-	s, err := BuildSnapshot(cfg, "BTCUSDT", tf, bars, fixedNow, false, false)
+	s, err := BuildSnapshot(cfg, "XAUUSDT", tf, bars, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestRequiredFundingOrOpenInterestBlocksReadinessExplicitly(t *testing.T) {
 
 	// With both present, readiness returns, and the strategy effect is explicit
 	// rather than inferred.
-	s, err = BuildSnapshot(cfg, "BTCUSDT", tf, bars, fixedNow, true, true)
+	s, err = BuildSnapshot(cfg, "XAUUSDT", tf, bars, fixedNow, true, true)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}

@@ -80,15 +80,24 @@ type InteractionReceiver struct {
 	seen map[string]time.Time
 
 	// Counters make the endpoint's behaviour auditable without logging bodies.
-	Accepted     int
-	Unverified   int
-	OutOfScope   int
-	Replays      int
-	Stale        int
-	Pings        int
-	LastHandled  string
-	LastRefusal  string
-	HandledNames []string
+	Accepted   int
+	Unverified int
+	OutOfScope int
+	Replays    int
+	Stale      int
+	Pings      int
+	// ProtocolRefusals counts the responses served from the fixed allowance
+	// above: every one of them is a refusal to a caller this endpoint could not
+	// authenticate, or the notice that the counted budget is spent.
+	ProtocolRefusals int
+	// BilledRefusals counts the refusals to a VERIFIED, fresh request whose
+	// answer was already charged to the Discord family. They are kept apart
+	// from the unauthenticated allowance above so neither bound is confused
+	// with the other (EXT-R4-05).
+	BilledRefusals int
+	LastHandled    string
+	LastRefusal    string
+	HandledNames   []string
 }
 
 // NewInteractionReceiver builds the receiver.
@@ -132,11 +141,13 @@ type interactionEnvelope struct {
 	Token         string `json:"token"`
 	Member        *struct {
 		User *struct {
-			ID string `json:"id"`
+			ID  string `json:"id"`
+			Bot bool   `json:"bot"`
 		} `json:"user"`
 	} `json:"member"`
 	User *struct {
-		ID string `json:"id"`
+		ID  string `json:"id"`
+		Bot bool   `json:"bot"`
 	} `json:"user"`
 	Data *struct {
 		Name    string `json:"name"`
@@ -155,6 +166,20 @@ func (e interactionEnvelope) userID() string {
 		return e.User.ID
 	}
 	return ""
+}
+
+// human reports whether the acting identity is a person rather than another
+// application. The channel-scoped policy authorizes the channel's HUMAN users,
+// so an interaction attributed to a bot account is out of scope even inside the
+// approved channel.
+func (e interactionEnvelope) human() bool {
+	if e.Member != nil && e.Member.User != nil {
+		return !e.Member.User.Bot
+	}
+	if e.User != nil {
+		return !e.User.Bot
+	}
+	return false
 }
 
 // ServeHTTP handles one interaction.
@@ -204,6 +229,42 @@ func (r *InteractionReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request
 		return
 	}
 
+	// Only a fresh, scoped safety command may use the final twelve replies.
+	// Every PONG costs one unit, including identical deliveries.
+	replay := false
+	if t := r.ctl.trial; t != nil {
+		name, id := "", ""
+		if env.Type == interactionApplicationCommand && env.Data != nil {
+			name, id = "/"+strings.ToLower(strings.TrimSpace(env.Data.Name)), env.ID
+		}
+		control := id != "" && (name == "/stop" || name == "/close-session") && r.inScope(&env)
+		ping := env.Type == interactionPing
+		if ping {
+			id = "ping:" + strings.ToLower(sig)
+		} else if id != "" {
+			id = "cmd:" + id
+		}
+		var err error
+		replay, err = t.interaction(id, control, ping || control || name == "/status")
+		if err != nil {
+			detail := "EXT-001: the Discord budget of this package is exhausted; nothing was done"
+			// A previously answered validation delivery needs no further body.
+			// This empty transport acknowledgement is never a new PONG.
+			if ping && replay {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			r.mu.Lock()
+			r.LastRefusal = "EXT-001 Discord budget exhausted"
+			r.mu.Unlock()
+			// The budget is spent, so no interaction reply is produced: the
+			// exhaustion notice itself would be one more unbudgeted response.
+			// It is reported through the bounded allowance instead.
+			r.refuse(w, http.StatusServiceUnavailable, detail)
+			return
+		}
+	}
+
 	// A PING is answered with a PONG and changes nothing. Discord sends it to
 	// validate the endpoint.
 	if env.Type == interactionPing {
@@ -214,16 +275,16 @@ func (r *InteractionReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request
 		return
 	}
 	if env.Type != interactionApplicationCommand || env.Data == nil {
-		r.refuse(w, http.StatusBadRequest, "unsupported interaction type")
+		r.refuseBilled(w, http.StatusBadRequest, "unsupported interaction type")
 		return
 	}
 
 	// 3. REPLAY. Every interaction id is handled at most once.
 	if env.ID == "" {
-		r.refuse(w, http.StatusBadRequest, "the interaction carries no id")
+		r.refuseBilled(w, http.StatusBadRequest, "the interaction carries no id")
 		return
 	}
-	if !r.remember(env.ID) {
+	if replay || !r.remember(env.ID) {
 		r.mu.Lock()
 		r.Replays++
 		r.LastRefusal = ErrInteractionReplay.Error()
@@ -236,14 +297,7 @@ func (r *InteractionReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request
 	//    application. The refusal is identical for every mismatch, so the
 	//    endpoint cannot be used to discover any of them.
 	d := r.cfg.Discord
-	inScope := env.userID() == d.OwnerUserID && env.ChannelID == d.ChannelID
-	if want := strings.TrimSpace(d.GuildID); want != "" && env.GuildID != want {
-		inScope = false
-	}
-	if want := strings.TrimSpace(d.ApplicationID); want != "" && env.ApplicationID != want {
-		inScope = false
-	}
-	if !inScope {
+	if !r.inScope(&env) {
 		r.mu.Lock()
 		r.OutOfScope++
 		r.LastRefusal = ErrInteractionScope.Error()
@@ -332,13 +386,84 @@ func (r *InteractionReceiver) remember(id string) bool {
 	return true
 }
 
+// inScope is the ONE scope predicate of the transport: an authorized control
+// identity, the channel and, when configured, the guild and the application.
+// Both the reservation class and the scope refusal read it, so they can never
+// disagree.
+//
+// Under the channel-scoped policy the authorized identity is any signed HUMAN
+// user of the approved channel (EXT-R7-01), which is why the channel, guild and
+// application comparisons below are the whole of the trust boundary and are
+// never relaxed.
+func (r *InteractionReceiver) inScope(env *interactionEnvelope) bool {
+	d := r.cfg.Discord
+	if !d.authorizedControlUser(env.userID()) || !env.human() || env.ChannelID != d.ChannelID {
+		return false
+	}
+	if d.channelScopedControl() {
+		// Channel-scoped control is bound to BOTH pinned identifiers; config
+		// validation requires them, and an unpinned one must never widen the
+		// scope at runtime.
+		if strings.TrimSpace(d.GuildID) == "" || strings.TrimSpace(d.ApplicationID) == "" {
+			return false
+		}
+	}
+	if want := strings.TrimSpace(d.GuildID); want != "" && env.GuildID != want {
+		return false
+	}
+	if want := strings.TrimSpace(d.ApplicationID); want != "" && env.ApplicationID != want {
+		return false
+	}
+	return true
+}
+
 func (r *InteractionReceiver) reply(w http.ResponseWriter, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+// Plain protocol refusals, including exhaustion notices for signed requests,
+// share a persistent body allowance. Bare HTTP statuses have no body cost.
+const extProtocolAllowance = 64
+
 func (r *InteractionReceiver) refuse(w http.ResponseWriter, status int, msg string) {
+	r.mu.Lock()
+	left := extProtocolAllowance - r.ProtocolRefusals
+	r.ProtocolRefusals++
+	r.mu.Unlock()
+	body := left > 0
+	if body && r.ctl != nil {
+		if t := r.ctl.trial; t != nil {
+			// A refusal is close-out work: it opens no exposure and touches no
+			// shared Discord object, so it stays permitted inside the declared
+			// grace and stops at its end like every other family.
+			err := t.reserve("protocol")
+			if err != nil {
+				err = t.reserveSafety("protocol")
+			}
+			if err != nil {
+				body = false
+			}
+		}
+	}
+	if !body {
+		w.WriteHeader(status)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, msg+"\n")
+}
+
+// refuseBilled answers a request whose signature and freshness were verified
+// and whose answer was ALREADY charged to the Discord family. It is bounded by
+// that reservation, so it must not be charged a second time to the separate
+// unauthenticated allowance.
+func (r *InteractionReceiver) refuseBilled(w http.ResponseWriter, status int, msg string) {
+	r.mu.Lock()
+	r.BilledRefusals++
+	r.mu.Unlock()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = io.WriteString(w, msg+"\n")

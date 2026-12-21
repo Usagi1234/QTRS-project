@@ -15,7 +15,7 @@ import (
 func testEntryRequest() AIRequest {
 	return AIRequest{
 		RequestID: "air-test-entry", Purpose: PurposeEntryProposal, SnapshotID: "snap-test",
-		SessionID: "s1", Symbol: "BTCUSDT", Timeframe: "15m", PromptVersion: PromptVersion,
+		SessionID: "s1", Symbol: "XAUUSDT", Timeframe: "15m", PromptVersion: PromptVersion,
 		RequestedUTC: fixedNow, TTL: 5 * time.Minute,
 	}
 }
@@ -24,7 +24,7 @@ func testEntryRequest() AIRequest {
 // always builds it. An unbound brief can never authorize an entry, which is
 // asserted separately.
 func boundBrief() Brief {
-	return Brief{Context: testEntryRequest(), Symbol: "BTCUSDT", Timeframe: "15m"}
+	return Brief{Context: testEntryRequest(), Symbol: "XAUUSDT", Timeframe: "15m"}
 }
 
 // testManageRequest is the management counterpart; it names the position.
@@ -181,7 +181,7 @@ func TestAgreementCanBeDisabledExplicitlyByPolicy(t *testing.T) {
 func TestTheBriefCarriesNoIdentifierAndNoSecret(t *testing.T) {
 	cfg := freshConfig(t)
 	bars, tf := warmupBars(t, cfg, *cfg.Feed.WarmupBars)
-	s, err := BuildSnapshot(cfg, "BTCUSDT", tf, bars, fixedNow, false, false)
+	s, err := BuildSnapshot(cfg, "XAUUSDT", tf, bars, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -191,12 +191,34 @@ func TestTheBriefCarriesNoIdentifierAndNoSecret(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 	text := strings.ToLower(string(body))
+	// r3.0 labels the figures, and some honest labels legitimately contain a
+	// word that used to be scanned for on its own: "index_session_regime" holds
+	// "session" and "ORDERBOOK_EWMA" holds "order". A bare substring scan can
+	// therefore no longer separate a label from a leak, so the forbidden set is
+	// the identifier and credential FORMS, and the real identity values of a
+	// live call are checked separately below.
 	for _, forbidden := range []string{
-		"key", "secret", "token", "signature", "owner", "channel", "webhook", "account",
-		"session", "intent", "order", "client",
+		"api_key", "apikey", "secret", "token", "signature", "bearer", "password",
+		"owner_user", "channel_id", "webhook", "account", "session_id", "request_id",
+		"position_id", "snapshot_id", "intent", "client_order", "order_id", "listen",
 	} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("the model brief must not contain %q: %s", forbidden, body)
+		}
+	}
+	// The call's own identity is internal correlation only. It is excluded from
+	// the wire form, so none of its values may appear in the serialized brief.
+	b.Context = NewAIRequest(PurposeEntryProposal, s, "sess-identity-probe", "", fixedNow, time.Minute)
+	bound, err := json.Marshal(b)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, v := range []string{b.Context.RequestID, b.Context.SessionID, b.Context.SnapshotID} {
+		if v == "" {
+			t.Fatal("the probe must carry a real identity to be meaningful")
+		}
+		if strings.Contains(string(bound), v) {
+			t.Fatalf("the brief must not carry the call identity %q: %s", v, bound)
 		}
 	}
 }

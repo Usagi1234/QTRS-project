@@ -75,6 +75,7 @@ const systemPromptManage = "You are a position-review function. Read the JSON br
 
 // HTTPProvider is a real HTTP model provider.
 type HTTPProvider struct {
+	trial       *trialBook
 	AdapterName string
 	// Kind selects the wire format: ProviderOpenAI or ProviderAnthropic.
 	Kind string
@@ -172,6 +173,18 @@ func (p *HTTPProvider) key() (string, error) {
 	return v, nil
 }
 
+// providerBytesPerToken is the DELIBERATELY LOW bytes-per-token ratio used to
+// estimate a prompt before it is sent. Real tokenizers average about four
+// bytes per token for this kind of JSON, so three over-estimates the prompt and
+// the resulting bound is conservative.
+//
+// providerFramingTokens covers the role framing and the response-format
+// envelope the provider adds around the payload.
+const (
+	providerBytesPerToken = 3
+	providerFramingTokens = 64
+)
+
 // ProposeEntry asks for an entry decision.
 func (p *HTTPProvider) ProposeEntry(ctx context.Context, b Brief) (RawResponse, error) {
 	return p.ask(ctx, systemPrompt, b)
@@ -234,9 +247,42 @@ func (p *HTTPProvider) ask(ctx context.Context, system string, b Brief) (RawResp
 	if err != nil {
 		return RawResponse{}, fmt.Errorf("mvp: the %s request could not be built", p.AdapterName)
 	}
-	// Conservative byte bound plus framing allowance. Refuse an unbounded request.
-	if p.maxTotal > 0 && len(body)+128+p.MaxOutputTokens > p.maxTotal {
-		return RawResponse{}, ErrProviderUnavailable
+	// The per-call ceiling is a TOKEN ceiling, so the bound is computed in
+	// tokens: a conservative estimate of the prompt plus a fixed framing
+	// allowance plus the whole output the request may consume.
+	//
+	// EXT-R3-04: this compared request BYTES with a token cap, so a 1165-byte
+	// brief plus 1200 output tokens "exceeded" 2000 tokens and every accounted
+	// paid call was refused before transport. A bound in the wrong unit is not
+	// a tighter bound, it is a different bound: it refused what the budget
+	// allowed, and nothing noticed because the preflight bypassed this path.
+	if est := len(body)/providerBytesPerToken + providerFramingTokens + p.MaxOutputTokens; p.maxTotal > 0 &&
+		est > p.maxTotal {
+		return RawResponse{}, fmt.Errorf("%w: the %s request would need about %d tokens, above the "+
+			"per-call ceiling %d", ErrProviderUnavailable, p.AdapterName, est, p.maxTotal)
+	}
+	if p.trial != nil {
+		var fields map[string]any
+		if err = json.Unmarshal(body, &fields); err != nil {
+			return RawResponse{}, errTrial
+		}
+		delete(fields, "temperature")
+		if p.Kind == ProviderOpenAI {
+			fields["service_tier"] = "default"
+			fields["reasoning_effort"] = "low"
+			// Explicit mode with no breakpoints disables implicit prompt caching.
+			fields["prompt_cache_options"] = map[string]string{"mode": "explicit"}
+			delete(fields, "response_format")
+		} else {
+			fields["service_tier"] = "standard_only"
+			fields["speed"] = "standard"
+			fields["output_config"] = map[string]string{"effort": "low"}
+		}
+		body, err = json.Marshal(fields)
+		if err != nil || len(body) > 4200 || p.MaxOutputTokens != 1200 || p.MaxUSDPerToken != 0.00001 ||
+			!(p.Kind == ProviderOpenAI && p.Model == "gpt-6.2-sol" && p.Name() == "gpt" || p.Kind == ProviderAnthropic && p.Model == "claude-sonnet-5-5" && p.Name() == "claude") {
+			return RawResponse{}, errTrial
+		}
 	}
 	if p.testBase != nil {
 		u, perr := url.Parse(endpoint)
@@ -262,6 +308,21 @@ func (p *HTTPProvider) ask(ctx context.Context, system string, b Brief) (RawResp
 		req.Header.Set("anthropic-version", anthropicAPIVersion)
 	}
 
+	inputLimit := 4800
+	if p.trial != nil {
+		if p.Kind == ProviderAnthropic {
+			req.Header.Set("anthropic-version", "2026-10-21")
+		}
+		if g := p.trial.guard; g != nil {
+			inputLimit = g.liveBound(p.trial.now(), p.Name(), p.Model, body)
+			if inputLimit == 0 {
+				return RawResponse{}, errTrial
+			}
+		}
+		if err = p.trial.paid(p.Name()); err != nil {
+			return RawResponse{}, err
+		}
+	}
 	resp, derr := p.hc.Do(req)
 	if derr != nil {
 		// The URL and headers can carry the credential, so the transport error
@@ -285,12 +346,15 @@ func (p *HTTPProvider) ask(ctx context.Context, system string, b Brief) (RawResp
 		return RawResponse{}, fmt.Errorf("%w: %s answered HTTP %d", ErrProviderUnavailable, p.AdapterName,
 			resp.StatusCode)
 	}
-	switch p.Kind {
-	case ProviderOpenAI:
-		return parseOpenAI(raw)
-	default:
-		return parseAnthropic(raw)
+	parse := parseOpenAI
+	if p.Kind == ProviderAnthropic {
+		parse = parseAnthropic
 	}
+	answer, err := parse(raw)
+	if p.trial != nil && (err != nil || !p.trialUsage(raw, answer, inputLimit) || p.trial.usage(p.Name(), answer.TokensUsed) != nil) {
+		return RawResponse{}, errTrial
+	}
+	return answer, err
 }
 
 // parseOpenAI reads an OpenAI-compatible answer and its ACTUAL usage.
@@ -435,3 +499,39 @@ func parseStrictDecision(text string) (RawResponse, error) {
 }
 
 var _ Adapter = (*HTTPProvider)(nil)
+
+// A missing, contradictory or out-of-tier response leaves the paid reservation
+// unresolved. A subsequent retry must never turn that into zero cost.
+func (p *HTTPProvider) trialUsage(raw []byte, out RawResponse, inputLimit int) bool {
+	var u struct {
+		Model   string
+		Tier    string `json:"service_tier"`
+		Stop    string `json:"stop_reason"`
+		Choices []struct {
+			Finish string `json:"finish_reason"`
+		} `json:"choices"`
+		Usage struct {
+			Tier    string `json:"service_tier"`
+			Speed   string
+			In      int `json:"input_tokens"`
+			Out     int `json:"output_tokens"`
+			Write   int `json:"cache_creation_input_tokens"`
+			Read    int `json:"cache_read_input_tokens"`
+			Details struct {
+				Cached  int `json:"cached_tokens"`
+				Written int `json:"cache_write_tokens"`
+			} `json:"prompt_tokens_details"`
+			Prompt     int `json:"prompt_tokens"`
+			Completion int `json:"completion_tokens"`
+			Total      int `json:"total_tokens"`
+		}
+	}
+	if json.Unmarshal(raw, &u) != nil || u.Model != p.Model || !out.UsageReported {
+		return false
+	}
+	a := u.Usage
+	if p.Kind == ProviderOpenAI {
+		return a.Details.Cached == 0 && a.Details.Written == 0 && u.Tier == "default" && len(u.Choices) == 1 && u.Choices[0].Finish == "stop" && a.Prompt > 0 && a.Prompt <= inputLimit && a.Completion > 0 && a.Completion <= 1200 && a.Prompt+a.Completion == a.Total
+	}
+	return u.Stop == "end_turn" && a.Tier == "standard" && a.Speed == "standard" && a.Read == 0 && a.Write == 0 && a.In > 0 && a.In <= inputLimit && a.Out > 0 && a.Out <= 1200
+}

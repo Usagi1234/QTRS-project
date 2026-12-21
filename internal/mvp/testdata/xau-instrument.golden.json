@@ -1,0 +1,21 @@
+{
+  "symbol": "XAUUSDT",
+  "contract_type": "TRADIFI_PERPETUAL",
+  "asset_class": "COMMODITY",
+  "what_this_is": "a USDⓈ-M TradFi PERPETUAL FUTURE on gold, quoted and settled in USDT. It is NOT spot gold, NOT allocated metal, NOT a dated futures contract and NOT the XAU/USD pair of a bullion desk. It funds periodically and has no delivery.",
+  "base_unit": "XAU",
+  "quote_unit": "USDT",
+  "market_data_plane_host": "fapi.binance.com",
+  "execution_plane_host": "demo-fapi.binance.com",
+  "plane_note": "every market figure in this brief is read from the PUBLIC PRODUCTION plane (fapi.binance.com), while any execution happens on the separate DEMO plane (demo-fapi.binance.com). They are different hosts and different books: the production figures are context, not the prices an order would actually get.",
+  "last_close_price_type": "LAST_TRADED_PRICE (public kline close)",
+  "mark_price_type": "MARK_PRICE (venue mark, used for liquidation and PnL, not a traded price)",
+  "index_price_available": false,
+  "index_price_note": "NOT READ: this build reads no index-price endpoint, so the index price is unavailable and is not derived from the mark price.",
+  "observed_at_utc": "2026-12-09T15:00:00Z",
+  "observed_at_exchange_reference_et": "2026-12-09 10:00:00 EST (UTC-5)",
+  "index_session_regime": "STANDARD_INDEX",
+  "index_session_regime_basis": "the observation falls inside the weekly standard-index window (Sunday 18:00 ET to Friday 17:00 ET), computed in real Eastern Time with daylight saving",
+  "holiday_status": "UNVERIFIED: the exact holiday calendar and the index-regime exception mapping for this instrument are not read by this build. The weekly ET schedule below is NOT evidence of the regime on a holiday or on a non-regular session, and the data-age and spread gates are protection, not proof of index mode. Treat the regime as unconfirmed whenever a holiday is possible.",
+  "macro_context": "ABSENT: no macro input reaches this brief. Real yields, DXY, central-bank and ETF-flow context, the economic calendar and news are NOT provided and must not be assumed, recalled from training data, or treated as known."
+}

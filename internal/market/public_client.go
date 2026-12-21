@@ -85,7 +85,8 @@ func (e *VenueError) Is(target error) bool {
 // put one in, so a signed or credentialed public request is impossible by
 // construction rather than by review.
 type PublicClient struct {
-	hc *http.Client
+	trialDispatch func(string, string, url.Values) error
+	hc            *http.Client
 
 	// MaxBodyBytes caps every response body.
 	MaxBodyBytes int64
@@ -122,6 +123,19 @@ type PublicClient struct {
 	// client against a local httptest server. It is never set in production
 	// code paths; the production host stays a constant.
 	testBase *url.URL
+	// observedClock, when set, replaces the wall clock used to stamp
+	// observations and decide finality. Only the loopback constructor sets it
+	// (R3-06), so a fixed-clock loopback run judges finality on the same clock
+	// as the runtime; production always uses the wall clock.
+	observedClock func() time.Time
+}
+
+// observedNow is the instant an answer is observed at.
+func (c *PublicClient) observedNow() time.Time {
+	if c.observedClock != nil {
+		return c.observedClock().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // NewPublicClient builds a bounded, redirect-refusing public client.
@@ -262,6 +276,11 @@ func (c *PublicClient) get(ctx context.Context, path string, q url.Values) ([]by
 			}
 		}
 		c.RequestCount++
+		if c.trialDispatch != nil {
+			if e := c.trialDispatch("GET", path, q); e != nil {
+				return nil, e
+			}
+		}
 		resp, err := c.hc.Do(req)
 		if err != nil {
 			if errors.Is(err, ErrRedirectRefused) {
@@ -426,7 +445,8 @@ type ExchangeInfo struct {
 	PayloadSHA   string
 }
 
-// ExchangeInfo fetches public exchangeInfo and extracts BTCUSDT PERPETUAL.
+// ExchangeInfo fetches public exchangeInfo and extracts the ACTIVE asset
+// (symbol and contract type taken from the asset identity, never hardcoded).
 func (c *PublicClient) ExchangeInfo(ctx context.Context) (ExchangeInfo, error) {
 	body, err := c.get(ctx, PathExchangeInfo, url.Values{})
 	if err != nil {
@@ -452,13 +472,13 @@ func (c *PublicClient) ExchangeInfo(ctx context.Context) (ExchangeInfo, error) {
 	}
 	sum := sha256.Sum256(body)
 	out := ExchangeInfo{
-		ObservedAt: time.Now().UTC(),
+		ObservedAt: c.observedNow(),
 		RateLimits: raw.RateLimits,
 		PayloadSHA: hex.EncodeToString(sum[:]),
 	}
 	found := false
 	for _, s := range raw.Symbols {
-		if s.Symbol != AllowedSymbol || s.ContractType != AllowedContractType {
+		if s.Symbol != ActiveSymbol() || s.ContractType != string(ActiveContractType()) {
 			continue
 		}
 		found = true
@@ -494,7 +514,8 @@ func (c *PublicClient) ExchangeInfo(ctx context.Context) (ExchangeInfo, error) {
 		}
 	}
 	if !found {
-		return ExchangeInfo{}, fmt.Errorf("%w: BTCUSDT PERPETUAL absent from exchangeInfo", ErrVenuePayload)
+		return ExchangeInfo{}, fmt.Errorf("%w: %s %s absent from exchangeInfo",
+			ErrVenuePayload, ActiveSymbol(), string(ActiveContractType()))
 	}
 	return out, nil
 }
@@ -517,19 +538,36 @@ func klineQuery(symbol, interval string, startMs, endMs int64, limit int) url.Va
 	return q
 }
 
+// bindRequest records the request provenance of a payload that carries no
+// identity of its own. The host is the pinned constant, never a response
+// value, and the symbol is the one this process actually asked for.
+func bindRequest(path string, q url.Values, requestedAt time.Time, payloadSHA string) RequestBinding {
+	return RequestBinding{
+		Host:        PublicHost,
+		Path:        path,
+		Query:       q.Encode(),
+		Symbol:      q.Get("symbol"),
+		Interval:    q.Get("interval"),
+		RequestedAt: requestedAt,
+		PayloadSHA:  payloadSHA,
+	}
+}
+
 // TradeKlines fetches native trade candles for the given bounded window.
 func (c *PublicClient) TradeKlines(ctx context.Context, tf Timeframe, startMs, endMs int64, limit int) ([]TradeCandle, error) {
 	if err := ValidateLimit(PathKlines, limit); err != nil {
 		return nil, err
 	}
-	if err := RequireSymbolInScope(AllowedSymbol); err != nil {
+	if err := RequireSymbolInScope(ActiveSymbol()); err != nil {
 		return nil, err
 	}
 	series, err := NewPublicSeries(SeriesKindTrade, tf.Code, SourceRESTPublic, nativeOrDerived(tf))
 	if err != nil {
 		return nil, err
 	}
-	body, err := c.get(ctx, PathKlines, klineQuery(AllowedSymbol, tf.Code, startMs, endMs, limit))
+	query := klineQuery(ActiveSymbol(), tf.Code, startMs, endMs, limit)
+	requestedAt := c.observedNow()
+	body, err := c.get(ctx, PathKlines, query)
 	if err != nil {
 		return nil, err
 	}
@@ -537,9 +575,13 @@ func (c *PublicClient) TradeKlines(ctx context.Context, tf Timeframe, startMs, e
 	if err != nil {
 		return nil, err
 	}
-	observed := time.Now().UTC()
+	observed := c.observedNow()
 	sum := sha256.Sum256(body)
 	sha := hex.EncodeToString(sum[:])
+	binding := bindRequest(PathKlines, query, requestedAt, sha)
+	if err := binding.Validate(); err != nil {
+		return nil, err
+	}
 	out := make([]TradeCandle, 0, len(rows))
 	for _, r := range rows {
 		openUTC, closeExcl, err := NormalizeBinanceClose(r.openMs, r.closeMs, tf)
@@ -572,6 +614,7 @@ func (c *PublicClient) TradeKlines(ctx context.Context, tf Timeframe, startMs, e
 				IngestedAt:      observed,
 				AvailabilityAt:  laterOf(closeExcl, observed),
 			},
+			Request: binding,
 		}
 		out = append(out, candle)
 	}
@@ -588,7 +631,9 @@ func (c *PublicClient) MarkPriceKlines(ctx context.Context, tf Timeframe, startM
 	if err != nil {
 		return nil, err
 	}
-	body, err := c.get(ctx, PathMarkPriceKlines, klineQuery(AllowedSymbol, tf.Code, startMs, endMs, limit))
+	query := klineQuery(ActiveSymbol(), tf.Code, startMs, endMs, limit)
+	requestedAt := c.observedNow()
+	body, err := c.get(ctx, PathMarkPriceKlines, query)
 	if err != nil {
 		return nil, err
 	}
@@ -596,9 +641,13 @@ func (c *PublicClient) MarkPriceKlines(ctx context.Context, tf Timeframe, startM
 	if err != nil {
 		return nil, err
 	}
-	observed := time.Now().UTC()
+	observed := c.observedNow()
 	sum := sha256.Sum256(body)
 	sha := hex.EncodeToString(sum[:])
+	binding := bindRequest(PathMarkPriceKlines, query, requestedAt, sha)
+	if err := binding.Validate(); err != nil {
+		return nil, err
+	}
 	out := make([]MarkCandle, 0, len(rows))
 	for _, r := range rows {
 		openUTC, closeExcl, err := NormalizeBinanceClose(r.openMs, r.closeMs, tf)
@@ -623,6 +672,7 @@ func (c *PublicClient) MarkPriceKlines(ctx context.Context, tf Timeframe, startM
 				SourceEventTime: closeExcl, ObservedAt: observed, IngestedAt: observed,
 				AvailabilityAt: laterOf(closeExcl, observed),
 			},
+			Request: binding,
 		})
 	}
 	return out, nil
@@ -634,7 +684,7 @@ func (c *PublicClient) FundingRates(ctx context.Context, startMs, endMs int64, l
 		return nil, err
 	}
 	q := url.Values{}
-	q.Set("symbol", AllowedSymbol)
+	q.Set("symbol", ActiveSymbol())
 	if startMs > 0 {
 		q.Set("startTime", strconv.FormatInt(startMs, 10))
 	}
@@ -657,12 +707,14 @@ func (c *PublicClient) FundingRates(ctx context.Context, startMs, endMs int64, l
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("%w: fundingRate", ErrVenuePayload)
 	}
-	observed := time.Now().UTC()
+	observed := c.observedNow()
 	sum := sha256.Sum256(body)
 	sha := hex.EncodeToString(sum[:])
 	out := make([]FundingEvent, 0, len(raw))
 	for _, r := range raw {
-		if r.Symbol != AllowedSymbol {
+		// The payload carries a symbol, so identity is VERIFIED here, not
+		// assigned: a row for any other symbol is a refusal.
+		if r.Symbol != ActiveSymbol() {
 			return nil, fmt.Errorf("%w: funding event for %q", ErrVenuePayload, r.Symbol)
 		}
 		rate, err := ParseDec(r.FundingRate)
@@ -670,7 +722,7 @@ func (c *PublicClient) FundingRates(ctx context.Context, startMs, endMs int64, l
 			return nil, fmt.Errorf("%w: funding rate: %v", ErrVenuePayload, err)
 		}
 		ev := FundingEvent{
-			Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures, ContractType: ContractTypePerpetual,
+			Symbol: r.Symbol, MarketType: MarketTypeUSDMFutures, ContractType: ActiveContractType(),
 			Environment: EnvironmentProductionPublic, SourceKind: SourceRESTPublic,
 			FundingTime: time.UnixMilli(r.FundingTime).UTC(),
 			FundingRate: rate,
@@ -703,7 +755,7 @@ func (c *PublicClient) OpenInterestHist(ctx context.Context, period string, star
 		return nil, err
 	}
 	q := url.Values{}
-	q.Set("symbol", AllowedSymbol)
+	q.Set("symbol", ActiveSymbol())
 	q.Set("period", period)
 	if startMs > 0 {
 		q.Set("startTime", strconv.FormatInt(startMs, 10))
@@ -727,18 +779,24 @@ func (c *PublicClient) OpenInterestHist(ctx context.Context, period string, star
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("%w: openInterestHist", ErrVenuePayload)
 	}
-	observed := time.Now().UTC()
+	observed := c.observedNow()
 	sum := sha256.Sum256(body)
 	sha := hex.EncodeToString(sum[:])
 	out := make([]OpenInterestObservation, 0, len(raw))
 	for _, r := range raw {
+		// D-03: the payload carries a symbol, so the row identity is VERIFIED
+		// here. It used to be ASSIGNED from the allowed symbol without any
+		// comparison, which made the binding story non-uniform.
+		if r.Symbol != ActiveSymbol() {
+			return nil, fmt.Errorf("%w: open interest row for %q", ErrVenuePayload, r.Symbol)
+		}
 		base, errB := ParseNonNegativeDec(r.SumOpenInterest)
 		quote, errQ := ParseNonNegativeDec(r.SumOpenInterestValue)
 		if errB != nil && errQ != nil {
 			return nil, fmt.Errorf("%w: open interest numerics", ErrVenuePayload)
 		}
 		o := OpenInterestObservation{
-			Symbol: AllowedSymbol, MarketType: MarketTypeUSDMFutures, ContractType: ContractTypePerpetual,
+			Symbol: r.Symbol, MarketType: MarketTypeUSDMFutures, ContractType: ActiveContractType(),
 			Environment: EnvironmentProductionPublic, SourceKind: SourceRESTPublic,
 			Period: period, ObservedEventAt: time.UnixMilli(r.Timestamp).UTC(),
 			Unit:             OIUnitBaseContracts,
@@ -833,4 +891,10 @@ func laterOf(a, b time.Time) time.Time {
 		return a.UTC()
 	}
 	return b.UTC()
+}
+
+// SetTrialTransport attaches the attended, pre-dispatch quota check before use.
+func (c *PublicClient) SetTrialTransport(t http.RoundTripper, check func(string, string, url.Values) error) {
+	c.hc.Transport = t
+	c.trialDispatch = check
 }

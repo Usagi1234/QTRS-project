@@ -21,8 +21,9 @@ import (
 // Behaviour is scripted rather than random, so a test asserts an exact
 // exchange state rather than a probability.
 type SimVenue struct {
-	history map[string]VenueOrder
-	mu      sync.Mutex
+	beforeEntry func(Intent) error // optional rehearsal admission, before any simulated effect
+	history     map[string]VenueOrder
+	mu          sync.Mutex
 
 	// EntryBehaviour is consumed one element per SubmitEntry call. When it runs
 	// out, the last element repeats. An empty script means FillFull.
@@ -145,6 +146,13 @@ func (v *SimVenue) SeedOrder(o VenueOrder) {
 func (v *SimVenue) RemoveOrder(clientOrderID string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if o := v.orders[clientOrderID]; o != nil {
+		if v.history == nil {
+			v.history = map[string]VenueOrder{}
+		}
+		o.Status = "CANCELED"
+		v.history[clientOrderID] = *o
+	}
 	delete(v.orders, clientOrderID)
 }
 
@@ -162,8 +170,26 @@ func (v *SimVenue) FillMore(clientOrderID string, qty, price float64) error {
 	if qty > remaining {
 		qty = remaining
 	}
+	if o.ReduceOnly {
+		if qty <= 0 || o.Side == v.position.Side || qty > v.position.BaseQty {
+			return ErrReconcileRequired
+		}
+		v.position.BaseQty = roundTo(v.position.BaseQty-qty, 1e-8)
+		if v.position.BaseQty == 0 {
+			v.position = VenuePosition{Side: SideFlat}
+		}
+		o.Status = "PARTIALLY_FILLED"
+	} else {
+		v.applyFill(o.Side, qty, price)
+	}
 	o.FilledBaseQty += qty
-	v.applyFill(o.Side, qty, price)
+	if o.FilledBaseQty >= o.OrigBaseQty {
+		o.Status = "FILLED"
+		if v.history == nil {
+			v.history = map[string]VenueOrder{}
+		}
+		v.history[clientOrderID] = *o
+	}
 	if o.FilledBaseQty >= o.OrigBaseQty {
 		delete(v.orders, clientOrderID)
 	}
@@ -188,6 +214,11 @@ func (v *SimVenue) applyFill(side Side, qty, price float64) {
 func (v *SimVenue) SubmitEntry(_ context.Context, in Intent) (OrderAck, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.beforeEntry != nil {
+		if err := v.beforeEntry(in); err != nil {
+			return OrderAck{}, err
+		}
+	}
 	b := pick(v.EntryBehaviour, v.entryCalls)
 	v.entryCalls++
 	v.Calls = append(v.Calls, "SubmitEntry:"+in.ClientOrderID)
@@ -251,7 +282,7 @@ func (v *SimVenue) SubmitProtection(_ context.Context, in Intent, filledBaseQty 
 	v.protectionCalls++
 	v.Calls = append(v.Calls, fmt.Sprintf("SubmitProtection:%s:%.8f", in.ClientOrderID, filledBaseQty))
 
-	cid := in.ClientOrderID + "-stop"
+	cid, _ := protectionClientIDs(in)
 	place := func() OrderAck {
 		id := v.nextID
 		v.nextID++
@@ -347,8 +378,16 @@ func (v *SimVenue) ClosePosition(_ context.Context, side Side, baseQty float64) 
 				realized = (entry - price) * qty
 			}
 		}
-		return OrderAck{OrderID: id, ClientOrderID: fmt.Sprintf("sim-close-%d", id),
-			Status: "FILLED", FilledBaseQty: qty, AvgPrice: price,
+		cid := fmt.Sprintf("sim-close-%d", id)
+		if v.history == nil {
+			v.history = map[string]VenueOrder{}
+		}
+		status := "FILLED"
+		if qty < baseQty {
+			status = "EXPIRED"
+		}
+		v.history[cid] = VenueOrder{OrderID: id, ClientOrderID: cid, Side: closingSideFor(side), Type: "MARKET", OrigBaseQty: baseQty, FilledBaseQty: qty, ReduceOnly: true, Status: status}
+		return OrderAck{OrderID: id, ClientOrderID: cid, Status: status, FilledBaseQty: qty, AvgPrice: price,
 			RealizedQuote: realized, FeeQuote: price * qty * 0.0004}
 	}
 	switch b.Outcome {
@@ -358,10 +397,16 @@ func (v *SimVenue) ClosePosition(_ context.Context, side Side, baseQty float64) 
 		}
 		return OrderAck{}, errors.New("sim: the venue rejected the close")
 	case SimUnknownAckLost:
-		return OrderAck{}, ErrUnknownAck
+		id := v.nextID
+		v.nextID++
+		return OrderAck{ClientOrderID: fmt.Sprintf("sim-close-%d", id)}, ErrUnknownAck
 	case SimUnknownAckApplied:
-		reduce(baseQty)
-		return OrderAck{}, ErrUnknownAck
+		qty := baseQty
+		if b.FillFraction > 0 && b.FillFraction < 1 {
+			qty *= b.FillFraction
+		}
+		a := reduce(qty)
+		return OrderAck{ClientOrderID: a.ClientOrderID}, ErrUnknownAck
 	case SimPartialFill:
 		f := b.FillFraction
 		if f <= 0 || f >= 1 {

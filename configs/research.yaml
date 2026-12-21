@@ -1,12 +1,12 @@
 config_version: "0.1.0"
 
 # Authoritative enabled symbols live in configs/assets.yaml.
-# This file must reference the same sole enabled symbol (BTCUSDT) without a competing list.
+# This file must reference the same sole enabled symbol (XAUUSDT) without a competing list.
 assets_registry: configs/assets.yaml
 
 market:
   exchange: binance_public
-  symbol: BTCUSDT
+  symbol: XAUUSDT
   timeframes: [15m, 1h]
 
 prediction:

@@ -15,7 +15,7 @@ func TestShippedFuturesConfigIsValidAndInScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shipped configuration must load: %v", err)
 	}
-	if cfg.Identity.Symbol != AllowedSymbol || cfg.Identity.ContractType != AllowedContractType {
+	if cfg.Identity.Symbol != ActiveSymbol() || cfg.Identity.ContractType != string(ActiveContractType()) {
 		t.Fatalf("unexpected identity: %+v", cfg.Identity)
 	}
 	if cfg.Storage.WritesEnabled {
@@ -44,7 +44,7 @@ func TestShippedFuturesConfigIsValidAndInScope(t *testing.T) {
 	}
 }
 
-func TestShippedConfigDoesNotEnableTradingOrTouchSpotResearch(t *testing.T) {
+func TestShippedConfigKeepsTradingOffAndMatchesActiveResearch(t *testing.T) {
 	raw, err := os.ReadFile(repoConfigPath)
 	if err != nil {
 		t.Fatal(err)
@@ -56,14 +56,14 @@ func TestShippedConfigDoesNotEnableTradingOrTouchSpotResearch(t *testing.T) {
 			t.Fatalf("market configuration must not carry a %q setting", forbidden)
 		}
 	}
-	// The Spot research configuration must remain untouched by this phase.
+	// The active research and collection symbols must agree.
 	research, err := os.ReadFile(filepath.Join("../../configs", "research.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	rbody := string(research)
-	if !strings.Contains(rbody, "symbol: BTCUSDT") {
-		t.Fatal("research.yaml should still declare the BTCUSDT research symbol")
+	if !strings.Contains(rbody, "symbol: XAUUSDT") {
+		t.Fatal("research.yaml should still declare the XAUUSDT research symbol")
 	}
 	if strings.Contains(rbody, "futures_usdm") {
 		t.Fatal("the Futures market type must not have leaked into research.yaml")
@@ -76,8 +76,8 @@ func TestShippedConfigDoesNotEnableTradingOrTouchSpotResearch(t *testing.T) {
 	if strings.Contains(abody, "SOLUSDT") {
 		t.Fatal("SOLUSDT must not appear in the asset registry")
 	}
-	if strings.Contains(abody, "futures") {
-		t.Fatal("the asset registry must stay as it was; Futures identity lives in the isolated market config")
+	if !strings.Contains(abody, "symbol: XAUUSDT\n    enabled: true") || !strings.Contains(abody, "symbol: BTCUSDT\n    enabled: false") {
+		t.Fatal("active registry mismatch")
 	}
 }
 
@@ -95,8 +95,8 @@ func TestConfigCannotWidenScope(t *testing.T) {
 identity:
   exchange: binance
   market_type: futures_usdm
-  symbol: BTCUSDT
-  contract_type: PERPETUAL
+  symbol: XAUUSDT
+  contract_type: TRADIFI_PERPETUAL
   environment: production_public
 collection:
   native_timeframe: 1m
@@ -129,9 +129,9 @@ limits:
 	}
 
 	cases := map[string]string{
-		"second asset":         strings.Replace(base, "symbol: BTCUSDT", "symbol: SOLUSDT", 1),
+		"second asset":         strings.Replace(base, "symbol: XAUUSDT", "symbol: SOLUSDT", 1),
 		"spot market":          strings.Replace(base, "market_type: futures_usdm", "market_type: spot", 1),
-		"dated contract":       strings.Replace(base, "contract_type: PERPETUAL", "contract_type: CURRENT_QUARTER", 1),
+		"dated contract":       strings.Replace(base, "contract_type: TRADIFI_PERPETUAL", "contract_type: CURRENT_QUARTER", 1),
 		"demo as history":      strings.Replace(base, "environment: production_public", "environment: demo_execution", 1),
 		"neon as write target": strings.Replace(base, "allowed_target_class: approved_disposable_test", "allowed_target_class: neon_cloud", 1),
 		"dev as write target":  strings.Replace(base, "allowed_target_class: approved_disposable_test", "allowed_target_class: local_dev", 1),

@@ -35,22 +35,79 @@ import (
 // Runtime composes one Demo MVP session.
 type Runtime struct {
 	refresh func(context.Context) Prerequisites
-	cfg     *Config
-	feed    *Feed
-	eng     *Engine
-	ctl     *Controller
-	run     *AIRunner
-	quote   QuoteSource
-	tf      time.Duration
+	// capital supplies the FRESH affordability inputs of one admission (§7.3):
+	// the account balance, the verified leverage, the account-wide inventory,
+	// the funding schedule and the reserved exposure. It is nil in a
+	// composition with no account plane wired, and a nil hook REFUSES the
+	// entry: nothing is ever sized from assumed capital.
+	capital func(context.Context) (AdmissionCapital, error)
+	// episode is the restored position-episode anchor and its settlement
+	// evidence. The anchor is written ONCE per episode, at the first proven
+	// fill, and is never re-anchored by a restart: a restart that cannot
+	// restore it leaves Known false, which refuses new entries while the
+	// protective path keeps managing the verified exposure.
+	episode                 EpisodeAnchor
+	episodeSettlements      int
+	episodeSettlementsKnown bool
+	episodeNote             string
+	schedule                func(context.Context, time.Time, time.Duration) FundingSchedule
+	episodeSchedule         []time.Time
+	episodeClient           string
+	fundingExit             bool
+	identityBlocked         bool
+	// episodeSession, episodeOpenedUTC and episodeVenueOrder identify the
+	// episode's own fill rows for the anchoring read.
+	episodeSession    string
+	episodeOpenedUTC  time.Time
+	episodeVenueOrder int64
+	cfg               *Config
+	feed              *Feed
+	eng               *Engine
+	ctl               *Controller
+	run               *AIRunner
+	quote             QuoteSource
+	tf                time.Duration
 
 	observe func(ctx context.Context) (mark, funding, oi MarketObservation)
 	now     func() time.Time
 	sleep   func(context.Context, time.Duration) error
 
+	// safetyBound is how long protective work may continue after the
+	// process context ended (R3-01).
+	safetyBound time.Duration
+
 	// Cycles counts completed cycles, and Actions records what each cycle did,
 	// so a run can be audited without re-reading the venue.
 	Cycles  int
 	Actions []string
+}
+
+// DefaultShutdownSafetyBound bounds the protective work that continues after
+// the process context ends: finishing a cycle's protection and the final
+// shutdown safety pass each get at most this long.
+const DefaultShutdownSafetyBound = 15 * time.Second
+
+// ErrShutdownExposureUnresolved is the result of a shutdown that could not
+// prove the exposure it leaves behind is covered: an uncovered or ambiguous
+// position, or an exchange that could not be read. It is NEVER a clean exit.
+var ErrShutdownExposureUnresolved = errors.New(
+	"mvp: shutdown could not prove the remaining exposure is protected; restart and reconcile before anything else")
+
+// safeContext derives the context for PROTECTIVE work from a cycle context.
+// It is not cancelled when the cycle context is; once that ends it allows at
+// most safetyBound more. In normal operation nothing changes: the protective
+// path keeps its own retry bounds.
+func (r *Runtime) safeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	bound := r.safetyBound
+	if bound <= 0 {
+		bound = DefaultShutdownSafetyBound
+	}
+	safe, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		t := time.AfterFunc(bound, cancel)
+		context.AfterFunc(safe, func() { t.Stop() })
+	})
+	return safe, func() { stop(); cancel() }
 }
 
 // RuntimeOptions is everything the runtime is composed from. Every port is
@@ -117,7 +174,8 @@ func NewRuntime(o RuntimeOptions) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	eng.stopPending = ctl.stopPending.Load
+	eng.stopPending = ctl.entryBlocked
+	eng.entryBlockReason = ctl.entryBlockReason
 	runner.db, _ = o.Recorder.(*PGStore)
 	if dv, ok := o.Venue.(*DemoVenue); ok && runner.db != nil {
 		dv.event = func(ctx context.Context, id, kind, status string) {
@@ -138,8 +196,152 @@ func NewRuntime(o RuntimeOptions) (*Runtime, error) {
 	}
 	return &Runtime{
 		cfg: o.Config, feed: feed, eng: eng, ctl: ctl, run: runner, quote: o.Quotes, tf: tf,
-		observe: observe, now: now, sleep: sleep,
+		observe: observe, now: now, sleep: sleep, safetyBound: DefaultShutdownSafetyBound,
 	}, nil
+}
+
+// admissionCapital reads the affordability inputs of THIS admission and
+// overlays the run-owned episode state on them.
+//
+// The read is fresh: it is performed in the submission cycle, not cached from
+// start-up. A missing hook, a failed read, or an episode whose anchor could not
+// be restored refuses the entry, because an unaffordable or untimeable size can
+// never be computed from an assumption.
+func (r *Runtime) admissionCapital(ctx context.Context) (AdmissionCapital, error) {
+	if r.identityBlocked {
+		return AdmissionCapital{}, ErrConfigInvalid
+	}
+	if r.run.db != nil && r.episode.Active {
+		return AdmissionCapital{}, errors.New("unresolved position episode")
+	}
+	if r.capital == nil {
+		return AdmissionCapital{}, errors.New(
+			"mvp: no account read is wired for the admission capital, so no entry is admitted; " +
+				"sizing is never computed from assumed capital")
+	}
+	in, err := r.capital(ctx)
+	if err != nil {
+		return AdmissionCapital{}, err
+	}
+	in.Episode = r.episode
+	// An entry is only ever admitted with the slot free, so the settlements of
+	// the episode being opened are zero and that is evidenced by construction.
+	// The restored counters are carried only while an episode is actually open.
+	if r.episode.Active {
+		in.Funding.SettledSoFar = r.episodeSettlements
+		in.Funding.SettledEvidenceKnown = in.Funding.SettledEvidenceKnown && r.episodeSettlementsKnown
+	} else {
+		in.Funding.SettledSoFar = 0
+	}
+	return in, nil
+}
+
+// syncEpisode keeps the run-owned episode in step with the VERIFIED exposure.
+//
+// It only ever does three things, and none of them touches the venue:
+//
+//   - an open, unanchored episode is anchored on its earliest PROVEN fill row,
+//     once, from the recorded identity of that row;
+//   - an open episode whose exposure is verifiably flat is closed, so the next
+//     entry starts its own clock and can never inherit this one;
+//   - a write that fails is reported as an audit failure and retried on the
+//     next cycle, with the episode left open, which is the safe state.
+func (r *Runtime) syncEpisode(ctx context.Context, exp Exposure, at time.Time) {
+	db := r.run.db
+	if db == nil || !r.episode.Active || r.episode.EpisodeID == "" {
+		return
+	}
+	if exp.FilledBaseQty > 0 || exp.State == SlotAmbiguous {
+		if !r.episode.FirstProvenFillUTC.IsZero() {
+			return
+		}
+		if r.episodeVenueOrder == 0 && r.episodeClient != "" {
+			if lk, ok := r.eng.venue.(VenueOrderLookup); ok {
+				if row, found, e := lk.OrderByClientID(ctx, r.episodeClient); e == nil && found && row.ClientOrderID == r.episodeClient && row.OrderID > 0 {
+					r.episodeVenueOrder = row.OrderID
+				}
+			}
+		}
+		fill, anchored, err := db.AnchorEpisodeFromFills(ctx, r.episode.EpisodeID, r.episodeSession,
+			r.episodeVenueOrder, r.episodeOpenedUTC)
+		switch {
+		case err != nil:
+			r.eng.auditFailure("episode-anchor")
+			r.act("the episode anchor could not be written: %v", err)
+		case anchored:
+			r.episode.FirstProvenFillUTC = fill
+			r.episode.Known = r.episodeSettlementsKnown
+			r.act("episode %s anchored on the proven fill at %s", r.episode.EpisodeID,
+				fill.Format(time.RFC3339))
+		}
+		return
+	}
+	if exp.State != SlotFree || r.eng.readIncomplete {
+		return
+	}
+	if err := db.CloseEpisode(ctx, r.episode.EpisodeID, at, "exposure verified flat"); err != nil {
+		r.eng.auditFailure("episode-close")
+		r.act("the episode %s could not be closed: %v", r.episode.EpisodeID, err)
+		return
+	}
+	r.act("episode %s closed: the exposure is verified flat", r.episode.EpisodeID)
+	r.episode = EpisodeAnchor{Active: false, Known: true}
+	r.episodeSettlements, r.episodeSettlementsKnown = 0, true
+	r.episodeSession, r.episodeOpenedUTC, r.episodeVenueOrder = "", time.Time{}, 0
+}
+
+// openEpisode records the NEW episode of an accepted entry. The clock of the
+// episode is not started here: it starts at the first proven fill.
+func (r *Runtime) openEpisode(ctx context.Context, in Intent, at time.Time, funding FundingSchedule) {
+	db := r.run.db
+	id := "episode-" + in.IntentID
+	// The PG intent statement has already created the episode before send.
+	if saved := r.eng.PersistedIntent(); saved.IntentID == in.IntentID && !saved.CreatedUTC.IsZero() {
+		at = saved.CreatedUTC
+	}
+	r.episode = EpisodeAnchor{Active: true, Known: false, EpisodeID: id, Symbol: in.Symbol}
+	r.episodeSettlements, r.episodeSettlementsKnown = 0, true
+	r.episodeSession, r.episodeOpenedUTC, r.episodeVenueOrder = in.SessionID, at, 0
+	r.episodeClient = in.ClientOrderID
+	r.episodeSchedule = append([]time.Time(nil), funding.NextSettlementsUTC...)
+	r.fundingExit = false
+	if db != nil {
+		receipt := funding.ReceiptUTC
+		if receipt.IsZero() {
+			receipt = at
+		} // in-memory simulation clock
+		if err := db.RecordEpisodeSettlements(ctx, id, 0, true, r.episodeSchedule, receipt); err != nil {
+			r.eng.auditFailure("funding-record")
+			r.episodeSettlementsKnown = false
+		}
+	}
+}
+
+// closeoutDue reports whether the planned closeout window of the OPEN episode
+// has opened.
+//
+// This is the deterministic deadline of §7.6, and it is the LATEST planned
+// closeout, never a required hold: the management path may propose CLOSE at any
+// earlier cycle. An episode whose anchor cannot be timed is NOT closed on a
+// guess here — it stays protected, and the same unknown anchor refuses every
+// new entry through the admission.
+func (r *Runtime) closeoutDue(now time.Time) (bool, string) {
+	if r.cfg == nil || r.cfg.Risk == nil || r.cfg.Risk.Capital == nil || !r.episode.Active {
+		return false, ""
+	}
+	if r.fundingExit {
+		return true, "funding schedule exceeds the approved count or is unknown"
+	}
+	anchor := r.episode
+	anchor.Known = !anchor.FirstProvenFillUTC.IsZero()
+	w, err := HoldingWindowFor(r.cfg, anchor, now)
+	if err != nil || !w.CloseoutDue(now) {
+		return false, ""
+	}
+	return true, fmt.Sprintf(
+		"the planned closeout window of episode %s opened at %s, ahead of the holding deadline %s",
+		orUnknown(r.episode.EpisodeID), w.CloseoutStartUTC.Format(time.RFC3339),
+		w.HoldingDeadlineUTC.Format(time.RFC3339))
 }
 
 // Engine exposes the engine, for a status report or a test.
@@ -172,6 +374,11 @@ type StepReport struct {
 // window, and the account prerequisite reads.
 func (r *Runtime) Prepare(ctx context.Context, prereq Prerequisites, health Health) error {
 	restoreErr := r.restore(ctx)
+	r.identityBlocked = errors.Is(restoreErr, ErrConfigInvalid) || (restoreErr != nil && r.run.db != nil && r.eng.persistedIntent.ClientOrderID == "")
+	r.eng.identityBlocked = r.identityBlocked
+	if r.identityBlocked {
+		r.act("recovery identity unresolved: no entries, handover required: %v", restoreErr)
+	}
 	r.eng.SetPrerequisites(prereq)
 	// A restart ALWAYS begins stopped. It never resumes trading on its own,
 	// whatever the state was before the process died.
@@ -204,6 +411,11 @@ func (r *Runtime) Prepare(ctx context.Context, prereq Prerequisites, health Heal
 func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	r.ctl.serial.Lock()
 	defer r.ctl.serial.Unlock()
+	// R3-01: protective work in this cycle is NOT abandoned when the process
+	// context ends mid-cycle. Only the AI calls and the entry send use ctx.
+	safe, cancelSafe := r.safeContext(ctx)
+	defer cancelSafe()
+
 	r.Cycles++
 	if r.refresh != nil && r.eng.health.ControlState == ControlStarted && r.eng.exposure.State == SlotFree && r.run.Due() {
 		r.eng.SetPrerequisites(r.refresh(ctx))
@@ -212,13 +424,21 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	rep := StepReport{AtUTC: at}
 
 	// 1. Periodic maintenance that r1 shipped and never invoked.
-	if _, err := r.ctl.RunMaintenance(ctx); err != nil {
+	if _, err := r.ctl.RunMaintenance(safe); err != nil {
 		r.eng.Stop()
 		r.act("maintenance reconciliation failed: %v", err)
 		// A failed reconciliation blocks new entries through the gate; it does
 		// not stop the cycle, because exposure still needs managing.
 	}
 
+	if r.identityBlocked && !r.eng.verifiedRecoveryOwner(safe) {
+		r.eng.Stop()
+		rep.Action = "HANDOVER"
+		rep.Detail = "unresolved identity: no verified own XAU exposure to manage"
+		rep.Gate = r.eng.CurrentGate()
+		r.act("%s", rep.Detail)
+		return rep, nil
+	}
 	// 2. The bar window. The stream is the fast path, but a runtime that trusts
 	//    the stream alone trades on whatever the stream last happened to
 	//    deliver. Whenever the newest closed bar is older than one timeframe,
@@ -228,7 +448,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	if gate.EmergencyExitRequired {
 		rep.Action = "EMERGENCY_EXIT"
 		rep.Detail = gate.EmergencyReason
-		if ferr := r.eng.Flatten(ctx, gate.EmergencyReason, r.sleep); ferr != nil {
+		if ferr := r.eng.Flatten(safe, gate.EmergencyReason, r.sleep); ferr != nil {
 			rep.Detail += "; " + ferr.Error()
 		}
 		r.act("emergency exit: %s", rep.Detail)
@@ -242,7 +462,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	//    the database or the control state.
 	if exp.FilledBaseQty > 0 && !exp.Protection.Covers(exp.FilledBaseQty) {
 		rep.Action = "ENSURE_PROTECTION"
-		perr := r.eng.EnsureProtection(ctx, r.eng.PersistedIntent())
+		perr := r.eng.EnsureProtection(safe, r.eng.PersistedIntent())
 		switch {
 		case perr == nil:
 			rep.Detail = "protection is confirmed by an exchange read"
@@ -251,7 +471,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 			// wait out: waiting only lengthens the unprotected window. The
 			// configured bound is an upper limit, not a required delay.
 			rep.Detail = fmt.Sprintf("protection was refused and cannot be retried (%v); flattening now", perr)
-			if ferr := r.eng.Flatten(ctx, rep.Detail, r.sleep); ferr != nil {
+			if ferr := r.eng.Flatten(safe, rep.Detail, r.sleep); ferr != nil {
 				rep.Detail += "; " + ferr.Error()
 			}
 		default:
@@ -271,6 +491,13 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 				r.eng.auditFailure("fills")
 			}
 		}
+	}
+	// The episode anchor is taken from the fill rows the step above has just
+	// recorded, and an episode whose exposure is verifiably flat is closed, so
+	// the next entry can never inherit this holding clock.
+	r.syncEpisode(ctx, exp, at)
+	if exp.FilledBaseQty > 0 {
+		r.refreshFunding(ctx, at)
 	}
 	if r.windowStale(at) {
 		if err := r.feed.Reconcile(ctx); err != nil {
@@ -313,6 +540,19 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	//    consults no model and no database.
 	if exp.FilledBaseQty > 0 {
 		rep.Action = "MANAGE"
+		// THE DETERMINISTIC CLOSEOUT. It runs BEFORE the model is consulted,
+		// consults nothing but the episode anchor and the clock, and bounds the
+		// holding and funding exposure the admission sized the position for.
+		// The AI can still close earlier, in the branch below.
+		if due, reason := r.closeoutDue(at); due {
+			rep.Detail = reason
+			if xerr := r.eng.ExitPosition(safe, reason, r.sleep); xerr != nil {
+				rep.Detail += "; " + xerr.Error()
+			}
+			r.act("closeout: %s", rep.Detail)
+			rep.Status = r.ctl.Status(ctx)
+			return rep, nil
+		}
 		mb, berr := BriefForPosition(r.cfg, snap, exp, at)
 		if berr != nil {
 			rep.Detail = berr.Error()
@@ -329,7 +569,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		}
 		if merr == nil && p.Action == ActionClose {
 			prev := r.eng.exposure
-			if _, err := r.eng.Reconcile(ctx); err != nil || prev.PositionID != r.eng.exposure.PositionID || prev.Side != r.eng.exposure.Side || prev.FilledBaseQty != r.eng.exposure.FilledBaseQty {
+			if _, err := r.eng.Reconcile(safe); err != nil || prev.PositionID != r.eng.exposure.PositionID || prev.Side != r.eng.exposure.Side || prev.FilledBaseQty != r.eng.exposure.FilledBaseQty {
 				merr = ErrReconcileRequired
 			}
 		}
@@ -343,7 +583,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 			rep.Detail = fmt.Sprintf("management unavailable, holding a protected position: %v", merr)
 		case p.Action == ActionClose:
 			rep.Detail = "the management decision was CLOSE"
-			if xerr := r.eng.ExitPosition(ctx, rep.Detail, r.sleep); xerr != nil {
+			if xerr := r.eng.ExitPosition(safe, rep.Detail, r.sleep); xerr != nil {
 				rep.Detail += "; " + xerr.Error()
 			}
 		default:
@@ -354,7 +594,113 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		return rep, nil
 	}
 
+	// 7b. THE EXT-001 PREFLIGHT STAGE. Its whole purpose is to prove that the
+	//     REAL paid providers answer under the declared framing while a trade
+	//     is impossible, so it must run BEFORE admission is consulted: in this
+	//     stage admission is deliberately closed, which is exactly why the
+	//     entry path could never reach a provider (R2-R3-02). Trading stays
+	//     impossible here by construction — this branch returns without
+	//     planning anything, and the book refuses a placement in the preflight
+	//     stage even if something else tried.
+	if t := r.ctl.trial; t != nil && t.preflightDue() {
+		rep.Action = "PREFLIGHT"
+		var detail []string
+		// EXT-R3-04: every paid preflight call goes through the ORDINARY
+		// accounted, audited and validated per-call path, exactly as a real
+		// decision would, while admission stays closed. A failed or
+		// usage-unknown call is accounted and recorded too.
+		//
+		// That ordinary path binds every answer to a REAL session and snapshot,
+		// so the preflight opens its own declared session for exactly these
+		// calls and closes it again. The session admits nothing: the book
+		// refuses a placement in this stage and this branch returns without
+		// planning anything.
+		acc := r.eng.Accounting()
+		opened := ""
+		if strings.TrimSpace(acc.SessionID) == "" {
+			opened = fmt.Sprintf("demo-preflight-%d", r.now().UnixNano())
+			if db != nil {
+				if err := db.OpenSession(ctx, opened, r.now(), trialVersion); err != nil {
+					r.eng.auditFailure("preflight session")
+					rep.Detail = "EXT-001 preflight: the call recording is unavailable, so no paid call " +
+						"was made"
+					r.act("%s", rep.Detail)
+					rep.Status = r.ctl.Status(ctx)
+					return rep, nil
+				}
+			}
+			acc.SessionID = opened
+			acc.SessionStartUTC = r.now().UTC()
+		}
+		brief := BriefFor(r.cfg, snap)
+		brief.Context = NewAIRequest(PurposeEntryProposal, snap, acc.SessionID, "", at,
+			*r.cfg.AI.MaxStaleness)
+		for i, a := range []Adapter{r.run.proposer, r.run.checker} {
+			if a == nil {
+				continue
+			}
+			req := brief.Context
+			if i > 0 {
+				req.Purpose = PurposeEntryCheck
+				req.RequestID += "-check"
+			}
+			auditBefore := r.run.auditFailed
+			_, raw, err := r.run.PreflightCall(ctx, &acc, a, req, brief)
+			switch {
+			case err != nil:
+				detail = append(detail, fmt.Sprintf("%s unavailable: %v", a.Name(), err))
+			default:
+				detail = append(detail, fmt.Sprintf("%s answered %s with %d tokens", a.Name(),
+					orUnknown(raw.Action), raw.TokensUsed))
+				// EXT-R4-03: the AI stage is admitted only by a PERSISTED,
+				// per-provider preflight PASS, and a pass is recorded only when
+				// every declared property of this one call held: the strict
+				// schema and the context binding (err == nil covers
+				// ValidateEntry and BindsTo), the declared framing and the
+				// reported usage (the provider path refuses the call
+				// otherwise), and the accounting record of the call itself.
+				// The spend is already charged above either way; a call that
+				// misses any of them leaves its cost in the book and no pass.
+				switch {
+				case auditBefore || r.run.auditFailed:
+					detail = append(detail, fmt.Sprintf(
+						"%s answer is not an admission proof: its call was not recorded", a.Name()))
+				case !raw.UsageReported || raw.TokensUsed <= 0:
+					detail = append(detail, fmt.Sprintf(
+						"%s answer is not an admission proof: its usage is UNKNOWN", a.Name()))
+				default:
+					if perr := t.preflightPass(a.Name()); perr != nil {
+						detail = append(detail, fmt.Sprintf(
+							"%s preflight pass could not be recorded: %v", a.Name(), perr))
+					}
+				}
+			}
+		}
+		if opened != "" {
+			// The preflight session ends here, flat and with no handover: it
+			// held no exposure and could hold none.
+			if db != nil && db.CloseSession(ctx, opened, r.now(), true, false) != nil {
+				r.eng.auditFailure("preflight session close")
+			}
+			acc.SessionID, acc.SessionStartUTC = "", time.Time{}
+		}
+		r.eng.SetAccounting(acc)
+		if r.run.auditFailed {
+			r.eng.auditFailure("preflight")
+		}
+		rep.Detail = "EXT-001 preflight: " + strings.Join(detail, "; ")
+		r.act("%s", rep.Detail)
+		rep.Status = r.ctl.Status(ctx)
+		return rep, nil
+	}
+
 	// 8. A NEW ENTRY, last, and only when everything above had nothing to do.
+	if r.ctl.trial != nil && !r.ctl.trial.admit() {
+		rep.Action = "NO_ENTRY"
+		rep.Detail = "EXT-001 admission closed"
+		rep.Status = r.ctl.Status(ctx)
+		return rep, nil
+	}
 	if !gate.NewEntryAllowed {
 		rep.Action = "NO_ENTRY"
 		rep.Detail = strings.Join(gate.EntryBlockers, "; ")
@@ -409,13 +755,22 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		return rep, nil
 	}
 	now := r.now().UTC()
-	if r.ctl.stopPending.Load() || dec.Proposer == nil || dec.Proposer.Expired(now) || (dec.Checker != nil && dec.Checker.Expired(now)) {
+	if r.ctl.entryBlocked() || ctx.Err() != nil || dec.Proposer == nil || dec.Proposer.Expired(now) || (dec.Checker != nil && dec.Checker.Expired(now)) {
 		rep.Action = "NO_ENTRY"
 		rep.Detail = "decision expired"
 		rep.Status = r.ctl.Status(ctx)
 		return rep, nil
 	}
-	plan, perr := PlanSubmission(r.cfg, dec.Action, q, now)
+	capital, cerr := r.admissionCapital(ctx)
+	if cerr != nil {
+		rep.Action = "NO_ENTRY"
+		rep.Detail = cerr.Error()
+		r.act("no entry: %s", rep.Detail)
+		rep.Status = r.ctl.Status(ctx)
+		return rep, nil
+	}
+	now = r.now().UTC()
+	plan, perr := PlanSubmission(r.cfg, dec.Action, q, capital, now)
 	if perr != nil {
 		rep.Action = "NO_ENTRY"
 		rep.Detail = perr.Error()
@@ -442,16 +797,32 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	if oerr := r.eng.OpenEntry(ctx, plan, gate, in); oerr != nil {
 		rep.Detail = oerr.Error()
 		r.act("entry refused or uncertain: %s", rep.Detail)
+		if r.eng.Exposure().State == SlotFree && r.run.db != nil {
+			// A post-commit refusal can leave an intent even without a wire
+			// attempt. Stop admission until recovery resolves the exact identity.
+			if exists, e := r.run.db.IntentExists(safe, in.IntentID); e != nil || exists {
+				r.eng.Stop()
+				r.eng.auditFailure("entry outcome requires recovery")
+				r.episode = EpisodeAnchor{Active: true, Known: false, Symbol: in.Symbol}
+			}
+		}
+		if r.eng.Exposure().State != SlotFree {
+			// An UNKNOWN acknowledgement leaves exposure that may exist. It
+			// gets its own episode, so its holding window is bounded and the
+			// next entry is refused until it is resolved.
+			r.openEpisode(ctx, in, at, capital.Funding)
+		}
 		rep.Status = r.ctl.Status(ctx)
 		return rep, nil
 	}
+	r.openEpisode(ctx, in, at, capital.Funding)
 	// Protection follows the entry IMMEDIATELY, in the same cycle: a filled
 	// position that waits for the next cycle is an unprotected position.
-	if perr := r.eng.EnsureProtection(ctx, in); perr != nil {
+	if perr := r.eng.EnsureProtection(safe, in); perr != nil {
 		rep.Detail = fmt.Sprintf("entry filled but protection is not confirmed: %v", perr)
-		if r.terminalProtectionFailure(perr) {
-			rep.Detail += "; the refusal is terminal, so the position is flattened now"
-			if ferr := r.eng.Flatten(ctx, rep.Detail, r.sleep); ferr != nil {
+		if r.terminalProtectionFailure(perr) || r.ctl.trial != nil && r.cfg.Risk.FlattenPolicy.OnUnprotected == FlattenImmediately {
+			rep.Detail += "; attempting immediate flatten"
+			if ferr := r.eng.Flatten(safe, rep.Detail, r.sleep); ferr != nil {
 				rep.Detail += "; " + ferr.Error()
 			}
 		}
@@ -503,6 +874,14 @@ func (r *Runtime) Run(ctx context.Context, dial StreamDialer, interval time.Dura
 	if interval <= 0 {
 		interval = 15 * time.Second
 	}
+	// r5 (R4-01): the service's admission signal closes entries the instant
+	// shutdown BEGINS, even while the loop's own context stays alive so the
+	// in-flight cycle can finish protecting during the listener drain.
+	r.ctl.bindAdmission(ctx)
+	// The instant the context ends, entries are refused at every gate and
+	// before every send, whatever a /stop handler later resets (R3-01).
+	stopFlag := context.AfterFunc(ctx, func() { r.ctl.shuttingDown.Store(true) })
+	defer stopFlag()
 	if dial != nil {
 		streamCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
@@ -515,14 +894,178 @@ func (r *Runtime) Run(ctx context.Context, dial StreamDialer, interval time.Dura
 		}()
 	}
 	for {
-		if err := ctx.Err(); err != nil {
-			return err
+		if ctx.Err() != nil {
+			return r.shutdownSafety(ctx)
 		}
 		if _, err := r.Step(ctx); err != nil {
 			r.act("cycle failed: %v", err)
 		}
-		if err := r.sleep(ctx, interval); err != nil {
-			return err
+		// EXT-001: the stage ends ITSELF — on the approved window, on the
+		// closed package or on a budget that reached its declared close-out
+		// margin — instead of waiting for an operator to notice. Returning here
+		// runs the ordinary shutdown safety pass and then lets the service end
+		// cleanly, with the close-out budget still unspent.
+		if t := r.ctl.trial; t != nil {
+			if done, why := t.terminal(); done {
+				r.act("EXT-001 stage terminal: %s; closing out", why)
+				return r.shutdownSafety(ctx)
+			}
+		}
+		if ctx.Err() != nil || r.sleep(ctx, interval) != nil {
+			return r.shutdownSafety(ctx)
 		}
 	}
+}
+
+// workingEntries counts resting non-reducing orders: ones that can still OPEN
+// exposure.
+func workingEntries(r Reconciliation) int {
+	n := 0
+	for _, o := range append(append([]VenueOrder{}, r.EntryOrders...), r.Orphans...) {
+		if !o.ReduceOnly && !o.ClosePosition && activeOrderStatus(o.Status) {
+			n++
+		}
+	}
+	return n
+}
+
+// shutdownSafety is the final, bounded pass after the process context ended
+// (R3-01). r3 returned "cancelled" — a clean exit — while a fill acknowledged
+// during shutdown had no stop. This pass, under the serial lock:
+//
+//  1. blocks entries and reads the exchange;
+//  2. resolves an ambiguous entry from the exchange where it can;
+//  3. cancels any still-working entry order, so nothing can fill unmanaged;
+//  4. protects a filled, uncovered position, and flattens it when the
+//     protection refusal is terminal.
+//
+// It returns ctx.Err() (a clean stop) only when the exchange read proves the
+// exposure left behind is flat or covered by a hard stop; otherwise it returns
+// ErrShutdownExposureUnresolved. It never opens anything.
+func (r *Runtime) shutdownSafety(ctx context.Context) error {
+	r.ctl.shuttingDown.Store(true)
+	r.ctl.serial.Lock()
+	defer r.ctl.serial.Unlock()
+	bound := r.safetyBound
+	if bound <= 0 {
+		bound = DefaultShutdownSafetyBound
+	}
+	safe, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+	defer cancel()
+	r.eng.Stop()
+	unresolved := func(why string, a ...any) error {
+		msg := fmt.Sprintf(why, a...)
+		r.act("shutdown safety: %s", msg)
+		return fmt.Errorf("%w: %s", ErrShutdownExposureUnresolved, msg)
+	}
+	rec, err := r.eng.Reconcile(safe)
+	if err != nil {
+		return unresolved("the exchange could not be read: %v", err)
+	}
+	if r.identityBlocked && !r.eng.verifiedRecoveryOwner(safe) {
+		return unresolved("unverified recovery identity")
+	}
+	if r.eng.exposure.State == SlotAmbiguous {
+		_, _ = r.eng.ResolveUnknownEntry(safe, r.eng.exposure.ClientID)
+		if rec, err = r.eng.Reconcile(safe); err != nil {
+			return unresolved("the exchange could not be re-read: %v", err)
+		}
+	}
+	if workingEntries(rec) > 0 {
+		if cerr := r.eng.cancelWorkingEntries(safe); cerr != nil {
+			r.act("shutdown safety: working entry orders: %v", cerr)
+		}
+	}
+	exp := r.eng.Exposure()
+	if exp.FilledBaseQty > 0 && !exp.Protection.Covers(exp.FilledBaseQty) {
+		perr := r.eng.EnsureProtection(safe, r.eng.PersistedIntent())
+		if perr != nil && r.terminalProtectionFailure(perr) {
+			if ferr := r.eng.Flatten(safe, "shutdown: protection refused terminally", r.sleep); ferr != nil {
+				r.act("shutdown safety: flatten: %v", ferr)
+			}
+		}
+	}
+	final, err := r.eng.Reconcile(safe)
+	if err != nil {
+		return unresolved("the final exchange read failed: %v", err)
+	}
+	exp = r.eng.Exposure()
+	switch {
+	case exp.State == SlotAmbiguous:
+		return unresolved("the entry outcome is still unknown")
+	case exp.FilledBaseQty > 0 && !exp.Protection.Covers(exp.FilledBaseQty):
+		return unresolved("%.8f filled, %.8f covered by a hard stop", exp.FilledBaseQty, exp.Protection.CoveredBaseQty)
+	case workingEntries(final) > 0:
+		return unresolved("%d working entry order(s) could not be cancelled", workingEntries(final))
+	}
+	r.act("shutdown safety: exposure %.8f, covered %.8f; clean stop", exp.FilledBaseQty, exp.Protection.CoveredBaseQty)
+	return ctx.Err()
+}
+
+// Count observed settlement instants separately from future projections.
+// Never infer a zero count from an empty income response.
+func (r *Runtime) refreshFunding(ctx context.Context, at time.Time) {
+	ep := r.episode
+	if !ep.Active || ep.FirstProvenFillUTC.IsZero() || r.schedule == nil || r.run.db == nil {
+		return
+	}
+	p := r.cfg.Risk.Capital
+	end := ep.FirstProvenFillUTC.Add(*p.MaxHoldingDuration)
+	if !at.Before(end.Add(-*p.CloseoutLead)) {
+		return
+	}
+	s := r.schedule(ctx, at, end.Sub(at))
+	if s.Plane == "DEMO" {
+		now := r.now().UTC()
+		if s.Symbol != ep.Symbol || !validReceipt(s.ReceiptUTC, s.HistoryReceiptUTC, now, *r.cfg.Risk.MaxDataAge) {
+			s = FundingSchedule{}
+		} else {
+			at = s.HistoryReceiptUTC
+		}
+	}
+	known := s.ReadOK && len(s.SettlementHistory) > 0 && !s.SettlementHistory[0].After(ep.FirstProvenFillUTC)
+	n := 0
+	for _, ts := range s.SettlementHistory {
+		if !ts.Before(ep.FirstProvenFillUTC) && !ts.After(at) {
+			n++
+		}
+	}
+	// A previously due settlement missing from the venue history is
+	// uncertainty, never evidence that a settlement was free.
+	for _, due := range r.episodeSchedule {
+		if due.Before(ep.FirstProvenFillUTC) || due.After(at) {
+			continue
+		}
+		matched := false
+		for _, ts := range s.SettlementHistory {
+			if ts.Equal(due) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			known = false
+		}
+	}
+	if n < r.episodeSettlements {
+		known = false
+		n = r.episodeSettlements
+	}
+	s.SettledEvidenceKnown = known
+	s.SettledSoFar = n
+	projected, err := s.PlannedSettlements(at, end)
+	if err != nil || projected > *p.MaxFundingSettlementsPerPosition || !known {
+		r.fundingExit = true
+	}
+	if !known {
+		s.NextSettlementsUTC = r.episodeSchedule
+	}
+	if err := r.run.db.RecordEpisodeSettlements(ctx, ep.EpisodeID, n, known, s.NextSettlementsUTC, at); err != nil {
+		r.eng.auditFailure("funding-refresh")
+		r.fundingExit = true
+		known = false
+	}
+	r.episodeSchedule = s.NextSettlementsUTC
+	r.episodeSettlements, r.episodeSettlementsKnown = n, known
+	r.episode.Known = known
 }

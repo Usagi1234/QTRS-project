@@ -227,3 +227,15 @@ Separate program only after **new explicit Owner approval**, legal/account check
    recording target: see `artifacts/QTRS-DEMO-MVP-001/r1/ACTIVATION_PROPOSAL.md`. The example
    configuration ships safe (`trading_enabled: false`, `ai.providers_enabled: false`) and every
    number in it is a placeholder, not an approved parameter.
+7. **2026-12-12:** the r2 final review is **FAIL**. The r3 correction (deployable `serve`, disabled by
+   default) is delivered for review under `artifacts/QTRS-DEMO-MVP-001/r3/`. It approves no real
+   Demo order, Neon write or deployment.
+8. **2026-12-12:** the r3 independent code review is **FAIL** (R3-01 to R3-06) and activation is
+   **NOT_READY**. The r4 correction is delivered for review under `artifacts/QTRS-DEMO-MVP-001/r4/`.
+   It approves no real Demo order, Neon write or deployment.
+9. **2026-12-12:** the r4 independent code review is **FAIL** (R4-01, R4-02) and activation is
+   **NOT_READY**. The r5 correction is delivered for review under `artifacts/QTRS-DEMO-MVP-001/r5/`.
+   It approves no real Demo order, Neon write or deployment.
+10. **2026-12-12:** the r5 independent code review is **FAIL** (R5-01) and activation is
+   **NOT_READY**. The r6 correction is delivered for review under `artifacts/QTRS-DEMO-MVP-001/r6/`.
+   It approves no real Demo order, Neon write or deployment.

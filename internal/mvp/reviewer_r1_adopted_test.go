@@ -216,27 +216,27 @@ func TestReviewFiniteRiskAndQuoteRequired(t *testing.T) {
 	})
 	t.Run("NaNquote", func(t *testing.T) {
 		cfg := freshConfig(t)
-		q := baseQuote(100000)
+		q := baseQuote(goldPx)
 		q.DemoBid = math.NaN()
-		p, err := PlanSubmission(cfg, ActionLong, q, fixedNow)
+		p, err := PlanSubmission(cfg, ActionLong, q, FixtureCapital(cfg, fixedNow), fixedNow)
 		if err == nil {
 			t.Fatalf("NaN quote produces accepted plan=%+v", p)
 		}
 	})
 	t.Run("futurequote", func(t *testing.T) {
 		cfg := freshConfig(t)
-		q := baseQuote(100000)
+		q := baseQuote(goldPx)
 		q.AsOfUTC = fixedNow.Add(time.Hour)
-		if _, err := PlanSubmission(cfg, ActionLong, q, fixedNow); err == nil {
+		if _, err := PlanSubmission(cfg, ActionLong, q, FixtureCapital(cfg, fixedNow), fixedNow); err == nil {
 			t.Fatal("future quote accepted")
 		}
 	})
 	t.Run("crossedbook", func(t *testing.T) {
 		cfg := freshConfig(t)
-		q := baseQuote(100000)
+		q := baseQuote(goldPx)
 		q.DemoBid = 100001
 		q.DemoAsk = 99999
-		if _, err := PlanSubmission(cfg, ActionLong, q, fixedNow); err == nil {
+		if _, err := PlanSubmission(cfg, ActionLong, q, FixtureCapital(cfg, fixedNow), fixedNow); err == nil {
 			t.Fatal("crossed book accepted")
 		}
 	})
@@ -248,12 +248,12 @@ func TestReviewFeedMustBindSymbolAndFiniteOHLC(t *testing.T) {
 		msg := fmt.Sprintf(`{"E":%d,"s":"ETHUSDT","k":{"s":"ETHUSDT","t":%d,"T":%d,"i":"15m","o":"NaN","h":"NaN","l":"NaN","c":"NaN","v":"10","x":true}}`, fixedNow.UnixMilli(), b.OpenTimeUTC.UnixMilli(), b.CloseTimeExclusive.UnixMilli()-1)
 		_, _ = f.Apply([]byte(msg))
 	}
-	s, err := BuildSnapshot(cfg, "BTCUSDT", tf, f.Bars(), fixedNow, false, false)
+	s, err := BuildSnapshot(cfg, "XAUUSDT", tf, f.Bars(), fixedNow, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if s.Readiness.ReadyForNewEntry {
-		t.Fatal("foreign-symbol NaN bars produce ready BTCUSDT snapshot")
+		t.Fatal("foreign-symbol NaN bars produce a ready active-asset snapshot")
 	}
 }
 func TestReviewStreamClosureMustFitTimeframe(t *testing.T) {

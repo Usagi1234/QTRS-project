@@ -277,7 +277,7 @@ func TestCLIDiagnoseRefusesOutOfScopeInvocationsBeforeAnyRequest(t *testing.T) {
 	bin := buildCLI(t)
 
 	r := run(t, bin, "diagnose", "-symbol", "ETHUSDT")
-	if r.code == 0 || !strings.Contains(r.stderr, "only BTCUSDT") {
+	if r.code == 0 || !strings.Contains(r.stderr, "only the active asset XAUUSDT") {
 		t.Fatalf("another symbol must be refused: %d %q", r.code, r.stderr)
 	}
 	if r := run(t, bin, "diagnose", "extra"); r.code == 0 {

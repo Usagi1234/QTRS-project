@@ -36,7 +36,7 @@ func newMutableHarness(t *testing.T) *mutableHarness {
 	if err != nil {
 		t.Fatalf("NewController: %v", err)
 	}
-	plan, err := PlanSubmission(cfg, ActionLong, baseQuote(100000), fixedNow)
+	plan, err := PlanSubmission(cfg, ActionLong, baseQuote(goldPx), FixtureCapital(cfg, fixedNow), fixedNow)
 	if err != nil {
 		t.Fatalf("PlanSubmission: %v", err)
 	}

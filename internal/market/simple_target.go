@@ -253,6 +253,18 @@ func NewLoopbackVenueClient(base string) (*PublicClient, error) {
 	return newPublicClientForTestBase(base)
 }
 
+// NewLoopbackVenueClientAt is NewLoopbackVenueClient with the observation
+// clock of a fixed-clock loopback run (R3-06). It is loopback-only by the same
+// refusal; the production client has no way to set this clock.
+func NewLoopbackVenueClientAt(base string, now func() time.Time) (*PublicClient, error) {
+	c, err := newPublicClientForTestBase(base)
+	if err != nil {
+		return nil, err
+	}
+	c.observedClock = now
+	return c, nil
+}
+
 // SimpleConnectBound reports the effective connect bound, for the report.
 func SimpleConnectBound(ctx context.Context, cfg *SimpleBackfillConfig) time.Duration {
 	bound := cfg.Limits.ConnectTimeout

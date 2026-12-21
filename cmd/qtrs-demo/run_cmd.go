@@ -74,8 +74,8 @@ func runRun(ctx context.Context, args []string) error {
 	}
 
 	if *loopback == "" {
-		return errors.New("a live run is not approved for this task: no real Demo order, provider call " +
-			"or database write may be made. Use -loopback <scenario> to drive the composed runtime " +
+		return errors.New("a live run is not approved through 'run': no real Demo order is placed by this bounded " +
+			"loopback driver; the long-running Demo service is 'serve', which is disabled by default. Use -loopback <scenario> to drive the composed runtime " +
 			"against in-process fixtures (" + scenarioList() + ")")
 	}
 	scenario := mvp.LoopbackScenario(strings.ToLower(*loopback))

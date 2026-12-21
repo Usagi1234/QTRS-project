@@ -84,6 +84,16 @@ func (c *Client) getUnsigned(ctx context.Context, path string, q url.Values, out
 	}
 	// Deliberately NO credential header: this read needs none, and sending one
 	// where it is not needed is how a key ends up in an unexpected log.
+	if c.BeforeRead != nil {
+		if err := c.BeforeRead(path); err != nil {
+			return err
+		}
+	}
+	if c.trialDispatch != nil {
+		if e := c.trialDispatch("GET", path, q); e != nil {
+			return e
+		}
+	}
 	c.RequestCount++
 	resp, derr := c.hc.Do(req)
 	if derr != nil {

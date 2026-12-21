@@ -42,6 +42,13 @@ func openDemoRepoDB(t *testing.T) (context.Context, *pgxpool.Pool) {
 		t.Skip("the disposable test database is not configured; this suite does not run without it")
 	}
 	ctx, session := testdb.MustOpenIsolatedSessionForTest(t, 60*time.Second)
+	fingerprint := r2VerifyBaseline(t, ctx, session.Pool)
+	t.Cleanup(func() {
+		if after := r2VerifyBaseline(t, ctx, session.Pool); after != fingerprint {
+			t.Fatal("post-test fingerprint mismatch")
+		}
+		t.Log("migration + series fingerprints unchanged", fingerprint)
+	})
 	return ctx, session.Pool
 }
 
@@ -181,15 +188,21 @@ func TestTheWholeRecordingSurfaceWritesAndReadsBackInsideARolledBackTransaction(
 	at := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
 
 	withDraftSchemaInRolledBackTx(ctx, t, pool, func(tx pgx.Tx) {
-		store, err := NewPGStore(tx, "demo-mvp-r2-test")
+		// r3 (R2-B): a store inside a caller-owned, rolled-back transaction is
+		// NOT durable and must say so. The explicit fixture constructor is the
+		// only way to exercise the write path here.
+		if plain, err := NewPGStore(tx, "demo-mvp-r3-test"); err != nil || plain.Durable() {
+			t.Fatalf("a repository over a caller-owned transaction must report non-durable (err=%v)", err)
+		}
+		store, err := NewRollbackFixtureStore(tx, "demo-mvp-r2-test")
 		if err != nil {
 			t.Fatalf("building the repository failed: %v", err)
 		}
 		if err := store.VerifySchema(ctx); err != nil {
 			t.Fatalf("the draft schema is incomplete for this repository: %v", err)
 		}
-		if !store.Durable() {
-			t.Fatal("a repository over a real target must report durable recording")
+		if store.Durable() {
+			t.Fatal("a rolled-back fixture must not claim durable recording")
 		}
 
 		// 1. A session.
@@ -277,7 +290,7 @@ func TestTheWholeRecordingSurfaceWritesAndReadsBackInsideARolledBackTransaction(
 		// 4. The intent, written BEFORE any send, with exact decimals.
 		in := Intent{
 			IntentID: "intent-1", ClientOrderID: "qtrs-long-1", SessionID: "sess-1",
-			Symbol: "BTCUSDT", Side: SideLong,
+			Symbol: "XAUUSDT", Side: SideLong,
 			QtyExact: MustParseDec("0.002"), StopExact: MustParseDec("98500.1"),
 			TakeProfitExact: MustParseDec("103000.4"),
 			ReferencePx:     100500.5, CreatedUTC: at, DecisionNote: "test",
@@ -322,7 +335,7 @@ func TestTheWholeRecordingSurfaceWritesAndReadsBackInsideARolledBackTransaction(
 
 		// 6. Fills and the exchange's own income, kept apart.
 		if err := store.RecordFill(ctx, "sess-1", VenueFill{
-			TradeID: 9001, OrderID: 501, ClientOrderID: "qtrs-long-1", Symbol: "BTCUSDT", Side: "BUY",
+			TradeID: 9001, OrderID: 501, ClientOrderID: "qtrs-long-1", Symbol: "XAUUSDT", Side: "BUY",
 			Price: 100500.5, BaseQty: 0.002, RealizedQuote: 0, Commission: 0.08,
 			CommissionAsset: "USDT", AtUTC: at,
 		}); err != nil {
@@ -330,7 +343,7 @@ func TestTheWholeRecordingSurfaceWritesAndReadsBackInsideARolledBackTransaction(
 		}
 		// A re-read of the same fill must NOT double-count.
 		if err := store.RecordFill(ctx, "sess-1", VenueFill{
-			TradeID: 9001, OrderID: 501, Symbol: "BTCUSDT", Side: "BUY", Price: 100500.5,
+			TradeID: 9001, OrderID: 501, Symbol: "XAUUSDT", Side: "BUY", Price: 100500.5,
 			BaseQty: 0.002, Commission: 0.08, CommissionAsset: "USDT", AtUTC: at,
 		}); err != nil {
 			t.Fatalf("a repeated fill failed: %v", err)
@@ -534,7 +547,7 @@ func TestTheEngineRecordsThroughTheRealRepositoryInsideARolledBackTransaction(t 
 	before := readBaseline(ctx, t, pool)
 
 	withDraftSchemaInRolledBackTx(ctx, t, pool, func(tx pgx.Tx) {
-		store, err := NewPGStore(tx, "demo-mvp-r2-test")
+		store, err := NewRollbackFixtureStore(tx, "demo-mvp-r2-test")
 		if err != nil {
 			t.Fatalf("building the repository failed: %v", err)
 		}
@@ -550,9 +563,9 @@ func TestTheEngineRecordsThroughTheRealRepositoryInsideARolledBackTransaction(t 
 			t.Fatalf("building the engine failed: %v", err)
 		}
 		// The engine's own durability claim must come from the repository, not
-		// from a constant.
-		if !eng.DurableRecording() {
-			t.Fatal("the engine reports non-durable recording over a real repository")
+		// from a constant; a rolled-back fixture is not durable (r3, R2-B).
+		if eng.DurableRecording() {
+			t.Fatal("the engine reports durable recording over a rolled-back fixture")
 		}
 		if err := store.OpenSession(ctx, "eng-1", at, ""); err != nil {
 			t.Fatalf("OpenSession: %v", err)
@@ -582,7 +595,7 @@ func TestTheEngineRecordsThroughTheRealRepositoryInsideARolledBackTransaction(t 
 		}
 		in := Intent{
 			IntentID: "eng-intent-1", ClientOrderID: "eng-long-1", SessionID: "eng-1",
-			Symbol: "BTCUSDT", CreatedUTC: at, DecisionNote: "repository integration",
+			Symbol: "XAUUSDT", CreatedUTC: at, DecisionNote: "repository integration",
 		}
 		plan := SubmissionPlan{
 			Side: SideLong, BaseQty: 0.002, StopPrice: 98500.1, TakeProfit: 103000.4,
@@ -675,7 +688,7 @@ func TestRuntimePGRecordingAndRestart(t *testing.T) {
 	ctx, pool := openDemoRepoDB(t)
 	before := readBaseline(ctx, t, pool)
 	withDraftSchemaInRolledBackTx(ctx, t, pool, func(tx pgx.Tx) {
-		db, err := NewPGStore(tx, "test")
+		db, err := NewRollbackFixtureStore(tx, "test")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -690,6 +703,7 @@ func TestRuntimePGRecordingAndRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			r.capital = l.Runtime.capital
 			return r
 		}
 		l.Runtime = makeRuntime()

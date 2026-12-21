@@ -23,6 +23,20 @@ func loopbackConfig(t *testing.T) *Config {
 	if err != nil {
 		t.Fatalf("loading the example policy failed: %v", err)
 	}
+	// THE OFFLINE FX FIXTURE.
+	//
+	// The example policy deliberately ships NO rate, so admission refuses
+	// every entry and says why. That refusal is itself covered by its own
+	// tests; the composed lifecycle tests are about what happens AFTER a rate
+	// exists, so they supply one here, in the test, labelled as a fixture and
+	// observed on the simulated clock. No FX provider is added and nothing is
+	// read from anywhere.
+	rate := fixtureFXRate
+	observed := loopbackAt
+	source := "offline-test-fixture"
+	cfg.Risk.Capital.FXRateTHBPerUSD = &rate
+	cfg.Risk.Capital.FXRateObservedAtUTC = &observed
+	cfg.Risk.Capital.FXRateSource = &source
 	return cfg
 }
 
@@ -245,9 +259,9 @@ func TestProtectionCoversOnlyTheQuantityActuallyFilled(t *testing.T) {
 	if protect == "" {
 		t.Fatalf("the partially filled position was never protected: %v", rep.MutatingCalls)
 	}
-	// Half of 0.0020 is 0.0010. Protecting the ORDERED quantity would leave a
+	// Half of 0.014 is 0.007. Protecting the ORDERED quantity would leave a
 	// reduce-only order larger than the position.
-	if !strings.HasSuffix(protect, ":0.00100000") {
+	if !strings.HasSuffix(protect, ":0.00700000") {
 		t.Fatalf("protection was sized for the ordered quantity, not the filled one: %s", protect)
 	}
 	// The resting remainder of the entry must be cancelled before the close,

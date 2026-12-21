@@ -159,7 +159,7 @@ func TestWSRejectsAnUnknownOpcode(t *testing.T) {
 }
 
 func TestKlineStreamPathIsLowerCased(t *testing.T) {
-	if got := KlineStreamPath("BTCUSDT", "15m"); got != "/ws/btcusdt@kline_15m" {
+	if got := KlineStreamPath("XAUUSDT", "15m"); got != "/ws/xauusdt@kline_15m" {
 		t.Fatalf("path %q", got)
 	}
 }
@@ -186,7 +186,7 @@ func klinePayload(b Bar, interval string, final bool, combined bool) StreamMessa
 		b.Symbol, b.OpenTimeUTC.UnixMilli(), b.CloseTimeExclusive.UnixMilli()-1, interval,
 		b.Open, b.Close, b.High, b.Low, b.Volume, final)
 	if combined {
-		return StreamMessage(fmt.Sprintf(`{"stream":"btcusdt@kline_15m","data":{"E":%d,"k":%s}}`,
+		return StreamMessage(fmt.Sprintf(`{"stream":"xauusdt@kline_15m","data":{"E":%d,"k":%s}}`,
 			b.CloseTimeExclusive.UnixMilli(), row))
 	}
 	return StreamMessage(fmt.Sprintf(`{"E":%d,"k":%s}`, b.CloseTimeExclusive.UnixMilli(), row))
@@ -301,9 +301,14 @@ func TestAMalformedPayloadIsRefusedWithoutPanicking(t *testing.T) {
 	if _, err := f.Apply(StreamMessage(`{"k":{}}`)); err == nil {
 		t.Fatal("a kline with no symbol must be refused, not bound to the configured market")
 	}
+	// The HISTORICAL asset is not the configured one and is never a fallback:
+	// a kline for it is refused on identity, before finality is even looked at.
+	if _, err := f.Apply(StreamMessage(`{"k":{"s":"BTCUSDT","x":true}}`)); err == nil {
+		t.Fatal("a kline for the historical asset must be refused, not accepted as this market")
+	}
 	// A kline for THIS market with no x flag is simply an unfinished bar:
 	// dropped, not an error.
-	accepted, err := f.Apply(StreamMessage(`{"k":{"s":"BTCUSDT"}}`))
+	accepted, err := f.Apply(StreamMessage(`{"k":{"s":"XAUUSDT"}}`))
 	if err != nil || accepted {
 		t.Fatalf("a bar with no finality flag is dropped as unfinished, got accepted=%t err=%v",
 			accepted, err)

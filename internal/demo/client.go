@@ -65,6 +65,8 @@ const (
 	PathCommissionRate   = "/fapi/v1/commissionRate"
 	PathAPITradingStatus = "/fapi/v1/apiTradingStatus"
 	PathPremiumIndex     = "/fapi/v1/premiumIndex"
+	PathFundingInfo      = "/fapi/v1/fundingInfo"
+	PathFundingRate      = "/fapi/v1/fundingRate"
 )
 
 var readOnlyPaths = map[string]bool{
@@ -83,6 +85,7 @@ var readOnlyPaths = map[string]bool{
 	PathCommissionRate:   true,
 	PathAPITradingStatus: true,
 	PathPremiumIndex:     true,
+	PathFundingInfo:      true, PathFundingRate: true,
 }
 
 // signedPaths marks the paths that require an API key and a signature.
@@ -184,8 +187,11 @@ func (c *Credentials) Redacted() string {
 
 // Client is a bounded, redirect-refusing, READ-ONLY Demo client.
 type Client struct {
-	hc    *http.Client
-	creds *Credentials
+	trialDispatch func(string, string, url.Values) error
+	// BeforeRead is an optional pre-dispatch reservation for attended trials.
+	BeforeRead func(string) error
+	hc         *http.Client
+	creds      *Credentials
 
 	// MaxBodyBytes caps every response body.
 	MaxBodyBytes int64
@@ -206,7 +212,6 @@ type Client struct {
 	RequestCount int
 	// LastWeightHeaders records the venue's own rate headers as observations.
 	LastWeightHeaders map[string]string
-
 	// testBase, when set, replaces scheme+host so tests can drive the client
 	// against a LOOPBACK stub. It is never set by any production path and is
 	// refused for a non-loopback target.
@@ -248,6 +253,36 @@ func NewLoopbackClientForTest(base string, creds *Credentials) (*Client, error) 
 	c := NewClient(creds)
 	c.testBase = u
 	return c, nil
+}
+
+// SyntheticAPIKey and SyntheticSecret are the FIXED, PUBLIC, NON-SECRET
+// credentials of the synthetic loopback venue (R3-06). They authorise nothing
+// anywhere: a client holding them can only be built for a loopback base.
+const (
+	SyntheticAPIKey = "qtrs-synthetic-loopback-key-not-a-credential"
+	SyntheticSecret = "qtrs-synthetic-loopback-secret-not-a-credential"
+)
+
+// NewSyntheticLoopbackClient builds the production client type bound to a
+// LOOPBACK synthetic venue, signing with the fixed synthetic credentials. Real
+// credentials are never loaded for it, and a non-loopback base is refused.
+func NewSyntheticLoopbackClient(base string) (*Client, error) {
+	return NewLoopbackClientForTest(base, &Credentials{key: SyntheticAPIKey, secret: SyntheticSecret})
+}
+
+// IsLoopback reports whether this client is bound to a loopback base rather
+// than the compiled-in Demo host.
+func (c *Client) IsLoopback() bool { return c != nil && c.testBase != nil }
+
+// LoopbackActivation is the activation for a client bound to a LOOPBACK
+// synthetic venue: both switches are on only for such a client, so the real
+// Demo host can never be activated by it.
+func LoopbackActivation(c *Client) Activation {
+	if !c.IsLoopback() {
+		return Activation{Note: "loopback activation refused: the client is not bound to a loopback venue"}
+	}
+	return Activation{PolicyTradingEnabled: true, OperatorApproved: true,
+		Note: "synthetic loopback venue only: no Demo host is reachable from this client"}
 }
 
 // endpoint builds the absolute URL for an allowlisted path and asserts the
@@ -323,6 +358,9 @@ func (c *Client) sign(q url.Values) (url.Values, error) {
 
 // getJSON issues ONE bounded GET and decodes the response.
 func (c *Client) getJSON(ctx context.Context, path string, q url.Values, out any) error {
+	return c.readJSON(ctx, path, q, out, nil)
+}
+func (c *Client) readJSON(ctx context.Context, path string, q url.Values, out any, proof *ReadProvenance) error {
 	if signedPaths[path] {
 		s, err := c.sign(q)
 		if err != nil {
@@ -343,6 +381,16 @@ func (c *Client) getJSON(ctx context.Context, path string, q url.Values, out any
 			return ErrCredentialsMissing
 		}
 		req.Header.Set("X-MBX-APIKEY", c.creds.key)
+	}
+	if c.BeforeRead != nil {
+		if err := c.BeforeRead(path); err != nil {
+			return err
+		}
+	}
+	if c.trialDispatch != nil {
+		if e := c.trialDispatch("GET", path, q); e != nil {
+			return e
+		}
 	}
 	c.RequestCount++
 	resp, err := c.hc.Do(req)
@@ -379,6 +427,11 @@ func (c *Client) getJSON(ctx context.Context, path string, q url.Values, out any
 		}
 		return ve
 	}
+	if proof != nil {
+		sum := sha256.Sum256(body)
+		*proof = ReadProvenance{Path: path, Host: req.URL.Hostname(), AtUTC: time.Now().UTC(),
+			PayloadSHA256: hex.EncodeToString(sum[:]), PayloadBytes: len(body)}
+	}
 	if out == nil {
 		return nil
 	}
@@ -386,6 +439,15 @@ func (c *Client) getJSON(ctx context.Context, path string, q url.Values, out any
 		return fmt.Errorf("%w: %s", ErrVenuePayload, path)
 	}
 	return nil
+}
+
+// ReadProvenance is where one read came from and what exactly it returned.
+type ReadProvenance struct {
+	Path          string    `json:"path"`
+	Host          string    `json:"host"`
+	AtUTC         time.Time `json:"at_utc"`
+	PayloadSHA256 string    `json:"payload_sha256"`
+	PayloadBytes  int       `json:"payload_bytes"`
 }
 
 func classifyTransport(err error) string {
@@ -404,4 +466,10 @@ func classifyTransport(err error) string {
 		return "dns resolution failed"
 	}
 	return "transport error"
+}
+
+// SetTrialTransport attaches the attended, pre-dispatch quota check before use.
+func (c *Client) SetTrialTransport(t http.RoundTripper, check func(string, string, url.Values) error) {
+	c.hc.Transport = t
+	c.trialDispatch = check
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"qtrs/internal/intel"
+	"qtrs/internal/market"
 )
 
 const (
@@ -29,12 +30,12 @@ const (
 
 // Outbox persists notification intents and claim/ack lifecycle.
 type Outbox struct {
-	Pool      *pgxpool.Pool
-	Enabled   bool // when false, EnqueueEligibleRevision is a no-op
-	Channel   string
-	LeaseTTL  time.Duration
+	Pool        *pgxpool.Pool
+	Enabled     bool // when false, EnqueueEligibleRevision is a no-op
+	Channel     string
+	LeaseTTL    time.Duration
 	MaxAttempts int
-	Now       func() time.Time
+	Now         func() time.Time
 }
 
 func (o *Outbox) now() time.Time {
@@ -106,7 +107,7 @@ func (o *Outbox) EnqueueEligibleRevision(ctx context.Context, tx pgx.Tx, item in
 	if item.PricedInAssessment != nil && strings.TrimSpace(*item.PricedInAssessment) != "" {
 		judgments = append(judgments, strings.TrimSpace(*item.PricedInAssessment))
 	}
-	content := ComposeResearchSummary("BTCUSDT", title, summary, source, facts, judgments, urls)
+	content := ComposeResearchSummary(market.ActiveSymbol(), title, summary, source, facts, judgments, urls)
 	payload := map[string]any{
 		"content":          content,
 		"allowed_mentions": map[string]any{"parse": []string{}},

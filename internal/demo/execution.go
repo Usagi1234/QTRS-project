@@ -38,8 +38,10 @@ const (
 	// PathOrder is order placement (POST), cancellation (DELETE) and query
 	// (GET). The venue uses one path for all three with different methods.
 	PathOrder = "/fapi/v1/order"
-	// PathAllOpenOrders cancels every open order for a symbol (DELETE).
-	PathAllOpenOrders = "/fapi/v1/allOpenOrders"
+	// r2 (EXT-P02): the bulk "cancel every open order for a symbol" path is
+	// deliberately NOT declared. Cancellation is one exact run-owned order at a
+	// time (PathOrder / PathAlgoOrder DELETE); a bulk cancel could remove an
+	// order this process does not own.
 	// PathUserTrades lists the account's own fills (GET).
 	PathUserTrades = "/fapi/v1/userTrades"
 	// PathIncome lists realized PnL, commission and funding (GET).
@@ -51,11 +53,10 @@ const (
 const PathAlgoOrder = "/fapi/v1/algoOrder"
 
 var tradingPaths = map[string]map[string]bool{
-	PathAlgoOrder:     {http.MethodPost: true, http.MethodDelete: true, http.MethodGet: true},
-	PathOrder:         {http.MethodPost: true, http.MethodDelete: true, http.MethodGet: true},
-	PathAllOpenOrders: {http.MethodDelete: true},
-	PathUserTrades:    {http.MethodGet: true},
-	PathIncome:        {http.MethodGet: true},
+	PathAlgoOrder:  {http.MethodPost: true, http.MethodDelete: true, http.MethodGet: true},
+	PathOrder:      {http.MethodPost: true, http.MethodDelete: true, http.MethodGet: true},
+	PathUserTrades: {http.MethodGet: true},
+	PathIncome:     {http.MethodGet: true},
 }
 
 // mutatingMethods marks the methods that CHANGE venue state. They are the ones
@@ -231,6 +232,7 @@ func exactDecimal(s string) bool {
 // OrderReport is the venue's answer to an order operation, reduced to the
 // fields the engine reasons about. The raw body is never retained.
 type OrderReport struct {
+	ExecutionID   int64   `json:"-"`
 	OrderID       int64   `json:"orderId"`
 	ClientOrderID string  `json:"clientOrderId"`
 	Symbol        string  `json:"symbol"`
@@ -408,8 +410,62 @@ func (o *OrderClient) PlaceOrder(ctx context.Context, r OrderRequest) (OrderRepo
 	return out, nil
 }
 
-// CancelOrder cancels ONE order by its stable client order id.
+// conditionalSuffix matches the client ids the engine gives to its conditional
+// (algo) protection orders: the first stop and take-profit, and every
+// sequenced top-up (-s1, -t2, ...). R3-02: r3 routed only -stop/-tp to the
+// conditional endpoint, so a sequenced id was cancelled on the standard one.
+func IsConditionalClientID(id string) bool {
+	for _, suf := range []string{"-stop", "-tp"} {
+		if strings.HasSuffix(id, suf) && len(id) > len(suf) {
+			return true
+		}
+	}
+	i := strings.LastIndex(id, "-")
+	if i <= 0 || i+2 > len(id) {
+		return false
+	}
+	tag := id[i+1:]
+	if tag[0] != 's' && tag[0] != 't' {
+		return false
+	}
+	for _, c := range tag[1:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// ErrLookupUnverified means a lookup answer arrived but could not be proven to
+// describe the requested order. It is neither presence nor absence.
+var ErrLookupUnverified = errors.New("demo: the order lookup answer is not verifiable for the requested order")
+
+// knownOrderStatus is the venue's standard order-status enum.
+var knownOrderStatus = map[string]bool{"NEW": true, "PARTIALLY_FILLED": true, "FILLED": true,
+	"CANCELED": true, "REJECTED": true, "EXPIRED": true, "EXPIRED_IN_MATCH": true}
+
+// knownAlgoStatus is the venue's conditional (algo) order-status enum.
+var knownAlgoStatus = map[string]bool{"NEW": true, "CANCELED": true, "TRIGGERING": true,
+	"TRIGGERED": true, "FINISHED": true, "REJECTED": true, "EXPIRED": true}
+
+// CancelOrder cancels ONE order by its stable client order id. The family
+// (standard or conditional) is inferred from the engine's own id grammar.
 func (o *OrderClient) CancelOrder(ctx context.Context, clientOrderID string) (OrderReport, error) {
+	return o.CancelOrderFamily(ctx, clientOrderID, IsConditionalClientID(clientOrderID))
+}
+
+// algoCancelAck is the conditional endpoint's cancellation answer.
+type algoCancelAck struct {
+	AlgoID       int64           `json:"algoId"`
+	ClientAlgoID string          `json:"clientAlgoId"`
+	AlgoStatus   string          `json:"algoStatus"`
+	Code         json.RawMessage `json:"code"`
+}
+
+// CancelOrderFamily cancels ONE order on the endpoint of its known family.
+// An answer that does not prove THIS order was cancelled is reported as
+// ErrOrderOutcomeUnknown, never as success.
+func (o *OrderClient) CancelOrderFamily(ctx context.Context, clientOrderID string, conditional bool) (OrderReport, error) {
 	if err := o.activation.Allows(); err != nil {
 		return OrderReport{}, err
 	}
@@ -418,15 +474,25 @@ func (o *OrderClient) CancelOrder(ctx context.Context, clientOrderID string) (Or
 	}
 	q := url.Values{}
 	q.Set("symbol", o.Symbol)
-	if strings.HasSuffix(clientOrderID, "-stop") || strings.HasSuffix(clientOrderID, "-tp") {
-		var a algoReport
-		err := o.request(ctx, http.MethodDelete, PathAlgoOrder, url.Values{"clientAlgoId": {clientOrderID}}, &a)
-		return OrderReport{ClientOrderID: clientOrderID, OrderID: a.AlgoID}, err
+	if conditional {
+		q.Set("clientAlgoId", clientOrderID)
+		var a algoCancelAck
+		if err := o.request(ctx, http.MethodDelete, PathAlgoOrder, q, &a); err != nil {
+			return OrderReport{}, err
+		}
+		code := strings.Trim(string(a.Code), `"`)
+		if a.ClientAlgoID != clientOrderID || a.AlgoID <= 0 || !(a.AlgoStatus == "CANCELED" || (a.AlgoStatus == "" && code == "200")) {
+			return OrderReport{}, ErrOrderOutcomeUnknown
+		}
+		return OrderReport{OrderID: a.AlgoID, ClientOrderID: a.ClientAlgoID, Symbol: o.Symbol, Status: "CANCELED"}, nil
 	}
 	q.Set("origClientOrderId", clientOrderID)
 	var out OrderReport
 	if err := o.request(ctx, http.MethodDelete, PathOrder, q, &out); err != nil {
 		return OrderReport{}, err
+	}
+	if out.OrderID <= 0 || out.ClientOrderID != clientOrderID || out.Symbol != o.Symbol || out.Status != "CANCELED" {
+		return OrderReport{}, ErrOrderOutcomeUnknown
 	}
 	return out, nil
 }
@@ -435,14 +501,52 @@ func (o *OrderClient) CancelOrder(ctx context.Context, clientOrderID string) (Or
 //
 // This is a READ, so it is not behind the activation gate: resolving an
 // uncertain send must stay possible even when ordering is switched off. It
-// returns found=false for the venue's "unknown order" answer, which is the
-// proof that a send did NOT take effect.
+// returns found=false ONLY for the venue's "unknown order" answer on the
+// standard endpoint, which is the proof that a send did NOT take effect. Any
+// answer that does not describe exactly the requested order, on this symbol,
+// with a known status and exact quantities, is ErrLookupUnverified (R3-05).
+// A conditional id is looked up on the conditional endpoint, where no error is
+// treated as proven absence.
 func (o *OrderClient) OrderByClientID(ctx context.Context, clientOrderID string) (OrderReport, bool, error) {
 	if strings.TrimSpace(clientOrderID) == "" {
 		return OrderReport{}, false, errors.New("demo: an order lookup needs the client order id")
 	}
 	q := url.Values{}
 	q.Set("symbol", o.Symbol)
+	if IsConditionalClientID(clientOrderID) {
+		q.Set("clientAlgoId", clientOrderID)
+		var a algoReport
+		if err := o.request(ctx, http.MethodGet, PathAlgoOrder, q, &a); err != nil {
+			return OrderReport{}, false, err
+		}
+		if a.ClientAlgoID != clientOrderID || a.AlgoID <= 0 || a.Symbol != o.Symbol || !knownAlgoStatus[a.AlgoStatus] ||
+			(a.Quantity != "" && !exactDecimal(a.Quantity)) {
+			return OrderReport{}, false, ErrLookupUnverified
+		}
+		out := OrderReport{OrderID: a.AlgoID, ClientOrderID: a.ClientAlgoID, Symbol: a.Symbol, Status: a.AlgoStatus,
+			Side: a.Side, Type: a.OrderType, OrigQty: a.Quantity, StopPrice: a.TriggerPrice,
+			ReduceOnly: a.ReduceOnly, ClosePosition: a.ClosePosition}
+		// A trigger is not an execution. Only the exact linked standard order
+		// can provide the cumulative executed quantity of this conditional.
+		raw := strings.Trim(string(a.ActualOrderID), `"`)
+		if a.AlgoStatus == "TRIGGERED" || a.AlgoStatus == "FINISHED" || raw != "" && raw != "null" && raw != "0" {
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id <= 0 || strconv.FormatInt(id, 10) != raw || !a.ReduceOnly || !exactDecimal(a.Quantity) {
+				return OrderReport{}, false, ErrLookupUnverified
+			}
+			var child OrderReport
+			if err := o.request(ctx, http.MethodGet, PathOrder, url.Values{"symbol": {o.Symbol}, "orderId": {raw}}, &child); err != nil {
+				return OrderReport{}, false, err
+			}
+			if child.Symbol != o.Symbol || child.OrderID != id || child.Side != a.Side || !child.ReduceOnly || child.ClosePosition || !knownOrderStatus[child.Status] || !exactDecimal(child.OrigQty) || !exactDecimal(child.ExecutedQty) || cmpExactDecimal(child.OrigQty, a.Quantity) != 0 || lookupQuantityInconsistency(child) != "" {
+				return OrderReport{}, false, ErrLookupUnverified
+			}
+			out.ExecutionID = id
+			out.ExecutedQty = child.ExecutedQty
+			out.Status = child.Status
+		}
+		return out, true, nil
+	}
 	q.Set("origClientOrderId", clientOrderID)
 	var out OrderReport
 	err := o.request(ctx, http.MethodGet, PathOrder, q, &out)
@@ -454,7 +558,100 @@ func (o *OrderClient) OrderByClientID(ctx context.Context, clientOrderID string)
 		}
 		return OrderReport{}, false, err
 	}
+	if out.OrderID <= 0 || out.ClientOrderID != clientOrderID || out.Symbol != o.Symbol || !knownOrderStatus[out.Status] ||
+		!exactDecimal(out.OrigQty) || !exactDecimal(out.ExecutedQty) {
+		return OrderReport{}, false, ErrLookupUnverified
+	}
+	if why := lookupQuantityInconsistency(out); why != "" {
+		return OrderReport{}, false, fmt.Errorf("%w: %s", ErrLookupUnverified, why)
+	}
 	return out, true, nil
+}
+
+// lookupQuantityInconsistency checks the RELATION between an order's original
+// and executed quantity and its status, in exact decimals (r5, R4-02). The
+// format check alone accepted origQty 0 / executedQty 0.001 and origQty 0.002
+// / executedQty 0.003, which describe no real order; such evidence must stay
+// UNVERIFIED, never become a fill. It returns "" when consistent.
+//
+// A standard quantity order needs 0 < orig and 0 <= executed <= orig, and:
+// NEW and REJECTED executed nothing; PARTIALLY_FILLED executed some but not
+// all; FILLED executed all; CANCELED and the EXPIRED states may have executed
+// anything up to orig. A close-position order carries no fixed quantity (the
+// venue reports origQty 0 and fills the whole position), so only the
+// quantity-free parts apply to it: NEW and REJECTED executed nothing, and
+// FILLED or PARTIALLY_FILLED executed something.
+func lookupQuantityInconsistency(r OrderReport) string {
+	orig, exec := r.OrigQty, r.ExecutedQty
+	execZero := cmpExactDecimal(exec, "0") == 0
+	if r.ClosePosition {
+		switch r.Status {
+		case "NEW", "REJECTED":
+			if !execZero {
+				return fmt.Sprintf("a %s close-position order reports executedQty %s", r.Status, exec)
+			}
+		case "PARTIALLY_FILLED", "FILLED":
+			if execZero {
+				return fmt.Sprintf("a %s close-position order reports executedQty 0", r.Status)
+			}
+		}
+		if cmpExactDecimal(orig, "0") > 0 && cmpExactDecimal(exec, orig) > 0 {
+			return fmt.Sprintf("executedQty %s exceeds origQty %s", exec, orig)
+		}
+		return ""
+	}
+	if cmpExactDecimal(orig, "0") <= 0 {
+		return fmt.Sprintf("a quantity order reports origQty %s", orig)
+	}
+	rel := cmpExactDecimal(exec, orig)
+	if rel > 0 {
+		return fmt.Sprintf("executedQty %s exceeds origQty %s", exec, orig)
+	}
+	switch r.Status {
+	case "NEW", "REJECTED":
+		if !execZero {
+			return fmt.Sprintf("a %s order reports executedQty %s", r.Status, exec)
+		}
+	case "PARTIALLY_FILLED":
+		if execZero || rel == 0 {
+			return fmt.Sprintf("a PARTIALLY_FILLED order reports executedQty %s of origQty %s", exec, orig)
+		}
+	case "FILLED":
+		if rel != 0 {
+			return fmt.Sprintf("a FILLED order reports executedQty %s of origQty %s", exec, orig)
+		}
+	}
+	return ""
+}
+
+// cmpExactDecimal compares two strings already accepted by exactDecimal,
+// without converting them to floating point. It returns -1, 0 or +1.
+func cmpExactDecimal(a, b string) int {
+	ai, af := splitExactDecimal(a)
+	bi, bf := splitExactDecimal(b)
+	if len(ai) != len(bi) {
+		if len(ai) < len(bi) {
+			return -1
+		}
+		return 1
+	}
+	if c := strings.Compare(ai, bi); c != 0 {
+		return c
+	}
+	for len(af) < len(bf) {
+		af += "0"
+	}
+	for len(bf) < len(af) {
+		bf += "0"
+	}
+	return strings.Compare(af, bf)
+}
+
+// splitExactDecimal returns the integer part without leading zeros and the
+// fraction without trailing zeros.
+func splitExactDecimal(s string) (string, string) {
+	i, f, _ := strings.Cut(s, ".")
+	return strings.TrimLeft(i, "0"), strings.TrimRight(f, "0")
 }
 
 // IncomeEntry is one account income record: realized PnL, commission or
@@ -577,6 +774,16 @@ func (o *OrderClient) request(ctx context.Context, method, path string, q url.Va
 	}
 	req.Header.Set("X-MBX-APIKEY", o.c.creds.key)
 
+	if !mutating && o.c.BeforeRead != nil {
+		if err := o.c.BeforeRead(path); err != nil {
+			return err
+		}
+	}
+	if o.c.trialDispatch != nil {
+		if e := o.c.trialDispatch(method, path, q); e != nil {
+			return e
+		}
+	}
 	o.c.RequestCount++
 	if mutating {
 		o.Mutations++
@@ -638,6 +845,7 @@ func (o *OrderClient) request(ctx context.Context, method, path string, q url.Va
 }
 
 type algoReport struct {
+	ActualOrderID                                                                          json.RawMessage `json:"actualOrderId"`
 	AlgoID                                                                                 int64
 	ClientAlgoID, AlgoStatus, Symbol, Side, OrderType, TriggerPrice, Quantity, WorkingType string
 	ReduceOnly, ClosePosition                                                              bool
@@ -645,8 +853,23 @@ type algoReport struct {
 
 // OpenAlgoOrders reads the conditional book independently of standard orders.
 func (c *Client) OpenAlgoOrders(ctx context.Context, symbol string) ([]OpenOrder, error) {
+	if symbol == "" {
+		return nil, ErrVenuePayload
+	}
+	return c.readAlgoOrders(ctx, symbol)
+}
+
+// AccountAlgoOrders is read-only. Omit the symbol entirely for inventory.
+func (c *Client) AccountAlgoOrders(ctx context.Context) ([]OpenOrder, error) {
+	return c.readAlgoOrders(ctx, "")
+}
+func (c *Client) readAlgoOrders(ctx context.Context, symbol string) ([]OpenOrder, error) {
 	var rows []algoReport
-	if err := c.getJSON(ctx, PathOpenAlgoOrders, url.Values{"symbol": {symbol}}, &rows); err != nil {
+	q := url.Values{}
+	if symbol != "" {
+		q.Set("symbol", symbol)
+	}
+	if err := c.getJSON(ctx, PathOpenAlgoOrders, q, &rows); err != nil {
 		return nil, err
 	}
 	if rows == nil {
@@ -654,7 +877,7 @@ func (c *Client) OpenAlgoOrders(ctx context.Context, symbol string) ([]OpenOrder
 	}
 	out := make([]OpenOrder, 0, len(rows))
 	for _, a := range rows {
-		if a.Symbol != symbol || a.AlgoID <= 0 || a.ClientAlgoID == "" || a.AlgoStatus == "" || a.OrderType == "" {
+		if a.Symbol == "" || (symbol != "" && a.Symbol != symbol) || a.AlgoID <= 0 || a.ClientAlgoID == "" || a.AlgoStatus == "" || a.OrderType == "" {
 			return nil, errors.New("demo: incomplete conditional order")
 		}
 		o := OpenOrder{Symbol: a.Symbol, OrderID: a.AlgoID, ClientOrderID: a.ClientAlgoID, Side: a.Side, Type: a.OrderType, Status: a.AlgoStatus, StopPrice: a.TriggerPrice, OrigQty: a.Quantity, ExecutedQty: "0", ReduceOnly: a.ReduceOnly, ClosePosition: a.ClosePosition}

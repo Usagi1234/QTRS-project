@@ -1,8 +1,12 @@
 // Package market implements the Phase 4 public market-data layer for the
-// Binance USDⓈ-M perpetual futures market.
+// Binance USDⓈ-M futures market.
 //
 // Scope boundaries enforced by this package:
-//   - Exactly one symbol (BTCUSDT) and exactly one contract type (PERPETUAL).
+//   - Exactly one ACTIVE asset (XAUUSDT / TRADIFI_PERPETUAL) is fetched,
+//     ingested and served as current data, plus exactly one HISTORICAL
+//     read-only asset (BTCUSDT / PERPETUAL) whose stored rows stay readable
+//     and keep their own units. There is no active fallback to the historical
+//     asset: an active path refuses any symbol other than the active one.
 //   - Public production market data and Demo execution snapshots are separate
 //     identities. Demo data can never be stored as public market history.
 //   - No API key, signature or account credential is used on any public path.
@@ -16,20 +20,98 @@ import (
 	"strings"
 )
 
-// Allowed scope constants. These are deliberately constants rather than
-// configuration so that a configuration mistake cannot widen the asset scope.
+// AssetRole separates the single active asset from preserved historical assets.
+type AssetRole string
+
 const (
-	// AllowedSymbol is the only symbol this package will collect or serve.
-	AllowedSymbol = "BTCUSDT"
-	// AllowedContractType is the only contract type in scope.
-	AllowedContractType = "PERPETUAL"
+	// AssetRoleActive is the one asset this build may fetch, ingest and serve
+	// as current market data.
+	AssetRoleActive AssetRole = "active"
+	// AssetRoleHistorical is an asset whose stored history remains readable
+	// with its own units, but which is never fetched or ingested again.
+	AssetRoleHistorical AssetRole = "historical_read_only"
 )
+
+// Asset is one asset identity known to this build. Units are part of the
+// identity so that a reader can never relabel one asset's rows as another's.
+type Asset struct {
+	Symbol       string
+	ContractType ContractType
+	BaseUnit     string
+	QuoteUnit    string
+	Role         AssetRole
+}
+
+// activeAsset is THE single place where the active asset is declared. It is a
+// single value rather than a list, so "exactly one active asset" is guaranteed
+// by construction and cannot be widened by configuration.
+var activeAsset = Asset{
+	Symbol:       "XAUUSDT",
+	ContractType: ContractTypeTradFiPerpetual,
+	BaseUnit:     "XAU",
+	QuoteUnit:    "USDT",
+	Role:         AssetRoleActive,
+}
+
+// historicalAssets are read-only. Their rows keep their own units; they are
+// never fetched, never ingested and never a fallback for the active asset.
+var historicalAssets = []Asset{{
+	Symbol:       "BTCUSDT",
+	ContractType: ContractTypePerpetual,
+	BaseUnit:     "BTC",
+	QuoteUnit:    "USDT",
+	Role:         AssetRoleHistorical,
+}}
+
+// ActiveAsset returns the single active asset identity.
+func ActiveAsset() Asset { return activeAsset }
+
+// ActiveSymbol returns the single active symbol.
+func ActiveSymbol() string { return activeAsset.Symbol }
+
+// ActiveContractType returns the single active contract type.
+func ActiveContractType() ContractType { return activeAsset.ContractType }
+
+// KnownAssets returns the active asset followed by the historical ones.
+func KnownAssets() []Asset {
+	out := make([]Asset, 0, 1+len(historicalAssets))
+	out = append(out, activeAsset)
+	out = append(out, historicalAssets...)
+	return out
+}
+
+// LookupAsset resolves a symbol to a known asset. The comparison is exact: a
+// padded or differently cased value is rejected rather than normalized, so a
+// stored identity is always the venue's own form.
+func LookupAsset(symbol string) (Asset, error) {
+	for _, a := range KnownAssets() {
+		if a.Symbol == symbol {
+			return a, nil
+		}
+	}
+	return Asset{}, fmt.Errorf("%w: got %q", ErrSymbolUnknown, symbol)
+}
+
+// RequireAssetPair resolves a symbol and verifies the contract type belongs to
+// that same asset, so a cross-labelled pair such as XAUUSDT/PERPETUAL is
+// refused instead of being accepted as either asset.
+func RequireAssetPair(symbol string, ct ContractType) (Asset, error) {
+	a, err := LookupAsset(symbol)
+	if err != nil {
+		return Asset{}, err
+	}
+	if a.ContractType != ct {
+		return Asset{}, fmt.Errorf("%w: %s is %q, got %q", ErrContractTypeOutOfScope,
+			a.Symbol, string(a.ContractType), string(ct))
+	}
+	return a, nil
+}
 
 // Exchange identifies the venue.
 type Exchange string
 
 // MarketType separates spot from the USDⓈ-M futures market so that a Spot
-// BTCUSDT row and a futures BTCUSDT row can never collide.
+// row and a futures row for the same symbol can never collide.
 type MarketType string
 
 // ContractType distinguishes perpetual from dated contracts.
@@ -54,7 +136,12 @@ const (
 	MarketTypeUSDMFutures MarketType = "futures_usdm"
 	MarketTypeSpot        MarketType = "spot"
 
-	ContractTypePerpetual ContractType = ContractType(AllowedContractType)
+	// ContractTypePerpetual is the crypto perpetual contract type
+	// (underlyingType COIN), carried by the historical BTCUSDT rows.
+	ContractTypePerpetual ContractType = "PERPETUAL"
+	// ContractTypeTradFiPerpetual is the commodity-based TradFi perpetual
+	// contract type (underlyingType COMMODITY), carried by XAUUSDT.
+	ContractTypeTradFiPerpetual ContractType = "TRADIFI_PERPETUAL"
 
 	// EnvironmentProductionPublic is the public production market-data plane.
 	EnvironmentProductionPublic Environment = "production_public"
@@ -77,9 +164,10 @@ const (
 // Errors returned by identity validation. They are sentinel values so that
 // callers and tests can assert the exact rejection reason.
 var (
-	ErrSymbolOutOfScope       = errors.New("market: only BTCUSDT is in scope")
+	ErrSymbolOutOfScope       = errors.New("market: only the active asset is in scope")
+	ErrSymbolUnknown          = errors.New("market: symbol is not a known asset of this build")
 	ErrMarketTypeOutOfScope   = errors.New("market: only the USDⓈ-M futures market is in scope")
-	ErrContractTypeOutOfScope = errors.New("market: only PERPETUAL contracts are in scope")
+	ErrContractTypeOutOfScope = errors.New("market: contract type does not belong to this asset")
 	ErrDemoAsPublicHistory    = errors.New("market: demo execution data must not be stored or served as public market history")
 	ErrEnvironmentMismatch    = errors.New("market: environment and source kind are inconsistent")
 	ErrCredentialOnPublicPath = errors.New("market: public market-data requests must not carry credentials")
@@ -102,13 +190,25 @@ type SeriesIdentity struct {
 	Provenance   Provenance
 }
 
-// NewPublicSeries builds a validated public production series identity.
+// NewPublicSeries builds a validated public production series identity for the
+// ACTIVE asset. Active collection has no other asset to choose from.
 func NewPublicSeries(kind SeriesKind, timeframe string, source SourceKind, prov Provenance) (SeriesIdentity, error) {
+	return NewPublicSeriesFor(activeAsset, kind, timeframe, source, prov)
+}
+
+// NewPublicSeriesFor builds a validated public production series identity for a
+// known asset. It exists so a historical read can name its own asset
+// explicitly; it is not an active collection path.
+func NewPublicSeriesFor(asset Asset, kind SeriesKind, timeframe string, source SourceKind, prov Provenance) (SeriesIdentity, error) {
+	known, err := RequireAssetPair(asset.Symbol, asset.ContractType)
+	if err != nil {
+		return SeriesIdentity{}, err
+	}
 	id := SeriesIdentity{
 		Exchange:     ExchangeBinance,
 		MarketType:   MarketTypeUSDMFutures,
-		Symbol:       AllowedSymbol,
-		ContractType: ContractTypePerpetual,
+		Symbol:       known.Symbol,
+		ContractType: known.ContractType,
 		SeriesKind:   kind,
 		Timeframe:    timeframe,
 		Environment:  EnvironmentProductionPublic,
@@ -129,11 +229,11 @@ func (id SeriesIdentity) Validate() error {
 	if id.MarketType != MarketTypeUSDMFutures {
 		return ErrMarketTypeOutOfScope
 	}
-	if id.Symbol != AllowedSymbol {
-		return fmt.Errorf("%w: got %q", ErrSymbolOutOfScope, id.Symbol)
-	}
-	if id.ContractType != ContractTypePerpetual {
-		return ErrContractTypeOutOfScope
+	// A series identity may name the active asset or a historical read-only
+	// asset: stored BTC history must stay valid and keep its own identity. The
+	// pair is verified, never normalized, so a cross-labelled pair is refused.
+	if _, err := RequireAssetPair(id.Symbol, id.ContractType); err != nil {
+		return err
 	}
 	switch id.SeriesKind {
 	case SeriesKindTrade, SeriesKindMark:
@@ -193,23 +293,26 @@ func NewDemoExecutionSnapshot() ExecutionSnapshotIdentity {
 	return ExecutionSnapshotIdentity{
 		Exchange:     ExchangeBinance,
 		MarketType:   MarketTypeUSDMFutures,
-		Symbol:       AllowedSymbol,
-		ContractType: ContractTypePerpetual,
+		Symbol:       activeAsset.Symbol,
+		ContractType: activeAsset.ContractType,
 		Environment:  EnvironmentDemoExecution,
 		SourceKind:   SourceDemoRESTPrivate,
 	}
 }
 
-// Validate checks the Demo snapshot identity.
+// Validate checks the Demo snapshot identity. An execution snapshot is an
+// ACTIVE-plane artifact, so it must name the active asset: a historical asset
+// is never executed against.
 func (id ExecutionSnapshotIdentity) Validate() error {
-	if id.Symbol != AllowedSymbol {
-		return fmt.Errorf("%w: got %q", ErrSymbolOutOfScope, id.Symbol)
+	if err := RequireSymbolInScope(id.Symbol); err != nil {
+		return err
 	}
 	if id.MarketType != MarketTypeUSDMFutures {
 		return ErrMarketTypeOutOfScope
 	}
-	if id.ContractType != ContractTypePerpetual {
-		return ErrContractTypeOutOfScope
+	if id.ContractType != activeAsset.ContractType {
+		return fmt.Errorf("%w: %s is %q, got %q", ErrContractTypeOutOfScope,
+			activeAsset.Symbol, string(activeAsset.ContractType), string(id.ContractType))
 	}
 	if id.Environment != EnvironmentDemoExecution || id.SourceKind != SourceDemoRESTPrivate {
 		return ErrEnvironmentMismatch
@@ -221,13 +324,14 @@ func (id ExecutionSnapshotIdentity) Validate() error {
 // history. The method exists so that storage call sites can assert it.
 func (ExecutionSnapshotIdentity) IsPriceHistory() bool { return false }
 
-// RequireSymbolInScope rejects any symbol other than BTCUSDT, including the
-// explicitly excluded SOLUSDT.
+// RequireSymbolInScope rejects any symbol other than the single ACTIVE symbol.
+// A historical read-only symbol is rejected here too: historical rows are read
+// through an explicit identity, never collected or traded as the active asset.
 // The comparison is exact: a padded or differently cased value is rejected
 // rather than normalized, so a stored identity is always the venue's own form.
 func RequireSymbolInScope(symbol string) error {
-	if symbol != AllowedSymbol {
-		return fmt.Errorf("%w: got %q", ErrSymbolOutOfScope, symbol)
+	if symbol != activeAsset.Symbol {
+		return fmt.Errorf("%w (%s): got %q", ErrSymbolOutOfScope, activeAsset.Symbol, symbol)
 	}
 	return nil
 }

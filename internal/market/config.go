@@ -113,8 +113,8 @@ func (c *FuturesConfig) Validate() error {
 	if err := RequireSymbolInScope(c.Identity.Symbol); err != nil {
 		return fmt.Errorf("%w: %v", ErrConfigInvalid, err)
 	}
-	if c.Identity.ContractType != AllowedContractType {
-		return fmt.Errorf("%w: contract_type must be %q", ErrConfigInvalid, AllowedContractType)
+	if c.Identity.ContractType != string(ActiveContractType()) {
+		return fmt.Errorf("%w: contract_type must be %q", ErrConfigInvalid, string(ActiveContractType()))
 	}
 	if c.Identity.Environment != string(EnvironmentProductionPublic) {
 		return fmt.Errorf("%w: environment must be %q; Demo execution data is never market history",

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"qtrs/internal/market"
 )
 
 // Offline end-to-end simulation.
@@ -48,7 +50,7 @@ type SimulationReport struct {
 // data is still bound to a symbol: an unlabelled bar is refused by validation
 // exactly like a real one, so the simulation cannot take a shortcut a live feed
 // does not have.
-const SyntheticSymbol = "BTCUSDT"
+var SyntheticSymbol = market.ActiveSymbol()
 
 // SyntheticBars builds a deterministic closed-bar warmup ending at
 // lastCloseUTC, which is first ALIGNED DOWN to the timeframe grid. drift is the
@@ -146,10 +148,11 @@ func SimulateSession(ctx context.Context, cfg *Config, side EntryAction, now tim
 	nowUTC := now.UTC().Truncate(tf)
 
 	// 1. Synthetic, deterministic market data whose trend matches the scenario.
-	const base = 100000.0
-	drift := 25.0
+	// The active asset's own price scale: see synBasePx.
+	const base = synBasePx
+	drift := synDriftPerBar
 	if side == ActionShort {
-		drift = -25.0
+		drift = -synDriftPerBar
 	}
 	warmup := *sim.Feed.WarmupBars
 	if warmup < MinWarmupBars {
@@ -195,7 +198,7 @@ func SimulateSession(ctx context.Context, cfg *Config, side EntryAction, now tim
 	// snapshot the decision was made from.
 	eng.SetSnapshot(snap)
 
-	owner := Command{UserID: sim.Discord.OwnerUserID, ChannelID: sim.Discord.ChannelID, AtUTC: nowUTC}
+	owner := Command{UserID: sim.Discord.controlCaller(), ChannelID: sim.Discord.ChannelID, AtUTC: nowUTC}
 
 	// 3. /start reconciles positions AND orders before any entry.
 	start := owner
@@ -256,19 +259,24 @@ func SimulateSession(ctx context.Context, cfg *Config, side EntryAction, now tim
 	}
 	last := snap.LastClose
 	// The simulated filters are the ones actually observed on the Demo plane for
-	// BTCUSDT, written as exact decimal strings exactly as the venue publishes
-	// them. They are a fixture, not a live read.
+	// the ACTIVE asset (XAUUSDT TRADIFI_PERPETUAL, observed 2026-12-13T05:18Z),
+	// written as exact decimal strings exactly as the venue publishes them.
+	// They are a fixture, not a live read.
 	quote := Quote{
 		Symbol: sim.Account.Symbol, Source: "offline-simulation",
-		DemoBid: last - 1, DemoAsk: last + 1, PublicMark: last, DecisionPrice: last, AsOfUTC: nowUTC,
+		DemoBid: last - synHalfSpread, DemoAsk: last + synHalfSpread, PublicMark: last,
+		DecisionPrice: last, AsOfUTC: nowUTC,
 		Filters: FilterSet{
-			Symbol: sim.Account.Symbol, AsOfUTC: nowUTC,
-			TickSize: MustParseDec("0.10"), StepSize: MustParseDec("0.0001"),
-			MinQty: MustParseDec("0.0001"), MaxQty: MustParseDec("1000"),
-			MinNotional: MustParseDec("50"), MarketMaxQty: MustParseDec("120"),
+			Symbol: sim.Account.Symbol, ContractType: "TRADIFI_PERPETUAL", AsOfUTC: nowUTC,
+			TickSize: MustParseDec("0.01"), StepSize: MustParseDec("0.001"),
+			MinQty: MustParseDec("0.001"), MaxQty: MustParseDec("600"),
+			MinNotional: MustParseDec("5"), MarketMaxQty: MustParseDec("60"),
 		},
 	}
-	plan, err := PlanSubmission(sim, dec.Action, quote, nowUTC)
+	// The capital inputs are an OFFLINE FIXTURE, labelled as such: the
+	// simulator proves the admission arithmetic runs end to end, not that any
+	// real account could carry the position.
+	plan, err := PlanSubmission(sim, dec.Action, quote, FixtureCapital(sim, nowUTC), nowUTC)
 	if err != nil {
 		return fail(err)
 	}

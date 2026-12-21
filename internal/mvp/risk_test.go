@@ -14,7 +14,7 @@ func readyState(t *testing.T) (*Config, Snapshot, Exposure, Accounting, Prerequi
 	yes := true
 	cfg.TradingEnabled = &yes
 	bars, tf := warmupBars(t, cfg, *cfg.Feed.WarmupBars)
-	snap, err := BuildSnapshot(cfg, "BTCUSDT", tf, bars, fixedNow, false, false)
+	snap, err := BuildSnapshot(cfg, "XAUUSDT", tf, bars, fixedNow, false, false)
 	if err != nil {
 		t.Fatalf("BuildSnapshot: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestEveryBlockerStopsNewEntriesAndNeverStopsManagement(t *testing.T) {
 		}, "does not report the symbol as tradable"},
 		{"leverage does not match", func(_ *Config, _ *Snapshot, _ *Exposure, _ *Accounting,
 			p *Prerequisites, _ *Health) {
-			p.LeverageVerified = 7
+			p.LeverageVerified = 21
 		}, "not a setting this process may change"},
 		{"margin type does not match", func(_ *Config, _ *Snapshot, _ *Exposure, _ *Accounting,
 			p *Prerequisites, _ *Health) {
@@ -293,22 +293,34 @@ func TestQuoteMeasuresSpreadBasisAndSlippage(t *testing.T) {
 	}
 }
 
+// goldPx is the reference price of the active asset in the offline fixtures.
+// It is the observed XAUUSDT mark of 2026-12-13, used as a FIXTURE number only:
+// no price is a forecast and none is approved.
+const goldPx = 3734.86
+
+// baseQuote is the active-asset quote fixture. Its filters are the venue's
+// OBSERVED XAUUSDT/TRADIFI_PERPETUAL filters (tick 0.01, step 0.001, minQty
+// 0.001, maxQty 600, market maxQty 60, MIN_NOTIONAL 5), not the BTC-shaped
+// numbers the r2 fixtures carried: a size that is legal at a 0.0001 step can
+// be illegal at a 0.001 step, so sizing proven against the wrong grid proves
+// nothing about the asset actually being traded.
 func baseQuote(px float64) Quote {
+	spread := px * 0.0001
 	return Quote{
-		Symbol: "BTCUSDT", Source: "test-fixture",
-		DemoBid: px - 1, DemoAsk: px + 1, PublicMark: px, DecisionPrice: px, AsOfUTC: fixedNow,
+		Symbol: "XAUUSDT", Source: "test-fixture",
+		DemoBid: px - spread, DemoAsk: px + spread, PublicMark: px, DecisionPrice: px, AsOfUTC: fixedNow,
 		Filters: FilterSet{
-			Symbol: "BTCUSDT", AsOfUTC: fixedNow,
-			TickSize: MustParseDec("0.10"), StepSize: MustParseDec("0.0001"),
-			MinQty: MustParseDec("0.0001"), MaxQty: MustParseDec("1000"),
-			MinNotional: MustParseDec("50"), MarketMaxQty: MustParseDec("120"),
+			Symbol: "XAUUSDT", ContractType: "TRADIFI_PERPETUAL", AsOfUTC: fixedNow,
+			TickSize: MustParseDec("0.01"), StepSize: MustParseDec("0.001"),
+			MinQty: MustParseDec("0.001"), MaxQty: MustParseDec("600"),
+			MinNotional: MustParseDec("5"), MarketMaxQty: MustParseDec("60"),
 		},
 	}
 }
 
 func TestPlanSubmissionSizesFromRiskAndRespectsExchangeFilters(t *testing.T) {
 	cfg, _, _, _, _, _ := readyState(t)
-	plan, err := PlanSubmission(cfg, ActionLong, baseQuote(100000), fixedNow)
+	plan, err := PlanSubmission(cfg, ActionLong, baseQuote(goldPx), FixtureCapital(cfg, fixedNow), fixedNow)
 	if err != nil {
 		t.Fatalf("PlanSubmission: %v", err)
 	}
@@ -324,12 +336,12 @@ func TestPlanSubmissionSizesFromRiskAndRespectsExchangeFilters(t *testing.T) {
 		t.Fatalf("protective prices are on the wrong side: %+v", plan)
 	}
 	for _, px := range []float64{plan.StopPrice, plan.TakeProfit} {
-		if r := px / 0.10; r != float64(int64(r+0.5)) {
-			t.Fatalf("%v is not on the 0.10 tick grid", px)
+		if d, err := DecFromFloat(px, "price"); err != nil || !d.IsMultipleOf(MustParseDec("0.01")) {
+			t.Fatalf("%v is not on the 0.01 tick grid", px)
 		}
 	}
 
-	short, err := PlanSubmission(cfg, ActionShort, baseQuote(100000), fixedNow)
+	short, err := PlanSubmission(cfg, ActionShort, baseQuote(goldPx), FixtureCapital(cfg, fixedNow), fixedNow)
 	if err != nil {
 		t.Fatalf("PlanSubmission short: %v", err)
 	}
@@ -345,48 +357,48 @@ func TestPlanSubmissionRefusesEverySubmissionTimeBound(t *testing.T) {
 		want string
 	}{
 		{"a wide spread", func() Quote {
-			q := baseQuote(100000)
+			q := baseQuote(goldPx)
 			q.DemoBid, q.DemoAsk = 99000, 101000
 			return q
 		}, "spread"},
 		{"the price moved since the decision", func() Quote {
-			q := baseQuote(100000)
+			q := baseQuote(goldPx)
 			q.DecisionPrice = 90000
 			return q
 		}, "moved"},
 		{"a large public-versus-Demo basis", func() Quote {
-			q := baseQuote(100000)
+			q := baseQuote(goldPx)
 			q.PublicMark = 150000
 			return q
 		}, "basis"},
 		{"a stale quote", func() Quote {
-			q := baseQuote(100000)
+			q := baseQuote(goldPx)
 			q.AsOfUTC = fixedNow.Add(-24 * time.Hour)
 			return q
 		}, "beyond max_data_age"},
 		{"no quote at all", func() Quote { return Quote{AsOfUTC: fixedNow} }, "carries no symbol"},
 		{"a quote for another market", func() Quote {
-			q := baseQuote(100000)
+			q := baseQuote(goldPx)
 			q.Symbol = "ETHUSDT"
 			return q
 		}, "not the configured"},
 		{"filters with no read time", func() Quote {
-			q := baseQuote(100000)
+			q := baseQuote(goldPx)
 			q.Filters.AsOfUTC = time.Time{}
 			return q
 		}, "carries no read time"},
 		{"a missing mandatory filter", func() Quote {
-			q := baseQuote(100000)
+			q := baseQuote(goldPx)
 			q.Filters.StepSize = DecZero
 			return q
 		}, "mandatory filter step_size is missing"},
 		{"a price so high the risk budget cannot reach the minimum quantity", func() Quote {
-			q := baseQuote(100000)
+			q := baseQuote(goldPx)
 			q.Filters.MinQty = MustParseDec("1")
 			return q
 		}, "below the exchange minimum quantity"},
 		{"a minimum notional above the notional cap", func() Quote {
-			q := baseQuote(100000)
+			q := baseQuote(goldPx)
 			q.Filters.MinNotional = MustParseDec("1000")
 			return q
 		}, "below the exchange minimum"},
@@ -394,7 +406,7 @@ func TestPlanSubmissionRefusesEverySubmissionTimeBound(t *testing.T) {
 	cfg, _, _, _, _, _ := readyState(t)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := PlanSubmission(cfg, ActionLong, c.q(), fixedNow)
+			_, err := PlanSubmission(cfg, ActionLong, c.q(), FixtureCapital(cfg, fixedNow), fixedNow)
 			if err == nil {
 				t.Fatal("this submission must be refused rather than sent")
 			}
@@ -408,7 +420,7 @@ func TestPlanSubmissionRefusesEverySubmissionTimeBound(t *testing.T) {
 func TestPlanSubmissionRefusesAnUnsubmittableAction(t *testing.T) {
 	cfg, _, _, _, _, _ := readyState(t)
 	for _, a := range []EntryAction{ActionNoTrade, EntryAction("HOLD"), EntryAction("")} {
-		if _, err := PlanSubmission(cfg, a, baseQuote(100000), fixedNow); err == nil {
+		if _, err := PlanSubmission(cfg, a, baseQuote(goldPx), FixtureCapital(cfg, fixedNow), fixedNow); err == nil {
 			t.Fatalf("%s is not a submittable action", a)
 		}
 	}
@@ -417,12 +429,12 @@ func TestPlanSubmissionRefusesAnUnsubmittableAction(t *testing.T) {
 func TestTheExchangeFiltersAreRereadAtSubmissionNotCached(t *testing.T) {
 	cfg, _, _, _, _, _ := readyState(t)
 	// The same policy, two different exchange states: the second refuses.
-	if _, err := PlanSubmission(cfg, ActionLong, baseQuote(100000), fixedNow); err != nil {
+	if _, err := PlanSubmission(cfg, ActionLong, baseQuote(goldPx), FixtureCapital(cfg, fixedNow), fixedNow); err != nil {
 		t.Fatalf("the first submission is fine: %v", err)
 	}
-	tightened := baseQuote(100000)
+	tightened := baseQuote(goldPx)
 	tightened.Filters.MinNotional = MustParseDec("500")
-	if _, err := PlanSubmission(cfg, ActionLong, tightened, fixedNow); err == nil {
+	if _, err := PlanSubmission(cfg, ActionLong, tightened, FixtureCapital(cfg, fixedNow), fixedNow); err == nil {
 		t.Fatal("a tightened exchange minimum must be respected at submission time")
 	}
 }

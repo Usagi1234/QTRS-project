@@ -1,5 +1,7 @@
 // Command qtrs-market is the Phase 4 public market-data tool for Binance
-// USDⓈ-M BTCUSDT PERPETUAL.
+// USDⓈ-M XAUUSDT TRADIFI_PERPETUAL, the single ACTIVE asset. BTCUSDT
+// PERPETUAL rows stay readable as HISTORICAL data in their own units and are
+// never fetched again, and there is no active fallback to them.
 //
 // It is deliberately a SEPARATE binary from cmd/qtrs: it imports neither the
 // delivery nor the schedule packages, so it carries none of their Unix-only
@@ -33,7 +35,8 @@ import (
 	"qtrs/internal/storage"
 )
 
-const usage = `qtrs-market — Phase 4 public market data (Binance USDⓈ-M BTCUSDT PERPETUAL)
+const usage = `qtrs-market — Phase 4 public market data (active: Binance USDⓈ-M XAUUSDT TRADIFI_PERPETUAL;
+BTCUSDT PERPETUAL is historical read-only, never refetched, never a fallback)
 
 Verbs:
   probe-public      verify public endpoint availability and history limits (bounded, no credentials)
@@ -94,7 +97,8 @@ func main() {
 	case "migration-plan":
 		err = runMigrationPlan(os.Args[2:])
 	case "version":
-		fmt.Println("qtrs-market phase4-market-data (BTCUSDT USDⓈ-M PERPETUAL only; trading not implemented)")
+		fmt.Println("qtrs-market phase4-market-data (active XAUUSDT USDⓈ-M TRADIFI_PERPETUAL only; " +
+			"BTCUSDT PERPETUAL historical read-only; trading not implemented)")
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:

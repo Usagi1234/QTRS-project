@@ -80,7 +80,7 @@ func venueStub(t *testing.T, bars int, oiEvery time.Duration, fundingEvents int)
 			if !at.Before(to) {
 				break
 			}
-			out = append(out, ev{"BTCUSDT", at.UnixMilli(), "0.00010000", "60000.50"})
+			out = append(out, ev{"XAUUSDT", at.UnixMilli(), "0.00010000", "60000.50"})
 		}
 		writeJSON(w, out)
 	})
@@ -96,7 +96,7 @@ func venueStub(t *testing.T, bars int, oiEvery time.Duration, fundingEvents int)
 		i := 0
 		for at := from; at.Before(to); at = at.Add(oiEvery) {
 			if at.UnixMilli() >= startMs && at.UnixMilli() <= endMs {
-				out = append(out, obs{"BTCUSDT", fmt.Sprintf("1000.%03d", i),
+				out = append(out, obs{"XAUUSDT", fmt.Sprintf("1000.%03d", i),
 					fmt.Sprintf("60000%03d.0", i), at.UnixMilli()})
 			}
 			i++
@@ -180,8 +180,8 @@ func writeSimpleConfig(t *testing.T, dsn string, extra string) string {
 identity:
   exchange: binance
   market_type: futures_usdm
-  symbol: BTCUSDT
-  contract_type: PERPETUAL
+  symbol: XAUUSDT
+  contract_type: TRADIFI_PERPETUAL
   environment: production_public
 streams:
   trade_1m: true

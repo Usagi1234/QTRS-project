@@ -24,8 +24,8 @@ func simpleTestConfig() *SimpleBackfillConfig {
 	c := &SimpleBackfillConfig{ConfigVersion: "test"}
 	c.Identity.Exchange = string(ExchangeBinance)
 	c.Identity.MarketType = string(MarketTypeUSDMFutures)
-	c.Identity.Symbol = AllowedSymbol
-	c.Identity.ContractType = AllowedContractType
+	c.Identity.Symbol = ActiveSymbol()
+	c.Identity.ContractType = string(ActiveContractType())
 	c.Identity.Environment = string(EnvironmentProductionPublic)
 	c.Streams.Trade1m, c.Streams.Mark1m, c.Streams.Funding, c.Streams.OpenInterest = true, true, true, true
 	c.Aggregation.Timeframes = []string{"5m", "15m", "1h", "4h"}

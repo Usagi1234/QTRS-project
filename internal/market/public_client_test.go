@@ -200,12 +200,17 @@ func TestResponseSizeCapEnforced(t *testing.T) {
 	}
 }
 
-func TestExchangeInfoRequiresBTCPerpetualAndKeepsFilters(t *testing.T) {
+// The exchangeInfo read must pick the ACTIVE asset's own contract and nothing
+// else: a foreign symbol, a dated contract of the same symbol, and even the
+// HISTORICAL asset's perpetual are all present in this payload and none of
+// them may be selected.
+func TestExchangeInfoRequiresTheActiveContractAndKeepsFilters(t *testing.T) {
 	body := `{"rateLimits":[{"rateLimitType":"REQUEST_WEIGHT","interval":"MINUTE","intervalNum":1,"limit":2400}],
 "symbols":[
  {"symbol":"SOLUSDT","contractType":"PERPETUAL","status":"TRADING","filters":[]},
- {"symbol":"BTCUSDT","contractType":"CURRENT_QUARTER","status":"TRADING","filters":[]},
- {"symbol":"BTCUSDT","contractType":"PERPETUAL","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT",
+ {"symbol":"BTCUSDT","contractType":"PERPETUAL","status":"TRADING","filters":[]},
+ {"symbol":"XAUUSDT","contractType":"CURRENT_QUARTER","status":"TRADING","filters":[]},
+ {"symbol":"XAUUSDT","contractType":"TRADIFI_PERPETUAL","status":"TRADING","baseAsset":"XAU","quoteAsset":"USDT",
   "marginAsset":"USDT","onboardDate":1569398400000,"pricePrecision":2,"quantityPrecision":3,
   "filters":[{"filterType":"PRICE_FILTER","tickSize":"0.10"},
              {"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"1000"},
@@ -218,7 +223,7 @@ func TestExchangeInfoRequiresBTCPerpetualAndKeepsFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Symbol != "BTCUSDT" || info.ContractType != "PERPETUAL" {
+	if info.Symbol != "XAUUSDT" || info.ContractType != "TRADIFI_PERPETUAL" {
 		t.Fatalf("picked the wrong contract: %s %s", info.Symbol, info.ContractType)
 	}
 	if info.Filters.TickSize != "0.10" || info.Filters.LotStepSize != "0.001" ||
@@ -236,12 +241,14 @@ func TestExchangeInfoRequiresBTCPerpetualAndKeepsFilters(t *testing.T) {
 		t.Fatalf("public rate limits not captured: %+v", info.RateLimits)
 	}
 
-	missing := `{"rateLimits":[],"symbols":[{"symbol":"SOLUSDT","contractType":"PERPETUAL","filters":[]}]}`
+	// A payload carrying only the HISTORICAL asset is still an ABSENT active
+	// contract: there is no fallback to BTCUSDT.
+	missing := `{"rateLimits":[],"symbols":[{"symbol":"BTCUSDT","contractType":"PERPETUAL","filters":[]}]}`
 	c2, _ := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, missing)
 	}))
 	if _, err := c2.ExchangeInfo(context.Background()); !errors.Is(err, ErrVenuePayload) {
-		t.Fatalf("absent BTCUSDT perpetual must be an error, got %v", err)
+		t.Fatalf("an absent active contract must be an error, got %v", err)
 	}
 }
 
@@ -250,11 +257,11 @@ func TestFundingAndOpenInterestStayInScopeWithUnits(t *testing.T) {
 	c, _ := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "fundingRate"):
-			fmt.Fprintf(w, `[{"symbol":"BTCUSDT","fundingTime":%d,"fundingRate":"0.00010000","markPrice":"61000.50"},
-{"symbol":"BTCUSDT","fundingTime":%d,"fundingRate":"-0.00005000","markPrice":"61200.50"}]`,
+			fmt.Fprintf(w, `[{"symbol":"XAUUSDT","fundingTime":%d,"fundingRate":"0.00010000","markPrice":"61000.50"},
+{"symbol":"XAUUSDT","fundingTime":%d,"fundingRate":"-0.00005000","markPrice":"61200.50"}]`,
 				ft.UnixMilli(), ft.Add(4*time.Hour).UnixMilli())
 		default:
-			fmt.Fprintf(w, `[{"symbol":"BTCUSDT","sumOpenInterest":"81234.567","sumOpenInterestValue":"5000000000.25","timestamp":%d}]`,
+			fmt.Fprintf(w, `[{"symbol":"XAUUSDT","sumOpenInterest":"81234.567","sumOpenInterestValue":"5000000000.25","timestamp":%d}]`,
 				ft.UnixMilli())
 		}
 	}))
@@ -317,5 +324,31 @@ func TestOnlyAllowlistedPathsAreReachable(t *testing.T) {
 		if strings.Contains(got, "demo-") {
 			t.Fatalf("endpoint %s resolved to a Demo host", p)
 		}
+	}
+}
+
+func TestXAURequestAndResponseIdentity(t *testing.T) {
+	c, _ := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("symbol") != "XAUUSDT" {
+			t.Errorf("wrong request %s", r.URL.Path)
+		}
+		if r.URL.Path == PathKlines || r.URL.Path == PathMarkPriceKlines {
+			fmt.Fprint(w, "[]")
+			return
+		}
+		fmt.Fprint(w, `[{"symbol":"BTCUSDT","fundingRate":"0.0001","fundingTime":1700000000000,"timestamp":1700000000000,"sumOpenInterest":"10","sumOpenInterestValue":"1000"}]`)
+	}))
+	ctx := context.Background()
+	if _, e := c.TradeKlines(ctx, TF1m, 0, 0, 1); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := c.MarkPriceKlines(ctx, TF1m, 0, 0, 1); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := c.FundingRates(ctx, 0, 0, 1); e == nil {
+		t.Fatal("foreign funding")
+	}
+	if _, e := c.OpenInterestHist(ctx, "5m", 0, 0, 1); e == nil {
+		t.Fatal("foreign OI")
 	}
 }

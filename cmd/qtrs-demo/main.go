@@ -3,9 +3,10 @@
 //
 // Safe defaults, by construction:
 //
-//   - No subcommand performs a real Demo order, test order, cancellation,
-//     protection placement or any account settings change. That code does not
-//     exist in this binary.
+//   - Only `serve`, with every policy switch on, the operator approval
+//     variable set, Owner bindings and -activate-demo, can reach the Demo
+//     order plane. Nothing else performs a real Demo order, cancellation or
+//     protection placement, and no subcommand changes account settings.
 //   - `diagnose` issues READ-ONLY GET requests to the compiled-in Demo host.
 //   - Credentials are read from the environment into memory only. They are
 //     never accepted as a flag, never printed and never written to a file.
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"qtrs/internal/demo"
+	"qtrs/internal/market"
 )
 
 const usage = `qtrs-demo — Accelerated Demo MVP control (QTRS-DEMO-MVP-001)
@@ -42,12 +44,22 @@ COMMANDS
   run         Drive the COMPOSED single-process runtime. A live run is refused;
               -loopback <scenario> composes it against in-process fixtures
   scenarios   Drive EVERY adversarial loopback scenario in one invocation
+  serve       The single-process Demo service: signed interaction listener plus the
+              runtime loop. DISABLED BY DEFAULT: needs every policy switch, the
+              operator approval variable, -bindings and -activate-demo.
+              -loopback-deps <scenario> serves the same lifecycle with in-process
+              dependencies (no Demo, provider, Discord or database call)
+  ext         Steps of the ATTENDED external rehearsal (QTRS-DEMO-EXT-PLAN-001).
+              DISABLED BY DEFAULT: every step that can reach a network needs
+              -activate-ext, the approval identity in the environment and a policy
+              whose config_version is the rehearsal version, which production
+              'serve' refuses. 'ext -h' lists the steps
   version     Print the build identity
 
 SAFETY
-  This binary cannot place, amend or cancel an order, and cannot change leverage,
-  margin or position mode: those operations are not approved for this task and are
-  not implemented. Demo credentials are read from BINANCE_DEMO_API_KEY and
+  Every command except an explicitly activated 'serve' cannot place, amend or cancel
+  a Demo order. No command changes leverage, margin or position mode.
+  Demo credentials are read from BINANCE_DEMO_API_KEY and
   BINANCE_DEMO_SECRET_KEY in the environment only.
 `
 
@@ -71,6 +83,10 @@ func main() {
 		err = runRun(ctx, os.Args[2:])
 	case "scenarios":
 		err = runScenarios(ctx, os.Args[2:])
+	case "serve":
+		err = runServe(ctx, os.Args[2:])
+	case "ext":
+		err = runExt(ctx, os.Args[2:])
 	case "version":
 		fmt.Println("qtrs-demo (QTRS-DEMO-MVP-001; development build; live trading disabled)")
 	case "-h", "--help", "help":
@@ -87,7 +103,7 @@ func main() {
 
 func runDiagnose(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("diagnose", flag.ContinueOnError)
-	symbol := fs.String("symbol", "BTCUSDT", "symbol to inspect (BTCUSDT only)")
+	symbol := fs.String("symbol", market.ActiveSymbol(), "symbol to inspect (the active asset only)")
 	out := fs.String("out", "", "write the sanitized JSON report here (0600, refuses to overwrite)")
 	timeout := fs.Duration("timeout", 60*time.Second, "whole-diagnosis bound")
 	fs.SetOutput(io.Discard)
@@ -97,8 +113,8 @@ func runDiagnose(ctx context.Context, args []string) error {
 	if fs.NArg() > 0 {
 		return errors.New("unexpected positional argument: the whole invocation must be flags only")
 	}
-	if *symbol != "BTCUSDT" {
-		return errors.New("only BTCUSDT is in scope for this task")
+	if *symbol != market.ActiveSymbol() {
+		return errors.New("only the active asset " + market.ActiveSymbol() + " is in scope for this task")
 	}
 
 	creds, err := demo.LoadCredentialsFromEnv()
