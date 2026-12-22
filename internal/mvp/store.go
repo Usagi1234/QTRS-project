@@ -42,7 +42,7 @@ type IntentRepository interface {
 type OrderRepository interface {
 	RecordSubmission(ctx context.Context, intentID, clientOrderID string, atUTC time.Time) error
 	RecordAcknowledgement(ctx context.Context, clientOrderID string, ack OrderAck, atUTC time.Time) error
-	RecordUnknownAcknowledgement(ctx context.Context, clientOrderID string, atUTC time.Time) error
+	RecordUnknownAcknowledgement(ctx context.Context, clientOrderID, reason string, atUTC time.Time) error
 }
 
 // ReconciliationRepository records what the exchange actually held.
@@ -77,15 +77,16 @@ type Store interface {
 type MemoryStore struct {
 	mu sync.Mutex
 
-	Sessions        map[string]time.Time
-	Intents         map[string]Intent
-	Submissions     []string
-	Acks            []OrderAck
-	UnknownAcks     []string
-	Reconciliations []Reconciliation
-	EntryDecisions  []EntryDecision
-	ManageDecisions []ManageProposal
-	Audits          []AuditRecord
+	Sessions          map[string]time.Time
+	Intents           map[string]Intent
+	Submissions       []string
+	Acks              []OrderAck
+	UnknownAcks       []string
+	UnknownAckReasons []string
+	Reconciliations   []Reconciliation
+	EntryDecisions    []EntryDecision
+	ManageDecisions   []ManageProposal
+	Audits            []AuditRecord
 
 	// FailIntentCommit, when set, is returned by CommitIntent. A test uses it
 	// to inject a proven rejection or an ambiguous commit.
@@ -98,6 +99,13 @@ type MemoryStore struct {
 	FailIntentExists error
 	// FailAudit, when set, is returned by RecordAudit.
 	FailAudit error
+	// FailResolveNotFoundFlat, when set, is returned by
+	// RecordResolvedNotFoundFlat, so a test can prove a write failure blocks
+	// the release instead of losing it silently (R7UE-01).
+	FailResolveNotFoundFlat error
+	// ResolvedNotFoundFlat records every identity settled this way, for a
+	// test to assert on.
+	ResolvedNotFoundFlat []string
 }
 
 // NewMemoryStore builds an empty in-memory store.
@@ -166,11 +174,36 @@ func (m *MemoryStore) RecordAcknowledgement(_ context.Context, _ string, ack Ord
 	return nil
 }
 
-// RecordUnknownAcknowledgement records that an acknowledgement was lost.
-func (m *MemoryStore) RecordUnknownAcknowledgement(_ context.Context, clientOrderID string, _ time.Time) error {
+// RecordUnknownAcknowledgement records that an acknowledgement was lost,
+// together with the already-classified reason, mirroring PGStore so the two
+// implementations stay consistent.
+func (m *MemoryStore) RecordUnknownAcknowledgement(_ context.Context, clientOrderID, reason string, _ time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.UnknownAcks = append(m.UnknownAcks, clientOrderID)
+	m.UnknownAckReasons = append(m.UnknownAckReasons, reason)
+	return nil
+}
+
+// RecordResolvedNotFoundFlat records that an UNKNOWN-acknowledged entry was
+// settled because the venue's lookup reported it absent while the account
+// was flat (R7UE-01).
+func (m *MemoryStore) RecordResolvedNotFoundFlat(_ context.Context, intentID, clientOrderID string,
+	_ float64, _ int, _ time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.FailResolveNotFoundFlat != nil {
+		return m.FailResolveNotFoundFlat
+	}
+	// R7UE-01A: mirror PGStore's committed-pair check so the two
+	// implementations stay behaviorally consistent. A real but mismatched
+	// intentID/clientOrderID pair must fail closed, never record anything.
+	committed, ok := m.Intents[intentID]
+	if !ok || committed.ClientOrderID != clientOrderID {
+		return fmt.Errorf("%w: no committed intent carries the identity %s/%s", ErrUnknownAck,
+			intentID, clientOrderID)
+	}
+	m.ResolvedNotFoundFlat = append(m.ResolvedNotFoundFlat, intentID+"/"+clientOrderID)
 	return nil
 }
 

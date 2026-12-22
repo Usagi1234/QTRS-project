@@ -474,6 +474,14 @@ func TestAnUnstatedPositionOrMarginModeIsUnverifiedNotOff(t *testing.T) {
 		fixedNow); g.NewEntryAllowed {
 		t.Fatal("an unstated margin mode was accepted")
 	}
+
+	verifiedOnMargin := base
+	verifiedOnMargin.MarginModeReported = true
+	verifiedOnMargin.MarginModeVerified = true
+	if g := EvaluateGate(cfg, snap, exp, acc, verifiedOnMargin, health,
+		fixedNow); g.NewEntryAllowed {
+		t.Fatal("a venue-confirmed multi-assets margin mode was accepted")
+	}
 }
 
 func blockerMentions(g Gate, want string) bool {

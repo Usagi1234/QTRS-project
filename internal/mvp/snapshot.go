@@ -36,6 +36,17 @@ type Snapshot struct {
 	// to the same inputs (DMVP-08).
 	SnapshotID string `json:"snapshot_id"`
 
+	// BarWindowID is an opaque identity for the closed-bar window alone --
+	// Symbol, Timeframe, LastClosedCloseUTC and the bar series -- excluding
+	// Funding, OpenInterest and Mark. Those three carry live values that can
+	// change on nearly every tick even when no new bar has closed, which
+	// makes SnapshotID the wrong key for "is an outstanding async question
+	// still about the same decision window," as opposed to "is this the
+	// exact state a model answer must be validated against" (DEMO2-ASYNC-
+	// PENDING-001). BarWindowID exists only for that first question; it
+	// never substitutes for SnapshotID in answer validation.
+	BarWindowID string `json:"bar_window_id"`
+
 	Symbol    string    `json:"symbol"`
 	Timeframe string    `json:"timeframe"`
 	AsOfUTC   time.Time `json:"as_of_utc"`
@@ -179,6 +190,7 @@ func BuildSnapshotWithObservations(cfg *Config, symbol string, tf time.Duration,
 		}
 		s.Readiness = Readiness{ReadyForNewEntry: false, Blockers: blockers}
 		s.SnapshotID = snapshotIdentity(s, clean)
+		s.BarWindowID = barWindowIdentity(s, clean)
 		return s, nil
 	}
 
@@ -227,6 +239,7 @@ func BuildSnapshotWithObservations(cfg *Config, symbol string, tf time.Duration,
 
 	s.Readiness = assessReadiness(cfg, s, tf, indicatorFault)
 	s.SnapshotID = snapshotIdentity(s, clean)
+	s.BarWindowID = barWindowIdentity(s, clean)
 	return s, nil
 }
 
@@ -248,6 +261,26 @@ func snapshotIdentity(s Snapshot, bars []Bar) string {
 		s.Funding.Present, s.Funding.Value, s.OpenInterest.Present, s.OpenInterest.Value,
 		s.Mark.Present, s.Mark.Value)
 	return "snap-" + hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// barWindowIdentity derives a deterministic opaque identity for the
+// closed-bar window alone, excluding Funding, OpenInterest and Mark.
+// Those three are live observations that can change on nearly every tick
+// even when no new bar has closed, so including them (as snapshotIdentity
+// correctly does, for its own purpose of binding a model's answer to the
+// exact state it was shown) makes the wrong key for deciding whether an
+// outstanding async question is still about the same decision window
+// (DEMO2-ASYNC-PENDING-001): it would treat live-observation drift alone as
+// a brand new question every poll.
+func barWindowIdentity(s Snapshot, bars []Bar) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "qtrs-demo-mvp-barwindow|%s|%s|%s|%d|",
+		s.Symbol, s.Timeframe, s.LastClosedCloseUTC.UTC().Format(time.RFC3339Nano), len(bars))
+	for _, b := range bars {
+		fmt.Fprintf(h, "%d:%.8f:%.8f:%.8f:%.8f:%.8f|", b.OpenTimeUTC.UTC().UnixMilli(),
+			b.Open, b.High, b.Low, b.Close, b.Volume)
+	}
+	return "barw-" + hex.EncodeToString(h.Sum(nil))[:24]
 }
 
 // canonicalBars sorts by open time and keeps ONE bar per open time, so a

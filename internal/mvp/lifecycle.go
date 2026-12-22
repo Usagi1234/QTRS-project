@@ -21,6 +21,9 @@ var errSpendBlocked = fmt.Errorf("%w: unbounded or exhausted provider budget", E
 func (r *AIRunner) invoke(ctx context.Context, a *Accounting, ad Adapter, b Brief, i int, manage bool) (RawResponse, error) {
 	q := b.Context
 	kind, model := "fixture", ad.Name()
+	if _, rule := ad.(RuleAdapter); rule {
+		kind = "rule"
+	}
 	hp, paid := ad.(*HTTPProvider)
 	if paid {
 		if q.Validate() != nil || q.SessionID != a.SessionID || !r.now().Before(q.RequestedUTC.Add(q.TTL)) {
@@ -153,6 +156,24 @@ func (r *Runtime) restore(ctx context.Context) error {
 		return err
 	}
 	e.accounting.ProtectiveOrdersToday = e.accounting.OrdersToday - e.accounting.EntryOrdersToday
+	// OrdersSession/EntryOrdersSession/ProtectiveOrdersSess are reset to zero
+	// by the session-start path and otherwise only ever incremented in
+	// memory (risk.go), so without this they silently read back as zero
+	// after a restart even though the SAME session already has submissions
+	// durably recorded (the real-order gap behind QTRS-DEMO-ORDER-EXECUTION
+	// -FIX-001: /status reported "orders_session_all_attempts": 0 for a
+	// session with a known ENTRY_SUBMITTED). Rebuild it from the durable
+	// history for this session, the same way OrdersToday is rebuilt above.
+	if s.OpenSessionID != "" {
+		if err = db.db.QueryRow(ctx, `
+			SELECT count(*), count(*) filter(where e.kind='ENTRY_SUBMITTED')
+			  FROM demo_order_events e JOIN demo_entry_intents i ON i.intent_id = e.intent_id
+			 WHERE i.session_id = $1 AND e.kind LIKE '%_SUBMITTED'`,
+			s.OpenSessionID).Scan(&e.accounting.OrdersSession, &e.accounting.EntryOrdersSession); err != nil {
+			return err
+		}
+		e.accounting.ProtectiveOrdersSess = e.accounting.OrdersSession - e.accounting.EntryOrdersSession
+	}
 	// Terminal latches survive the restart; the first COMPLETE reconciliation
 	// releases any whose exchange state has since changed (R2-D).
 	for _, l := range s.Latches {
@@ -239,12 +260,30 @@ func (r *Runtime) settleAbsentEntry(ctx context.Context, db *PGStore,
 	ev := AbsentEntryEvidence{IntentID: u.IntentID, ClientOrderID: u.ClientOrderID,
 		AtUTC: r.now().UTC(), Source: "startup-recovery"}
 	// An UNKNOWN that the book shows as really attempted on the wire is NOT
-	// settled here: that one needs the exchange's own answer, not an absence.
-	if t := r.ctl.trial; t != nil {
-		ev.WireAttempts = t.wireAttemptsFor(u.ClientOrderID)
-		if ev.WireAttempts > 0 {
-			return false, nil
+	// settled here: that one needs the exchange's own answer, not an
+	// absence. R7UE-02: this used to be computed ONLY from the in-process
+	// EXT-001 trial counter, which is nil outside a trial run, so every
+	// ordinary session silently skipped the check and could reach
+	// "NO_WIRE" for an identity the durable book itself shows was actually
+	// submitted. The durable book is now the authority for every session,
+	// trial or not; the trial counter is kept as an additional, stricter
+	// check for a rehearsal attempt that has not reached the book yet.
+	before, berr := db.EntryTrail(ctx, u.ClientOrderID)
+	if berr != nil {
+		return false, berr
+	}
+	for _, k := range before.Kinds {
+		if k == "ENTRY_SUBMITTED" {
+			ev.WireAttempts++
 		}
+	}
+	if t := r.ctl.trial; t != nil {
+		if n := t.wireAttemptsFor(u.ClientOrderID); n > ev.WireAttempts {
+			ev.WireAttempts = n
+		}
+	}
+	if ev.WireAttempts > 0 {
+		return false, nil
 	}
 	lk, ok := r.eng.venue.(VenueOrderLookup)
 	if !ok {
@@ -277,10 +316,9 @@ func (r *Runtime) settleAbsentEntry(ctx context.Context, db *PGStore,
 	if !ev.valid() {
 		return false, nil
 	}
-	before, berr := db.EntryTrail(ctx, u.ClientOrderID)
-	if berr != nil {
-		return false, berr
-	}
+	// before was already read above (and nothing has written to this
+	// identity's history since, as no record has been appended yet), so
+	// its Unresolved/IntentCommitted fields are still current here.
 	if !before.Unresolved || !before.IntentCommitted {
 		return false, nil
 	}

@@ -80,6 +80,23 @@ type Runtime struct {
 	// so a run can be audited without re-reading the venue.
 	Cycles  int
 	Actions []string
+
+	// notify delivers material-event notices. It is never nil: NewRuntime
+	// defaults it to the no-op notifier.
+	notify Notifier
+	// managementUnavailableNotified latches once management/AI becomes
+	// unavailable while managing an open position, so a stall that persists
+	// across many cycles sends exactly ONE notice, not one per cycle. It
+	// clears the instant management succeeds again, so a LATER failure is
+	// reported too.
+	managementUnavailableNotified bool
+	// entryUnavailableNotified is the same latch, for a blocked entry
+	// decision (budget, audit, or the provider producing nothing usable)
+	// instead of a management failure. It never causes an order to be
+	// opened; it only governs whether the Owner is notified about it.
+	entryUnavailableNotified bool
+	// held is true while a position exists whose close was not yet reported.
+	held bool
 }
 
 // DefaultShutdownSafetyBound bounds the protective work that continues after
@@ -130,6 +147,9 @@ type RuntimeOptions struct {
 	// Now and Sleep are injected so a test drives a deterministic clock.
 	Now   func() time.Time
 	Sleep func(context.Context, time.Duration) error
+	// Notifier delivers material-event notices. Nil composes NewNotifier(cfg),
+	// which is the no-op notifier unless the policy explicitly enables it.
+	Notifier Notifier
 }
 
 // NewRuntime composes the runtime. It performs no I/O.
@@ -194,9 +214,14 @@ func NewRuntime(o RuntimeOptions) (*Runtime, error) {
 			return absent, absent, absent
 		}
 	}
+	notifier := o.Notifier
+	if notifier == nil {
+		notifier = NewNotifier(o.Config)
+	}
 	return &Runtime{
 		cfg: o.Config, feed: feed, eng: eng, ctl: ctl, run: runner, quote: o.Quotes, tf: tf,
 		observe: observe, now: now, sleep: sleep, safetyBound: DefaultShutdownSafetyBound,
+		notify: notifier,
 	}, nil
 }
 
@@ -360,6 +385,54 @@ func (r *Runtime) act(f string, a ...any) {
 	}
 }
 
+// actNotify records the action exactly like act, and in addition offers it to
+// the notifier under kind. Only the specific, material call sites that use
+// this (entry, closeout, emergency exit, cycle failure, session summary) ever
+// reach the notifier; the many routine act() calls elsewhere are unaffected,
+// so a quiet cycle never produces a notice.
+func (r *Runtime) actNotify(kind, f string, a ...any) {
+	r.act(f, a...)
+	if r.notify != nil {
+		r.notify.Notify(kind, fmt.Sprintf(f, a...))
+	}
+}
+
+// closeNotifier drains and stops the notifier at the one lifecycle boundary
+// (shutdownSafety). A bound separate from the shutdown safety bound is used
+// deliberately: it is sized for a few queued, already-paced sends, not for
+// protective exchange I/O, and a notifier that cannot drain in time is a
+// reported fact, never something that delays the process from exiting.
+const notifierCloseBound = 10 * time.Second
+
+func (r *Runtime) closeNotifier() {
+	if r.notify == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), notifierCloseBound)
+	defer cancel()
+	err := r.notify.Close(ctx)
+	if err == nil {
+		return
+	}
+	// SDM-02: Close's error, if any, is recorded here as a durable FACT —
+	// never silently dropped, and never read as "everything was sent" just
+	// because the drain itself finished. The two causes are distinct and
+	// reported distinctly: a bound that expired before the worker finished,
+	// and/or a notice (most importantly a final session summary) that the
+	// worker actually tried and could not deliver. Neither is retried from
+	// here — Close already is the one, bounded, non-retrying lifecycle
+	// boundary.
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) && errors.Is(err, ErrNotifierDeliveryIncomplete):
+		r.act("notifier did not drain before shutdown, and had undelivered notices: %v", err)
+	case errors.Is(err, context.DeadlineExceeded):
+		r.act("notifier did not drain before shutdown: %v", err)
+	default:
+		r.act("notifier drained, but one or more notices (possibly the final session summary) were not "+
+			"delivered: %v", err)
+	}
+}
+
 // StepReport is what one cycle did.
 type StepReport struct {
 	AtUTC    time.Time    `json:"at_utc"`
@@ -411,6 +484,7 @@ func (r *Runtime) Prepare(ctx context.Context, prereq Prerequisites, health Heal
 func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	r.ctl.serial.Lock()
 	defer r.ctl.serial.Unlock()
+	defer r.eng.flushAuditGaps(ctx)
 	// R3-01: protective work in this cycle is NOT abandoned when the process
 	// context ends mid-cycle. Only the AI calls and the entry send use ctx.
 	safe, cancelSafe := r.safeContext(ctx)
@@ -451,12 +525,21 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		if ferr := r.eng.Flatten(safe, gate.EmergencyReason, r.sleep); ferr != nil {
 			rep.Detail += "; " + ferr.Error()
 		}
-		r.act("emergency exit: %s", rep.Detail)
+		r.actNotify("ฉุกเฉิน", "emergency exit: %s", rep.Detail)
+		r.closeReported()
 		rep.Status = r.ctl.Status(ctx)
 		return rep, nil
 	}
 
+	r.eng.clearLeftoverProtection(safe)
 	exp := r.eng.Exposure()
+	switch {
+	case exp.FilledBaseQty > 0:
+		r.held = true
+	case r.held && exp.State == SlotFree:
+		r.held = false
+		r.actNotify("ปิดโพซิชัน", "the position is flat at the exchange: its stop or take-profit triggered, or it was closed by hand")
+	}
 
 	// 6. Protection for exposure that has none. This is never gated on the AI,
 	//    the database or the control state.
@@ -487,7 +570,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	db := r.run.db
 	if db != nil {
 		if v, ok := r.eng.venue.(*DemoVenue); ok && r.eng.accounting.SessionID != "" {
-			if err := v.recordTrades(ctx, db, r.eng.accounting.SessionID, r.eng.accounting.SessionStartUTC); err != nil {
+			if err := v.recordTrades(safe, db, r.eng.accounting.SessionID, r.eng.accounting.SessionStartUTC); err != nil {
 				r.eng.auditFailure("fills")
 			}
 		}
@@ -495,7 +578,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	// The episode anchor is taken from the fill rows the step above has just
 	// recorded, and an episode whose exposure is verifiably flat is closed, so
 	// the next entry can never inherit this holding clock.
-	r.syncEpisode(ctx, exp, at)
+	r.syncEpisode(safe, exp, at)
 	if exp.FilledBaseQty > 0 {
 		r.refreshFunding(ctx, at)
 	}
@@ -524,7 +607,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		h.FeedUsable = h.FeedUsable && r.feed.online
 		r.feed.mu.Unlock()
 	}
-	if db != nil && db.RecordSnapshot(ctx, snap) != nil {
+	if db != nil && db.RecordSnapshot(safe, snap) != nil {
 		r.eng.auditFailure("snapshot")
 		h.DatabaseAvailable = false
 	}
@@ -549,7 +632,42 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 			if xerr := r.eng.ExitPosition(safe, reason, r.sleep); xerr != nil {
 				rep.Detail += "; " + xerr.Error()
 			}
-			r.act("closeout: %s", rep.Detail)
+			r.actNotify("ปิดโพซิชัน", "closeout: %s", rep.Detail)
+			r.closeReported()
+			rep.Status = r.ctl.Status(ctx)
+			return rep, nil
+		}
+		// SDM-01 (round 2, and round 3's explicit Owner §4 correction): a
+		// session that has reached its OWN expiry, OR that the Owner has
+		// explicitly /stopped, with STILL-ACTIVE exposure, must reduce it
+		// deterministically — through the SAME bounded, idempotent exit the
+		// closeout above already uses — BEFORE the AI is ever consulted
+		// again, not as a fallback after a failed/slow management answer.
+		// Per the Owner's §4 wording, /stop means "continue managing
+		// existing positions until safely closed" and "complete shutdown
+		// WITHOUT requiring AI or agent intervention" — an AI-first,
+		// failure-only fallback still makes the close conditional on the AI,
+		// which is exactly what this must not do. Protection is untouched
+		// here (ExitPosition never drops it while uncertain), no new entry
+		// is ever admitted, and this is the only thing that happens this
+		// cycle: ManageDecisionNow below is never reached once this fires.
+		//
+		// sessionFinalized already true means an operator decision already
+		// settled this session's outcome — including an EXPLICIT HANDOVER,
+		// which deliberately leaves exposure open under management
+		// elsewhere. This closure must never override that choice; it only
+		// acts while the session's fate is still undecided.
+		if !r.eng.sessionFinalized && (r.eng.health.SessionExpired || r.eng.stoppedByCommand) {
+			reason := "expiry: closing the still-open exposure deterministically, without AI"
+			if r.eng.stoppedByCommand && !r.eng.health.SessionExpired {
+				reason = "stop: closing the still-open exposure deterministically, without AI"
+			}
+			rep.Detail = reason
+			if xerr := r.eng.ExitPosition(safe, reason, r.sleep); xerr != nil {
+				rep.Detail += "; " + xerr.Error()
+			}
+			r.actNotify("ปิดโพซิชัน", "expiry/stop close: %s", rep.Detail)
+			r.closeReported()
 			rep.Status = r.ctl.Status(ctx)
 			return rep, nil
 		}
@@ -564,7 +682,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		acc := r.eng.Accounting()
 		p, merr := r.run.ManageDecisionNow(ctx, &acc, mb.Context, mb)
 		r.eng.SetAccounting(acc)
-		if db != nil && (r.run.auditFailed || (merr == nil && db.RecordManageDecision(ctx, acc.SessionID, p) != nil)) {
+		if db != nil && (r.run.auditFailed || (merr == nil && db.RecordManageDecision(safe, acc.SessionID, p) != nil)) {
 			r.eng.auditFailure("management")
 		}
 		if merr == nil && p.Action == ActionClose {
@@ -574,22 +692,49 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 			}
 		}
 		if merr == nil {
-			merr = p.BindsTo(mb.Context, r.now())
+			// AAI-02 (round 3): re-checked against the CURRENT live context, not
+			// with BindsTo's RequestID equality -- a consumed async answer is
+			// correctly validated against its own ORIGINAL request inside
+			// ManageDecisionNow, which legitimately differs from mb.Context's
+			// freshly minted RequestID. See MatchesLiveContext's comment.
+			merr = p.MatchesLiveContext(mb.Context, r.now())
 		}
 		switch {
+		case errors.Is(merr, errManagementNotDue):
+			// Waiting for the cadence is not a failure and is not reported as one.
+			rep.Detail = "holding a protected position until the next decision is due"
 		case merr != nil:
 			// An unusable management answer means HOLD, with the position still
 			// protected. It can never prevent the protective path above.
 			rep.Detail = fmt.Sprintf("management unavailable, holding a protected position: %v", merr)
+			// NOTE: a /stop is handled ABOVE, before the AI is ever consulted
+			// (see the stoppedByCommand branch before BriefForPosition) — it
+			// can never reach here, since that branch returns first. This
+			// path is therefore only a genuine, non-/stop management
+			// failure.
+			// SDM-02: this IS a material AI/management failure the Owner wants
+			// to know about, but it must latch to ONE notice per failure
+			// episode — a stalled AI provider would otherwise refire this
+			// every cycle for as long as it stays down.
+			if !r.managementUnavailableNotified {
+				r.managementUnavailableNotified = true
+				r.actNotify("ข้อผิดพลาด", "manage: %s", rep.Detail)
+			} else {
+				r.act("manage: %s", rep.Detail)
+			}
 		case p.Action == ActionClose:
+			r.managementUnavailableNotified = false
 			rep.Detail = "the management decision was CLOSE"
 			if xerr := r.eng.ExitPosition(safe, rep.Detail, r.sleep); xerr != nil {
 				rep.Detail += "; " + xerr.Error()
 			}
+			r.actNotify("ปิดโพซิชัน", "manage: %s", rep.Detail)
+			r.closeReported()
 		default:
+			r.managementUnavailableNotified = false
 			rep.Detail = "the management decision was HOLD"
+			r.act("manage: %s", rep.Detail)
 		}
-		r.act("manage: %s", rep.Detail)
 		rep.Status = r.ctl.Status(ctx)
 		return rep, nil
 	}
@@ -694,6 +839,18 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		return rep, nil
 	}
 
+	// 7c. AUTOMATIC SESSION FINALIZATION (DMVP-10/15, SDM-01).
+	//
+	// Reaching here means the position is flat: every exposure-bearing branch
+	// above (emergency exit, protection, management) returns before this
+	// point whenever FilledBaseQty is still positive or the slot is
+	// ambiguous. So the ONLY thing left to decide is whether a /stop or an
+	// expired session, now that it is actually flat, should close itself out
+	// durably instead of sitting open forever waiting for an operator's
+	// /close-session. This never opens, sizes or extends anything; it only
+	// writes a terminal record for a session that is already done.
+	r.finalizeIfDue(ctx)
+
 	// 8. A NEW ENTRY, last, and only when everything above had nothing to do.
 	if r.ctl.trial != nil && !r.ctl.trial.admit() {
 		rep.Action = "NO_ENTRY"
@@ -707,12 +864,15 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		rep.Status = r.ctl.Status(ctx)
 		return rep, nil
 	}
-	if !r.run.Due() {
-		rep.Action = "NO_ENTRY"
-		rep.Detail = "the proposal cadence has not elapsed"
-		rep.Status = r.ctl.Status(ctx)
-		return rep, nil
-	}
+	// AAI-03 (round 3): the cadence gate used to live HERE, before a Brief or
+	// an AIRequest even existed, which made it impossible for
+	// EntryDecisionNow's own asyncReady bypass (adapters.go) to ever see an
+	// already-arrived, still-fresh async answer -- the outer gate returned
+	// NO_ENTRY first, every cycle, regardless of what was waiting to be
+	// consumed. EntryDecisionNow enforces the SAME cadence itself (Due()),
+	// with the asyncReady exception; removing the duplicate here does not
+	// relax the cadence, it only lets the one real gate see the context it
+	// needs to apply the exception correctly.
 
 	brief := BriefFor(r.cfg, snap)
 	brief.Context = NewAIRequest(PurposeEntryProposal, snap, r.eng.Accounting().SessionID, "", at,
@@ -722,7 +882,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	r.eng.SetAccounting(acc)
 	if db != nil && (r.run.auditFailed || db.RecordEntryDecision(ctx, acc.SessionID, snap, dec) != nil) {
 		r.eng.auditFailure("entry decision")
-		dec.Blocked = true
+		dec.Blocked, dec.NotDue = true, false
 		dec.BlockedReason = "decision audit unavailable"
 	}
 	if dec.Blocked || dec.Action == ActionNoTrade {
@@ -731,10 +891,30 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		if !dec.Blocked {
 			rep.Detail = "the decision was NO_TRADE"
 		}
-		r.act("no entry: %s", rep.Detail)
+		if dec.NotDue {
+			// Waiting for the cadence is not a failure and is not reported as one.
+			rep.Detail = "waiting until the next entry decision is due"
+		} else if dec.Blocked {
+			// SDM-02: a blocked entry decision (budget, audit, or the
+			// provider itself producing nothing usable) is the material
+			// AI/provider failure case the Owner wants reported, and it must
+			// never cause an order to be opened on no answer. It latches to
+			// ONE notice per failure episode, exactly like the management
+			// path, so a stalled provider does not refire this every cycle.
+			if !r.entryUnavailableNotified {
+				r.entryUnavailableNotified = true
+				r.actNotify("ข้อผิดพลาด", "entry: %s", rep.Detail)
+			} else {
+				r.act("no entry: %s", rep.Detail)
+			}
+		} else {
+			r.entryUnavailableNotified = false
+			r.act("no entry: %s", rep.Detail)
+		}
 		rep.Status = r.ctl.Status(ctx)
 		return rep, nil
 	}
+	r.entryUnavailableNotified = false
 
 	// The quote and the filters are read NOW, for this submission.
 	if r.refresh != nil {
@@ -831,9 +1011,106 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		return rep, nil
 	}
 	rep.Detail = fmt.Sprintf("%s %s filled and protected", plan.Side, plan.QtyExact)
-	r.act("entry: %s", rep.Detail)
+	r.actNotify("เปิดโพซิชัน", "entry: %s", rep.Detail)
+	r.held = true
 	rep.Status = r.ctl.Status(ctx)
 	return rep, nil
+}
+
+// finalizeIfDue closes a /stop'd or expired session the instant it is
+// actually flat, instead of leaving it open until an operator sends
+// /close-session. It never touches a session that is still admitting
+// entries, still holding exposure, or already finalized, and a failed
+// attempt (the exchange proves it is not flat yet, or the write failed) is
+// simply retried on a later cycle: it is advisory bookkeeping, not a gate.
+func (r *Runtime) finalizeIfDue(ctx context.Context) {
+	if r.eng.accounting.SessionID == "" || r.eng.sessionFinalized {
+		return
+	}
+	// entryBlocked() alone is NOT enough here: it is the TRANSIENT signal for
+	// a /stop command actually in flight or a process shutdown beginning, and
+	// resets to false again once the /stop command itself returns. The
+	// DURABLE "we are stopped" fact afterwards is health.ControlState, which
+	// Engine.Stop and every terminal refusal set and leave set. Without this,
+	// a session that was cleanly /stop'd and went flat only after the /stop
+	// command had already finished would never be auto-closed at all.
+	if !(r.ctl.entryBlocked() || r.eng.health.ControlState != ControlStarted || r.eng.health.SessionExpired) {
+		return
+	}
+	if r.eng.exposure.FilledBaseQty > 0 {
+		return
+	}
+	if r.eng.exposure.State == SlotAmbiguous {
+		// R7UE lifecycle wiring: a /stop'd or expired session that is
+		// otherwise ready to finalize but still holds an AMBIGUOUS entry
+		// (the acknowledgement for a real send came back UNKNOWN, exactly
+		// the stuck-session case) is given exactly one deterministic,
+		// read-only resolution attempt here, every cycle, instead of
+		// waiting forever for an operator to run /close-session. This
+		// NEVER resends: ResolveUnknownEntry only reconciles fresh reads
+		// against the stable client order id and records what it proves,
+		// durably, before releasing anything (R7UE-01/02). A lookup
+		// failure or exposure that is still proven nonzero leaves the slot
+		// AMBIGUOUS and finalization is simply retried on a later cycle,
+		// exactly like any other not-yet-flat session.
+		sessionID := r.eng.accounting.SessionID
+		if _, err := r.eng.ResolveUnknownEntry(ctx, r.eng.exposure.ClientID); err != nil {
+			r.act("session %s not yet closed automatically: the ambiguous entry %s is not yet "+
+				"resolved: %v", sessionID, r.eng.exposure.ClientID, err)
+			return
+		}
+		if r.eng.exposure.FilledBaseQty > 0 || r.eng.exposure.State == SlotAmbiguous {
+			return
+		}
+	}
+	acc := r.eng.Accounting()
+	sessionID := acc.SessionID
+	if err := r.eng.CloseSession(ctx, false); err != nil {
+		r.act("session %s not yet closed automatically: %v", sessionID, err)
+		return
+	}
+	// OEF-02: the auto-close summary shares the SAME durable
+	// accepted/rejected/unknown/filled breakdown as /status, instead of
+	// reporting only the attempted-count. A read failure says so plainly
+	// (never zeros claimed as complete), and the raw error stays in
+	// AuditIncomplete rather than in a message this notifier can forward
+	// externally.
+	breakdown := "order outcome breakdown unavailable"
+	if pg, ok := r.eng.recorder.(*PGStore); ok && sessionID != "" {
+		if sum, err := pg.OrderOutcomeSummaryForSession(ctx, sessionID); err == nil {
+			// orders here are DISTINCT order identities (entry/protection/
+			// exit), separate from cancel-op counts below -- the orders_N
+			// in this same message is every mutation attempt INCLUDING
+			// cancels, so the two totals are expected to differ.
+			breakdown = fmt.Sprintf("accepted %d, rejected %d, not-sent %d, unknown %d, filled %d "+
+				"(orders known %d); cancel ops %d: succeeded %d, rejected %d, unknown %d (no-send %d)",
+				sum.Accepted, sum.Rejected, sum.NotSent, sum.Unknown, sum.Filled, sum.Attempted,
+				sum.CancelAttempted, sum.CancelSucceeded, sum.CancelRejected, sum.CancelUnknown,
+				sum.CancelNoSend)
+			if sum.FillCoverageIncomplete {
+				breakdown += "; a durable fill could not be bound to any order and is excluded"
+				r.eng.AuditIncomplete = append(r.eng.AuditIncomplete,
+					fmt.Sprintf("session %s close summary: a durable venue fill could not be bound to any "+
+						"order identity, so it is excluded from filled above rather than guessed onto one",
+						sessionID))
+			}
+			if sum.CancelCoverageIncomplete {
+				breakdown += "; cancel ops is incomplete: an unexplained cancel ack is unbound to any " +
+					"wire attempt"
+				r.eng.AuditIncomplete = append(r.eng.AuditIncomplete,
+					fmt.Sprintf("session %s close summary: a cancel acknowledgement could not be explained "+
+						"by a prior wire attempt, so cancel ops above is a lower bound, not a complete count",
+						sessionID))
+			}
+		} else {
+			r.eng.AuditIncomplete = append(r.eng.AuditIncomplete,
+				fmt.Sprintf("session %s close summary breakdown could not be read: %v", sessionID, err))
+			breakdown = "order outcome breakdown incomplete (accepted/rejected/unknown/filled unread)"
+		}
+	}
+	r.actNotify("สรุปเซสชัน", "session %s closed automatically (flat after stop/expiry): net %.8f, "+
+		"realized %.8f, fees %.8f, funding %.8f, orders %d, %s", sessionID, acc.NetQuote(), acc.RealizedQuote,
+		acc.FeesQuote, acc.FundingQuote, acc.OrdersSession, breakdown)
 }
 
 // terminalProtectionFailure reports whether a protection failure is definitively
@@ -898,7 +1175,7 @@ func (r *Runtime) Run(ctx context.Context, dial StreamDialer, interval time.Dura
 			return r.shutdownSafety(ctx)
 		}
 		if _, err := r.Step(ctx); err != nil {
-			r.act("cycle failed: %v", err)
+			r.actNotify("ข้อผิดพลาด", "cycle failed: %v", err)
 		}
 		// EXT-001: the stage ends ITSELF — on the approved window, on the
 		// closed package or on a budget that reached its declared close-out
@@ -910,6 +1187,33 @@ func (r *Runtime) Run(ctx context.Context, dial StreamDialer, interval time.Dura
 				r.act("EXT-001 stage terminal: %s; closing out", why)
 				return r.shutdownSafety(ctx)
 			}
+		}
+		// DMVP-10/15 (SDM-01): a session that reached its OWN configured
+		// duration bound, and was then finalized flat by finalizeIfDue above,
+		// is DONE — there is no further action a continuing process adds, and
+		// nothing admits a new entry into an expired session. The service
+		// ends itself here, exactly like the EXT-001 terminal branch above,
+		// instead of sleeping until an operator or the process context ends
+		// it from outside.
+		//
+		// A plain /stop is deliberately NOT treated the same way: /stop is an
+		// Owner pause, not a declaration that the deployment is over, and an
+		// Owner who stops, waits for flat, and then wants to /start again
+		// must not have to restart the binary to do it. /stop still gets its
+		// durable close record from finalizeIfDue, but the service keeps
+		// running.
+		if r.eng.sessionFinalized && r.eng.health.SessionExpired {
+			// sessionFinalized alone does not mean flat: an explicit handover
+			// also sets it, while still leaving exposure open under
+			// management. Reporting that case as "closed out" would claim a
+			// flat/trading success that never happened.
+			if r.eng.sessionClosedFlat {
+				r.act("session expired and closed out: ending the service run")
+			} else {
+				r.act("session expired with an EXPLICIT HANDOVER still in effect, exposure " +
+					"NOT flat: ending the service run without claiming a flat close")
+			}
+			return r.shutdownSafety(ctx)
 		}
 		if ctx.Err() != nil || r.sleep(ctx, interval) != nil {
 			return r.shutdownSafety(ctx)
@@ -946,16 +1250,25 @@ func (r *Runtime) shutdownSafety(ctx context.Context) error {
 	r.ctl.shuttingDown.Store(true)
 	r.ctl.serial.Lock()
 	defer r.ctl.serial.Unlock()
+	// SDM-02: this is the ONE lifecycle boundary where the notifier is
+	// closed. Deferring it here, last in this function (defers run in
+	// reverse order, so it executes before the Unlock above and after every
+	// notice this pass itself enqueues, including the final summary below),
+	// drains whatever is queued instead of dropping it the instant the
+	// process exits.
+	defer r.closeNotifier()
 	bound := r.safetyBound
 	if bound <= 0 {
 		bound = DefaultShutdownSafetyBound
 	}
 	safe, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
 	defer cancel()
+	// The last chance to keep a recording failure that this pass itself causes.
+	defer r.eng.flushAuditGaps(ctx)
 	r.eng.Stop()
 	unresolved := func(why string, a ...any) error {
 		msg := fmt.Sprintf(why, a...)
-		r.act("shutdown safety: %s", msg)
+		r.actNotify("ข้อผิดพลาด", "shutdown safety: %s", msg)
 		return fmt.Errorf("%w: %s", ErrShutdownExposureUnresolved, msg)
 	}
 	rec, err := r.eng.Reconcile(safe)
@@ -998,8 +1311,36 @@ func (r *Runtime) shutdownSafety(ctx context.Context) error {
 	case workingEntries(final) > 0:
 		return unresolved("%d working entry order(s) could not be cancelled", workingEntries(final))
 	}
-	r.act("shutdown safety: exposure %.8f, covered %.8f; clean stop", exp.FilledBaseQty, exp.Protection.CoveredBaseQty)
+	r.actNotify("สรุปเซสชัน", "shutdown safety: exposure %.8f, covered %.8f; clean stop",
+		exp.FilledBaseQty, exp.Protection.CoveredBaseQty)
+	r.closeFlatSession(safe, final)
 	return ctx.Err()
+}
+
+// closeFlatSession ends the session record when a signal stops the service on a
+// proven flat account. An open position, or a protective order still resting,
+// keeps its session STARTED on purpose: a restart resumes and finishes it.
+func (r *Runtime) closeFlatSession(ctx context.Context, final Reconciliation) {
+	id := r.eng.accounting.SessionID
+	if r.ctl.trial != nil || id == "" || r.eng.sessionFinalized || !final.FlatProven || r.eng.exposure.State != SlotFree {
+		return
+	}
+	if v, ok := r.eng.venue.(*DemoVenue); ok && r.run.db != nil {
+		if err := v.recordTrades(ctx, r.run.db, id, r.eng.accounting.SessionStartUTC); err != nil {
+			r.eng.auditFailure("fills")
+		}
+	}
+	r.syncEpisode(ctx, r.eng.Exposure(), r.now().UTC())
+	if err := r.eng.CloseSession(ctx, false); err != nil {
+		r.act("shutdown: the flat session %s could not be closed: %v", id, err)
+	}
+}
+
+// closeReported marks the close as already announced, once it really is flat.
+func (r *Runtime) closeReported() {
+	if r.eng.exposure.FilledBaseQty <= 0 {
+		r.held = false
+	}
 }
 
 // Count observed settlement instants separately from future projections.

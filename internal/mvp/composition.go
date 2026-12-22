@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"qtrs/internal/demo"
 	"qtrs/internal/market"
+	"qtrs/internal/schedule"
 )
 
 // RecordingTarget must come from an independently approved binding, never
@@ -159,6 +161,24 @@ type DemoProcess struct {
 	// authorized control decision taken after it is not reset by a second
 	// Prepare inside Run (EXT-R3-01).
 	started bool
+	// asyncServers is empty unless async subscription mode (opt-in) composed
+	// at least one AsyncCallbackAdapter. Run binds each one's loopback
+	// listener only when it actually starts the runtime loop, and closes it
+	// when ctx is done -- its lifetime is exactly the process context's.
+	asyncServers []asyncServerBinding
+	asyncReady   func(name, addr string)
+	// diagLog, when set via OnDiagnostic, receives the same sanitized
+	// prerequisites() read-failure notices that are always appended to the
+	// engine's in-memory Events -- Events alone never reaches an operator
+	// watching the running process's own log output (R7PR-01). Nothing calls
+	// this by default; composeDemo never logs or prints anything on its own.
+	diagLog func(format string, args ...any)
+	// now is the SAME clock composeDemo built the rest of this process
+	// from (d.now, wrapped to UTC). startAsyncServers uses it for each
+	// AsyncCallbackServer's signature-timestamp check instead of a second,
+	// independent real-clock source, so a test-injected clock (or, in
+	// production, time.Now) is honoured consistently end to end.
+	now func() time.Time
 }
 type ModelBinding struct {
 	Model, KeyEnv  string
@@ -172,7 +192,13 @@ func composeBound(cfg *Config, client *demo.Client, store *PGStore, gpt, claude 
 	if cfg == nil || (cfg.ConfigVersion == trialVersion) != (book != nil) || client == nil || store == nil || cfg.Validate() != nil {
 		return nil, ErrConfigInvalid
 	}
-	if store.db == nil || cfg.Discord.ApplicationID == "" || cfg.Discord.GuildID == "" || !*cfg.TradingEnabled || !*cfg.AI.ProvidersEnabled || !*cfg.Account.RequireCanTradeFlag || *cfg.Account.ExpectedHedgeMode {
+	// asyncSubscriptionEnabled is read this early only to relax the
+	// providers_enabled gate below: an AsyncCallbackAdapter never calls a
+	// paid provider, so requiring that flag too would force a real-provider
+	// opt-in that has nothing to do with this opt-in subscription path.
+	// Every other policy guard below is unchanged.
+	asyncSubscriptionEnabled := AsyncSubscriptionEnabled(cfg)
+	if store.db == nil || cfg.Discord.ApplicationID == "" || cfg.Discord.GuildID == "" || !*cfg.TradingEnabled || (!*cfg.AI.ProvidersEnabled && !asyncSubscriptionEnabled && !RuleBasedEnabled(cfg)) || !*cfg.Account.RequireCanTradeFlag || *cfg.Account.ExpectedHedgeMode {
 		return nil, errors.New("demo composition disabled or unsupported policy")
 	}
 	if client.IsLoopback() || !store.Durable() {
@@ -188,8 +214,69 @@ func composeBound(cfg *Config, client *demo.Client, store *PGStore, gpt, claude 
 	if err := activation.Allows(); err != nil {
 		return nil, err
 	}
+	// asyncNames holds every adapter name this call must compose as an
+	// OPT-IN AsyncCallbackAdapter instead of a paid HTTPProvider. Once async
+	// subscription mode is enabled, BOTH names are always composed this way
+	// -- never as an HTTPProvider -- so Registry.Resolve's existing
+	// requirement that both the proposer and the checker names be present
+	// never forces a legacy, paid-provider construction (with its model /
+	// key-env / per-token metadata requirement) for an adapter this mode
+	// does not use. asyncActive holds only the names actually ASKED: GPT
+	// always; Claude only when the existing RequireAgreement flag also asks
+	// for dual consensus. Only an active name gets a real callback listener
+	// and an outbound dispatcher -- an inactive one is a harmless, never-
+	// listened-for placeholder satisfying Resolve, nothing more.
+	asyncNames := map[string]bool{}
+	asyncActive := map[string]bool{}
+	var asyncSecret []byte
+	if asyncSubscriptionEnabled {
+		asyncNames[AdapterGPT] = true
+		asyncNames[AdapterClaude] = true
+		asyncActive[AdapterGPT] = true
+		if *cfg.AI.Entry.RequireAgreement {
+			asyncActive[AdapterClaude] = true
+		}
+		var err error
+		asyncSecret, err = schedule.LoadSecret(cfg.AI.Async.SecretPath)
+		if err != nil {
+			return nil, err
+		}
+	}
 	reg := Registry{}
+	if RuleBasedEnabled(cfg) {
+		// Rules decide alone. The model names resolve to the refusing adapter, so
+		// no provider is built and no listener or webhook is opened.
+		reg = ProductionRegistry(cfg)
+	}
+	var asyncServers []asyncServerBinding
+	for name := range asyncNames {
+		a := NewAsyncCallbackAdapter(name, "")
+		if asyncActive[name] {
+			if cfg.AI.Async.DispatchURL != "" {
+				a.Dispatcher = &AsyncDispatcher{
+					URL: cfg.AI.Async.DispatchURL, Secret: asyncSecret, Sender: &schedule.HTTPSender{}, Now: time.Now,
+				}
+				a.DispatchTimeout = cfg.AI.Async.DispatchTimeout
+			}
+			// CallbackListen, when set, names a fixed, pre-disclosed
+			// loopback address Chief can configure into the OpenBot
+			// routine's reply target in advance. It only applies to the
+			// name actually active (GPT in single-provider mode, the only
+			// shipped default) -- Claude, when also active (dual mode),
+			// still binds an ephemeral port: that combination is outside
+			// this round's scope.
+			listen := ""
+			if name == AdapterGPT {
+				listen = cfg.AI.Async.CallbackListen
+			}
+			asyncServers = append(asyncServers, asyncServerBinding{Name: name, Adapter: a, Secret: asyncSecret, Listen: listen})
+		}
+		reg[name] = a
+	}
 	for name, b := range map[string]ModelBinding{AdapterGPT: gpt, AdapterClaude: claude} {
+		if asyncNames[name] || RuleBasedEnabled(cfg) {
+			continue
+		}
 		kind := ProviderOpenAI
 		if name == AdapterClaude {
 			kind = ProviderAnthropic
@@ -211,7 +298,7 @@ func composeBound(cfg *Config, client *demo.Client, store *PGStore, gpt, claude 
 	return composeDemo(cfg, demoDeps{
 		trial: book, client: client, activation: activation, recorder: store, registry: reg,
 		dial: dial, publicSource: func() (PublicMarketSource, error) { return market.NewPublicClient(), nil },
-		now: time.Now,
+		now: time.Now, asyncServers: asyncServers,
 	})
 }
 
@@ -231,6 +318,31 @@ type demoDeps struct {
 	publicSource func() (PublicMarketSource, error)
 	now          func() time.Time
 	sleep        func(context.Context, time.Duration) error
+	// asyncServers, when non-empty, are the opt-in loopback callback
+	// listeners for any AsyncCallbackAdapter composed into registry above.
+	// DemoProcess.Run starts them and ties their lifetime to the SAME ctx
+	// as the runtime loop; nothing here starts a listener on its own.
+	asyncServers []asyncServerBinding
+	// asyncReady, when set, is called synchronously once per listener right
+	// after it is bound (before Serve starts), so a test can learn its
+	// ephemeral loopback address without any production code depending on
+	// this hook. Left nil in every production call.
+	asyncReady func(name, addr string)
+}
+
+// asyncServerBinding names one opt-in AsyncCallbackAdapter composed into the
+// registry that also needs a loopback callback listener. Nothing here binds
+// a socket: that happens only in DemoProcess.Run, tied to the SAME ctx as
+// the runtime loop, so "no listener during construction" still holds for
+// composeDemo itself.
+type asyncServerBinding struct {
+	Name    string
+	Adapter *AsyncCallbackAdapter
+	Secret  []byte
+	// Listen, when non-empty, is a fixed, already-validated loopback
+	// address (AsyncSubscriptionConfig.CallbackListen) to bind instead of
+	// an OS-assigned ephemeral port -- see startAsyncServers.
+	Listen string
 }
 
 func composeDemo(cfg *Config, d demoDeps) (*DemoProcess, error) {
@@ -307,7 +419,8 @@ func composeDemo(cfg *Config, d demoDeps) (*DemoProcess, error) {
 	if err != nil {
 		return nil, err
 	}
-	proc := &DemoProcess{aux: aux, Runtime: rt, Interactions: handler, Stream: d.dial, client: d.client, venue: venue, receiver: handler}
+	proc := &DemoProcess{aux: aux, Runtime: rt, Interactions: handler, Stream: d.dial, client: d.client, venue: venue,
+		receiver: handler, asyncServers: d.asyncServers, asyncReady: d.asyncReady, now: now}
 	proc.funding = executionFunding{proc}
 	if d.trial != nil {
 		if err = d.trial.bind(proc); err != nil {
@@ -436,33 +549,85 @@ func (p *DemoProcess) capitalInputs(ctx context.Context) (AdmissionCapital, erro
 	return out, nil
 }
 
+// prerequisites re-reads the account-side admission prerequisites from the
+// venue. A field that the function never reaches, because an earlier read
+// failed, stays at its zero value, and EvaluateGate (risk.go) fails closed on
+// that zero value exactly as it does on a value the venue genuinely reported
+// as absent or false — that fail-closed behaviour is correct and is not
+// changed here.
+//
+// What IS fixed here: a transient or real READ failure used to be completely
+// silent, so an operator reading the resulting blockers ("the venue did not
+// state the margin-mode flag", "leverage 0 outside the approved range") could
+// not tell a genuine venue-reported absence apart from "this process's own
+// read of that one endpoint failed just now". unreachable, below, names
+// exactly which read failed and why (via demo.SafeMessage, so no credential,
+// signed URL or venue message text ever reaches it), in the engine's own
+// audit log — never Discord, never a setting, never a retry that weakens the
+// gate itself.
 func (p *DemoProcess) prerequisites(ctx context.Context) Prerequisites {
 	c := p.client
 	symbol := p.Runtime.cfg.Account.Symbol
 	var out Prerequisites
+	unreachable := func(step string, err error) {
+		format := "prerequisites: %s; every prerequisite from this point on is correctly " +
+			"reported as UNVERIFIED/false, not as a venue-stated absence"
+		args := []any{step}
+		if err != nil {
+			format = "prerequisites: %s read failed (%s); every prerequisite from this " +
+				"point on is correctly reported as UNVERIFIED/false, not as a venue-stated absence"
+			args = []any{step, demo.SafeMessage(err)}
+		}
+		if p.Runtime != nil && p.Runtime.eng != nil {
+			p.Runtime.eng.logf(format, args...)
+		}
+		if p.diagLog != nil {
+			p.diagLog(format, args...)
+		}
+	}
 	inv, err := ReadAccountInventory(ctx, c)
-	if err != nil || !inv.ReadOK || inv.ForeignExposureFound {
+	if err != nil {
+		unreachable("the account-wide inventory", err)
+		return out
+	}
+	if !inv.ReadOK || inv.ForeignExposureFound {
+		unreachable(fmt.Sprintf("the account-wide inventory read completed but is unusable "+
+			"(read_ok=%t foreign_exposure_found=%t)", inv.ReadOK, inv.ForeignExposureFound), nil)
 		return out
 	}
 	a, err := c.Account(ctx)
 	if err != nil {
+		unreachable("the account capability snapshot", err)
 		return out
 	}
 	out.CanTrade, out.CanTradeReported = a.CanTrade, a.CapabilityReported
 	m, err := c.PositionMode(ctx)
 	if err != nil {
+		unreachable("the position/margin mode", err)
 		return out
 	}
 	out.HedgeModeReported, out.HedgeModeVerified = m.DualSideReported, m.DualSidePosition
-	out.MarginModeReported = m.MultiAssetsReported && !m.MultiAssetsMargin
+	// Reported and value are SEPARATE facts (readonly.go's PositionMode.Complete
+	// states this invariant already): whether the venue stated
+	// multiAssetsMargin must not depend on what it stated. Coupling the two
+	// (as this line previously did, folding "!MultiAssetsMargin" into the
+	// reported flag) silently re-labelled a genuinely reported
+	// multiAssetsMargin=true as "not reported" instead of a reported-and-
+	// disallowed value; EvaluateGate (risk.go) now compares MarginModeVerified
+	// against the required false explicitly, so the enforcement that
+	// multi-assets margin must be off is preserved, just no longer disguised
+	// as a presence check.
+	out.MarginModeReported, out.MarginModeVerified = m.MultiAssetsReported, m.MultiAssetsMargin
 	f, err := c.ExchangeFilters(ctx, symbol)
 	if err != nil {
+		unreachable("the exchange symbol filters", err)
 		return out
 	}
 	out.SymbolTradable = f.Symbol == symbol && f.Status == "TRADING" &&
 		f.ContractType == string(market.ActiveContractType())
 	settings, err := c.SymbolConfig(ctx, symbol)
 	if err != nil {
+		unreachable("the symbol leverage/margin-type config", err)
 		return out
 	}
 	out.LeverageVerified = settings.Leverage
@@ -507,6 +672,28 @@ func (p *DemoProcess) Startup(ctx context.Context) error {
 	return nil
 }
 
+// OnAsyncReady registers a callback invoked synchronously, once per opt-in
+// async callback listener this process owns, right after it is bound and
+// before Serve starts. It is the general, production-usable form of the
+// previously test-only asyncReady hook: a caller such as `qtrs-demo serve`
+// uses it to log/advertise the bound address through its own existing
+// operator-visible channel. composeDemo itself never logs or prints
+// anything; nothing calls this by default.
+func (p *DemoProcess) OnAsyncReady(f func(name, addr string)) {
+	p.asyncReady = f
+}
+
+// OnDiagnostic registers a callback that receives the same sanitized
+// prerequisites() read-failure notices already appended to the engine's
+// in-memory Events, through whatever operator-visible log channel the caller
+// (such as `qtrs-demo serve`'s own -logf/stderr) already uses. Like
+// OnAsyncReady, nothing calls this by default and composeDemo itself never
+// logs anything on its own; f receives only the sanitized text, never a raw
+// venue message, credential or signed URL.
+func (p *DemoProcess) OnDiagnostic(f func(format string, args ...any)) {
+	p.diagLog = f
+}
+
 func (p *DemoProcess) Run(ctx context.Context, interval time.Duration) error {
 	if interval <= 0 {
 		return ErrConfigInvalid
@@ -514,7 +701,47 @@ func (p *DemoProcess) Run(ctx context.Context, interval time.Duration) error {
 	if err := p.Startup(ctx); err != nil {
 		return err
 	}
+	if err := p.startAsyncServers(ctx); err != nil {
+		return err
+	}
 	return p.Runtime.Run(ctx, p.Stream, interval)
+}
+
+// startAsyncServers binds and serves one loopback callback listener per
+// opt-in AsyncCallbackAdapter composed into this process, and ties each
+// listener's lifetime to ctx: when ctx is done, every listener this call
+// opened is closed, and Serve's own goroutine returns on its own. A failure
+// to bind any one of them fails Run closed before the runtime loop starts,
+// rather than running with an adapter nothing can ever answer.
+func (p *DemoProcess) startAsyncServers(ctx context.Context) error {
+	for _, b := range p.asyncServers {
+		var ln net.Listener
+		var err error
+		if b.Listen != "" {
+			// Already validated loopback-only by Config.validateAI. A fixed
+			// address is the whole point of CallbackListen: it lets Chief
+			// configure the OpenBot routine's reply target to this EXACT,
+			// known address before this process (or the probe) ever runs,
+			// rather than discovering an ephemeral one at runtime.
+			ln, err = net.Listen("tcp", b.Listen)
+		} else {
+			ln, err = LoopbackListener()
+		}
+		if err != nil {
+			return err
+		}
+		srv := &AsyncCallbackServer{Adapter: b.Adapter, Secret: b.Secret, Now: p.now}
+		httpSrv := &http.Server{Handler: srv.Handler()}
+		if p.asyncReady != nil {
+			p.asyncReady(b.Name, ln.Addr().String())
+		}
+		go func() { _ = httpSrv.Serve(ln) }()
+		go func() {
+			<-ctx.Done()
+			_ = httpSrv.Close()
+		}()
+	}
+	return nil
 }
 
 func observedFee(ctx context.Context, c *demo.Client) (float64, error) {

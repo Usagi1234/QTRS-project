@@ -277,6 +277,12 @@ func TestTheVenueTranslationKeepsRefusalAndUncertaintyApart(t *testing.T) {
 		{"a venue timeout", &demo.VenueError{Status: http.StatusBadRequest, Code: -1007}, false, false},
 		{"a transport loss", demo.ErrOrderOutcomeUnknown, false, false},
 		{"an opaque failure", errors.New("connection reset"), false, false},
+		// DEMO2-4411-001: a required, one-time account-level agreement has not
+		// been signed on the venue. Identical retries can never succeed until
+		// that is done outside this process, so this is terminal, not an
+		// UNKNOWN that would hold capacity and wait for a reconciliation read.
+		{"an unsigned required account agreement",
+			&demo.VenueError{Status: http.StatusBadRequest, Code: -4411}, true, true},
 	}
 	for _, c := range cases {
 		o := &fakeDemoOrderer{

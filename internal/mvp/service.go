@@ -275,7 +275,14 @@ type BindingModel struct {
 
 // LoadServiceBindings reads and validates a bindings file. Unknown fields are
 // refused, and so is any field that looks like an inline secret.
-func LoadServiceBindings(path string) (ServiceBindings, time.Duration, error) {
+//
+// requireModelMetadata gates the GPT/Claude model/key-env/max-usd-per-token
+// check: a production serve composed with ai.async_subscription enabled
+// (AsyncSubscriptionEnabled) never constructs a paid HTTPProvider for either
+// name, so mandating that legacy metadata for a subscription-only serve
+// would only force an unused, meaningless paid-provider binding to be filled
+// in. A legacy (non-async) serve still requires it exactly as before.
+func LoadServiceBindings(path string, requireModelMetadata bool) (ServiceBindings, time.Duration, error) {
 	var b ServiceBindings
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -300,9 +307,11 @@ func LoadServiceBindings(path string) (ServiceBindings, time.Duration, error) {
 	if r.Host == "" || r.Database == "" || r.Role == "" || r.Port == 0 || !envName(r.DSNEnv) {
 		return b, 0, errors.New("mvp: the recording binding is incomplete")
 	}
-	for _, m := range []BindingModel{b.GPT, b.Claude} {
-		if m.Model == "" || !envName(m.KeyEnv) || m.MaxUSDPerToken <= 0 || isNaNOrInf(m.MaxUSDPerToken) {
-			return b, 0, errors.New("mvp: a model binding is incomplete")
+	if requireModelMetadata {
+		for _, m := range []BindingModel{b.GPT, b.Claude} {
+			if m.Model == "" || !envName(m.KeyEnv) || m.MaxUSDPerToken <= 0 || isNaNOrInf(m.MaxUSDPerToken) {
+				return b, 0, errors.New("mvp: a model binding is incomplete")
+			}
 		}
 	}
 	return b, interval, nil
@@ -323,13 +332,18 @@ func envName(s string) bool {
 // ServiceSwitchesOn checks every OFFLINE switch before any I/O: the policy
 // trading switch, the providers switch, the interaction transport switch and
 // the operator approval in the environment. Each must be on independently.
+//
+// ai.providers_enabled is required UNLESS ai.async_subscription is enabled:
+// an AsyncCallbackAdapter never calls a paid provider, so a subscription-
+// only serve must not be forced to also opt into real-provider calls it
+// never makes.
 func ServiceSwitchesOn(cfg *Config, operatorApproved bool) error {
 	var off []string
 	if cfg.TradingEnabled == nil || !*cfg.TradingEnabled {
 		off = append(off, "trading_enabled is false")
 	}
-	if cfg.AI.ProvidersEnabled == nil || !*cfg.AI.ProvidersEnabled {
-		off = append(off, "ai.providers_enabled is false")
+	if (cfg.AI.ProvidersEnabled == nil || !*cfg.AI.ProvidersEnabled) && !AsyncSubscriptionEnabled(cfg) && !RuleBasedEnabled(cfg) {
+		off = append(off, "ai.providers_enabled is false (and neither ai.async_subscription nor rule mode is enabled)")
 	}
 	if cfg.Discord.InteractionsEnabled == nil || !*cfg.Discord.InteractionsEnabled {
 		off = append(off, "discord.interactions_enabled is false")

@@ -220,7 +220,7 @@ func (t *ExtTrial) BindRun(path, step, bindings, policy string) error {
 	if err != nil || !verifyFile(exe, g.Binary) || !verifyFile("run/bindings.json", g.Bindings) || bindings != "" && bindings != "run/bindings.json" || policy != "" && policy != "run/ext-r2.yaml" {
 		return errTrial
 	}
-	svc, cycle, err := LoadServiceBindings("run/bindings.json")
+	svc, cycle, err := LoadServiceBindings("run/bindings.json", true)
 	if err != nil || svc.Listen != "127.0.0.1:8787" || cycle != 30*time.Second || svc.Recording.DSNEnv != "NEON_DATABASE_URL" ||
 		(RecordingTarget{svc.Recording.Host, svc.Recording.Database, svc.Recording.Role, svc.Recording.Port}) != approvedTarget ||
 		svc.GPT.Model != "gpt-6.2-sol" || svc.Claude.Model != "claude-sonnet-5-5" || svc.GPT.KeyEnv != "OPENAI_API_KEY" || svc.Claude.KeyEnv != "ANTHROPIC_API_KEY" || svc.GPT.MaxUSDPerToken != .00001 || svc.Claude.MaxUSDPerToken != .00001 {

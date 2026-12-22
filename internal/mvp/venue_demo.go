@@ -174,7 +174,13 @@ func translateOrderError(err error, what string) error {
 		}
 		return &VenueRejection{Code: code, Message: fmt.Sprintf("%s: %v", what, err), Terminal: false}
 	default:
-		return fmt.Errorf("%w: %s: %v", ErrUnknownAck, what, err)
+		// err is wrapped, not merely interpolated with %v, so the mvp layer
+		// can still errors.As/errors.Is into the original structured
+		// failure (a *demo.VenueError, a transport timeout, demo's own
+		// ErrOrderOutcomeUnknown) to build a sanitized, structured reason
+		// for durable storage, instead of trusting this error's free-form
+		// text.
+		return fmt.Errorf("%w: %s: %w", ErrUnknownAck, what, err)
 	}
 }
 

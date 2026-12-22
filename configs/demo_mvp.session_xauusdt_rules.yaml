@@ -1,0 +1,124 @@
+# QTRS Demo MVP - RULE-BASED session policy (XAUUSDT, SMA + RSI, no AI).
+# Risk, account, capital, feed and Discord values are copied unchanged from
+# demo_mvp.session_xauusdt_async.yaml. Only config_version and ai differ.
+# REFRESH capital.fx_rate_* before a session: it expires after 24h.
+
+config_version: "demo-mvp-r1-session-xauusdt-rules-20261222"
+
+trading_enabled: true
+
+account:
+  symbol: "XAUUSDT"
+  expected_leverage: 3
+  expected_margin_type: "CROSSED"
+  expected_hedge_mode: false
+  require_can_trade_flag: true
+
+risk:
+  max_concurrent_positions: 1
+  max_position_notional_quote: 60.0
+  risk_per_trade_quote: 0.55
+  max_daily_loss_quote: 3.80
+  max_session_loss_quote: 2.54
+  max_orders_per_session: 24
+  max_orders_per_day: 60
+  # Anchored to the actual authorized session length (120 minutes), not the
+  # example's 4h: the backend's own deterministic close+persist must be what
+  # ends this session, never an external hard kill racing an internal bound
+  # that was still longer than what was authorized.
+  max_session_duration: 2h
+  stop_distance_bps: 100.0
+  take_profit_bps: 150.0
+  max_slippage_bps: 10.0
+  max_spread_bps: 5.0
+  max_public_demo_basis_bps: 25.0
+  max_data_age: 3m
+  min_notional_buffer_quote: 2.0
+
+  capital:
+    capital_thb: 1000.0
+    capital_reserve_quote: 6.25
+    all_in_per_trade_budget_quote: 1.60
+    assumed_fee_bps_per_side: 5.0
+    assumed_slippage_bps_per_side: 10.0
+    funding_cap_rate_bps: 112.5
+    max_funding_settlements_per_position: 1
+    max_holding_duration: 4h
+    closeout_lead: 15m
+    fx_rate_validity: 24h
+    # Real Owner-supplied rate, fetched by Chief 2026-12-22. Source reports
+    # its own data as of the source_update time below; it was read
+    # (observed) at observed_at. Both are inside the 24h fx_rate_validity.
+    fx_rate_thb_per_usd: 34.170915
+    fx_rate_observed_at_utc: 2026-12-22T12:18:22Z
+    fx_rate_source: "https://open.er-api.com/v6/latest/USD (source data as of 2026-12-22T00:02:31Z)"
+
+  flatten_policy:
+    on_unprotected: "HOLD_AND_ALERT"
+    max_unprotected_duration: 2m
+    max_flatten_attempts: 3
+    flatten_retry_backoff: 5s
+
+ai:
+  # Deterministic rules decide alone (internal/strategy/smarsi.go). The checker
+  # name is required by the schema but is never called in this mode.
+  entry_policy:
+    proposer: "rule_sma_rsi"
+    checker: "claude"
+    require_agreement: false
+
+  # 10m, not 15m: entries are only admitted while the last closed 15m candle is
+  # fresh (risk.max_data_age), so this evaluates each candle once and does not
+  # drift past that window.
+  proposal_interval: 10m
+  proposal_timeout: 20s
+  max_proposal_staleness: 5m
+  max_retries_per_decision: 0
+  # These budgets also count rule evaluations. No model is called: cost is 0.
+  max_calls_per_session: 48
+  max_calls_per_day: 144
+  max_tokens_per_call: 3200
+  max_tokens_per_day: 150000
+  max_cost_per_day_usd: 2.0
+  providers_enabled: false
+
+discord:
+  # Owner's explicit instruction (2026-12-21, "ไม่ต้องใครพิมก็ได้"): any human
+  # member of the approved guild/channel may issue /start /stop /status, so
+  # no single owner_user_id is pinned. channel_members narrows control to
+  # EXACTLY this application + guild + channel (not "any channel"); every
+  # Discord signature/freshness/binding/replay check and every trading-risk
+  # gate is unchanged by this switch.
+  control_authorization: "channel_members"
+  # Not required under channel_members (see internal/mvp/config.go
+  # validateDiscord) and intentionally left empty.
+  owner_user_id: ""
+  # Verified live by Chief's read-only webhook GET 2026-12-21: this channel
+  # DIFFERS from the historical channel id 1581398751715655750 seen in older
+  # artifacts. Using the live-verified value, not the historical one.
+  channel_id: "1577248390109077554"
+  webhook_url_env: "DISCORD_WEBHOOK_URL"
+  command_timeout: 2s
+  # guild_id verified live by Chief 2026-12-21 (webhook GET).
+  guild_id: "830547334122307604"
+  # application_id confirmed by Chief via Discord's own public
+  # /api/v10/applications/{id}/rpc lookup (returns this id with name "QTRS"),
+  # not a guess from the historical-candidate note. This still does NOT by
+  # itself prove the interactions endpoint is registered to reach this
+  # service, or that DISCORD_PUBLIC_KEY in the environment matches this
+  # app's CURRENT public key -- see preflight.sh's discord ingress/key check,
+  # which must pass before start.sh is run.
+  application_id: "1581404590522245352"
+  public_key_env: "DISCORD_PUBLIC_KEY"
+  interactions_enabled: true
+  notifications_enabled: true
+
+feed:
+  closed_candles_only: true
+  timeframe: "15m"
+  warmup_bars: 48
+  reconcile_interval: 5m
+  max_reconnect_backoff: 1m
+  max_missing_bars: 2
+  require_funding: false
+  require_open_interest: false

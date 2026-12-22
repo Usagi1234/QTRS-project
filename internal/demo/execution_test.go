@@ -316,6 +316,22 @@ func TestWhatIsKnownAfterEachKindOfOrderFailure(t *testing.T) {
 		{"an unrecognised code", http.StatusBadRequest, `{"code":-9999,"msg":"Something new."}`,
 			OrderUnknown},
 		{"a 400 with no code at all", http.StatusBadRequest, `not json`, OrderUnknown},
+		// DEMO2-4411-001: an unsigned, required account-level agreement. The
+		// venue answers synchronously (HTTP 400, a typed code), so this is a
+		// terminal reject, not UNKNOWN: nothing about this is a transport or
+		// backend-timeout condition the request might still have reached.
+		{"an unsigned required account agreement", http.StatusBadRequest,
+			`{"code":-4411,"msg":"Please sign TradFi-Perps agreement contract fapi."}`, OrderTerminalReject},
+		// DEMO2-4411-001 correction (D24411-01): the same numeric code on a
+		// venue-fault status is NOT the evidenced condition above -- it must
+		// stay UNKNOWN like any other 5xx, never forced terminal on the code
+		// number alone.
+		{"the same code on a venue fault (500)", http.StatusInternalServerError,
+			`{"code":-4411,"msg":"synthetic"}`, OrderUnknown},
+		{"the same code on a bad gateway (502)", http.StatusBadGateway,
+			`{"code":-4411,"msg":"synthetic"}`, OrderUnknown},
+		{"the same code on service unavailable (503)", http.StatusServiceUnavailable,
+			`{"code":-4411,"msg":"synthetic"}`, OrderUnknown},
 	}
 	for _, c := range cases {
 		f := newOrderFixture(t)

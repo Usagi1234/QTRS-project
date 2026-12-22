@@ -41,6 +41,7 @@ func runServe(ctx context.Context, args []string) error {
 	interval := fs.Duration("interval", 5*time.Second, "cycle interval (loopback-deps mode)")
 	at := fs.String("at", "", "fixed UTC instant for the loopback clock (RFC3339; loopback-deps mode)")
 	ready := fs.String("ready-file", "", "write the bound address here once serving (0600, refuses to overwrite)")
+	gapJournal := fs.String("gap-journal", "", "append recording failures to this JSONL file (production)")
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
 		return errors.New("invalid serve invocation")
@@ -83,7 +84,7 @@ func runServe(ctx context.Context, args []string) error {
 	if *bindings == "" {
 		return errors.New("-bindings is required for a production serve")
 	}
-	b, cycle, err := mvp.LoadServiceBindings(*bindings)
+	b, cycle, err := mvp.LoadServiceBindings(*bindings, !mvp.AsyncSubscriptionEnabled(cfg) && !mvp.RuleBasedEnabled(cfg))
 	if err != nil {
 		return err
 	}
@@ -129,6 +130,13 @@ func runServe(ctx context.Context, args []string) error {
 		mvp.ModelBinding{Model: b.GPT.Model, KeyEnv: b.GPT.KeyEnv, MaxUSDPerToken: b.GPT.MaxUSDPerToken},
 		mvp.ModelBinding{Model: b.Claude.Model, KeyEnv: b.Claude.KeyEnv, MaxUSDPerToken: b.Claude.MaxUSDPerToken})
 	if err != nil {
+		return err
+	}
+	proc.OnAsyncReady(func(name, addr string) {
+		logf("async callback listener %s bound at %s -- configure the OpenBot routine reply target to this address (or set ai.async_subscription.callback_listen for a fixed, pre-known address) before it is expected to answer", name, addr)
+	})
+	proc.OnDiagnostic(logf)
+	if err := proc.OnRecordingGap(*gapJournal, logf); err != nil {
 		return err
 	}
 	ln, err := net.Listen("tcp", b.Listen)

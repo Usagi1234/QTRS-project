@@ -13,6 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"qtrs/internal/demo"
 )
 
 // Execution and reconciliation.
@@ -192,6 +194,83 @@ func ClassifyVenueError(err error) VenueOutcome {
 	return VenueUnknown
 }
 
+// sanitizedUnknownReason turns a classified-UNKNOWN venue error into a short,
+// bounded tag fit for durable storage.
+//
+// It is built ONLY from fields that are structurally known to be free of
+// request material: an HTTP status code, the venue's own numeric error code,
+// or a fixed transport-stage label. It NEVER returns err.Error() or any other
+// free-form text from the error chain: a transport failure is, in general,
+// reported by Go's http client as a *url.Error, whose Error() method embeds
+// the request URL verbatim, and that is not provably free of a signed query
+// string merely because the error has already been classified as UNKNOWN.
+func sanitizedUnknownReason(err error) string {
+	var ve *demo.VenueError
+	if errors.As(err, &ve) {
+		return fmt.Sprintf("venue_http_%d_code_%d", ve.Status, ve.Code)
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "transport_deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "transport_cancelled"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "transport_timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "transport_dns_failed"
+	}
+	if errors.Is(err, demo.ErrOrderOutcomeUnknown) {
+		return "venue_outcome_unknown"
+	}
+	if errors.Is(err, ErrUnknownAck) {
+		return "unknown_ack"
+	}
+	return "unclassified_unknown"
+}
+
+// terminalRejectionStatus builds a short, bounded, already-sanitized status
+// for a typed entry rejection or local not-sent refusal, for storage in the
+// existing ENTRY_ACK row's status column.
+//
+// It is deliberately distinct in shape from a venue acceptance (a real venue
+// status like "FILLED"/"NEW") and from an UNKNOWN outcome
+// (sanitizedUnknownReason's own tags), so a reader can never confuse the
+// three. It never uses a *VenueRejection's free-form Message: that text is
+// built with %v over the underlying error, which is not provably free of
+// request material, for the same reason sanitizedUnknownReason never uses
+// err.Error(). A local refusal (VenueNotSent) is tagged NOT_SENT, never
+// REJECTED_*, because it never reached the venue at all.
+func terminalRejectionStatus(outcome VenueOutcome, err error) string {
+	switch outcome {
+	case VenueDefinitiveReject, VenueRetryable:
+		var rej *VenueRejection
+		code := 0
+		if errors.As(err, &rej) {
+			code = rej.Code
+		}
+		if outcome == VenueDefinitiveReject {
+			return fmt.Sprintf("REJECTED_TERMINAL|%d", code)
+		}
+		return fmt.Sprintf("REJECTED_RETRYABLE|%d", code)
+	default:
+		switch {
+		case errors.Is(err, ErrNotApproved):
+			return "NOT_SENT|not_approved"
+		case errors.Is(err, ErrInvalidQuote):
+			return "NOT_SENT|invalid_quote"
+		case errors.Is(err, ErrInvalidMarketData):
+			return "NOT_SENT|invalid_market_data"
+		case errors.Is(err, ErrDecimal):
+			return "NOT_SENT|decimal_error"
+		}
+		return "NOT_SENT|unclassified"
+	}
+}
+
 // activeOrderStatus reports whether a venue order status means the order is
 // still working. A CANCELED, FILLED, EXPIRED or REJECTED order protects
 // nothing, whatever it was acknowledged as when it was placed.
@@ -346,7 +425,20 @@ type Recorder interface {
 type OrderEventRecorder interface {
 	RecordSubmission(ctx context.Context, intentID, clientOrderID string, atUTC time.Time) error
 	RecordAcknowledgement(ctx context.Context, clientOrderID string, ack OrderAck, atUTC time.Time) error
-	RecordUnknownAcknowledgement(ctx context.Context, clientOrderID string, atUTC time.Time) error
+	// reason is a short, already-sanitized description of why the outcome
+	// is unknown (the classified venue/transport error), durably recorded
+	// alongside the row so an UNKNOWN entry stays diagnosable after this
+	// process exits, instead of only existing in the in-memory log.
+	RecordUnknownAcknowledgement(ctx context.Context, clientOrderID, reason string, atUTC time.Time) error
+	// RecordResolvedNotFoundFlat durably settles ONE entry whose acknowledgement
+	// was UNKNOWN: the venue's own lookup now reports no such order, and a
+	// complete reconciliation proves the account flat. It is deliberately NOT
+	// the same claim as a "no wire attempt" settlement (R7UE-01/02): a wire
+	// attempt for this identity genuinely happened, which is why the slot was
+	// AMBIGUOUS at all, so this never says otherwise. It is idempotent: an
+	// identity already resolved is a no-op, never a duplicate row.
+	RecordResolvedNotFoundFlat(ctx context.Context, intentID, clientOrderID string,
+		positionBaseQty float64, openOrdersForID int, atUTC time.Time) error
 }
 
 // ReconciliationRecorder is the OPTIONAL record of what the exchange actually
@@ -356,6 +448,76 @@ type ReconciliationRecorder interface {
 }
 
 // OrderAck is the venue's answer to a submission.
+// OrderOutcomeSummary is a session-scoped breakdown of every order identity
+// (entry, protective, exit or cancel) by its OWN LATEST durably recorded
+// outcome, built from the existing demo_order_events trail -- never a new
+// table, never a new event kind. The five named buckets are mutually
+// exclusive and sum to Attempted: an identity is counted exactly once, under
+// whichever bucket its latest event puts it in, so repeated ACKs,
+// reconciliations or a restart never double-count it.
+//
+// NotSent is kept separate from Rejected on purpose: a NOT_SENT identity (a
+// local pre-send refusal) never reached the venue at all, so folding it into
+// Rejected would fabricate a venue encounter that never happened.
+//
+// RESOLVED_NOT_FOUND_CURRENT_FLAT (R7UE-01/02) stays Unknown here: it proves
+// the venue currently holds nothing and a wire attempt genuinely happened,
+// never that the venue accepted or filled the order, so it must never move
+// into Accepted or Filled.
+type OrderOutcomeSummary struct {
+	Attempted int
+	Accepted  int
+	Rejected  int
+	NotSent   int
+	Unknown   int
+	Filled    int
+
+	// CancelAttempted/CancelSucceeded/CancelRejected/CancelUnknown are a
+	// SEPARATE breakdown of cancel OPERATIONS (CANCEL_SUBMITTED/CANCEL_ACK/
+	// CANCEL_ACK_UNKNOWN), never merged into the order identity's own
+	// Accepted/Rejected/Unknown/Filled bucket above. A cancellation targets
+	// an EXISTING order's own client_order_id: it is an operation on that
+	// identity, not a second order attempt, and whether the cancel itself
+	// succeeded, was rejected, or stayed unknown is a different fact from
+	// whatever the original order's own outcome is. CancelAttempted is the
+	// denominator the other three sum to.
+	CancelAttempted int
+	CancelSucceeded int
+	CancelRejected  int
+	CancelUnknown   int
+
+	// CancelNoSend counts CANCEL_ACK/CANCEL_ACK_UNKNOWN rows that resolve no
+	// outstanding CANCEL_SUBMITTED (the venue's "trial absent" path records
+	// CANCEL_ACK/NOT_FOUND with no preceding CANCEL_SUBMITTED and no wire
+	// mutation at all; a replayed/duplicate ACK with no fresh SUBMITTED also
+	// lands here). It is never folded into CancelAttempted: an attempt is a
+	// wire call that actually happened, and inferring one purely from an ACK
+	// row would overstate how many cancel requests were actually sent.
+	CancelNoSend int
+
+	// FillCoverageIncomplete is set when this session has at least one
+	// demo_fills row (a real venue fill) that could not be durably bound to
+	// any order identity: production's own fill recorder (DemoVenue.
+	// recordTrades -> PGStore.RecordFill) never knows a client_order_id, so
+	// a fill is bound by its proven venue_order_id instead -- and ONLY when
+	// exactly one order identity in this session claims that venue_order_id.
+	// An unclaimed or ambiguously-claimed (reused by more than one identity)
+	// venue_order_id is never guessed onto an order: that fill quantity is
+	// excluded from Filled above, and this flag says the summary is missing
+	// evidence rather than reporting a complete zero.
+	FillCoverageIncomplete bool
+
+	// CancelCoverageIncomplete is set when at least one cancel outcome row
+	// (CANCEL_ACK or CANCEL_ACK_UNKNOWN) could not be explained by a prior
+	// CANCEL_SUBMITTED for that client and was not the venue's own proven
+	// no-send evidence (CANCEL_ACK/NOT_FOUND) either -- it is folded into
+	// CancelUnknown above (never fabricated into CancelAttempted or
+	// CancelNoSend), but that means CancelAttempted is then a LOWER BOUND
+	// on actual wire cancel attempts, not a complete count: this flag says
+	// so explicitly, exactly like FillCoverageIncomplete does for fills.
+	CancelCoverageIncomplete bool
+}
+
 type OrderAck struct {
 	OrderID       int64
 	ClientOrderID string
@@ -501,6 +663,10 @@ type Reconciliation struct {
 
 // Engine runs one Demo MVP session.
 type Engine struct {
+	// settle bounds re-reads of a position that contradicts a known fill, and
+	// exitFilledUTC is when a full exit was last acknowledged (position_settle.go).
+	settle            positionSettle
+	exitFilledUTC     time.Time
 	entryOrderID      int64
 	reductions        map[string]reductionRef
 	reductionConflict bool
@@ -535,6 +701,13 @@ type Engine struct {
 	// AuditIncomplete records that at least one protective action could not be
 	// recorded. It is reported, never hidden.
 	AuditIncomplete []string
+	// gaps persists AuditIncomplete outside this process (audit_gaps.go).
+	gaps gapLedger
+	// leftoverSince is when own protection was first seen on a flat account.
+	leftoverSince time.Time
+	// entryGoneSince is when an ambiguous entry was first seen finished at the
+	// venue while the position read flat.
+	entryGoneSince time.Time
 	// Events is an ordered, human-readable trace of what the engine decided.
 	Events []string
 	// lastError is the most recent failure, reported by /status.
@@ -553,6 +726,31 @@ type Engine struct {
 	// recovered are non-entry operations with an unknown outcome read back at
 	// restart (R2-D).
 	recovered []UnresolvedIntent
+	// sessionFinalized is true once CloseSession has durably recorded THIS
+	// session's end. It is reset only by Start, so a session that closed
+	// itself automatically (stop or expiry, once flat) is never re-closed or
+	// re-notified on a later cycle, and /start after it opens a genuinely new
+	// session.
+	sessionFinalized bool
+	// sessionClosedFlat is true only when sessionFinalized was reached through
+	// the FLAT branch of CloseSession: no exposure and no residual entry
+	// order remain. An explicit handover also sets sessionFinalized (so it is
+	// never re-attempted), but leaves this false, since it can still carry
+	// live exposure under management — callers that need to know whether the
+	// session actually ended flat, rather than merely ended, must check this,
+	// not sessionFinalized alone.
+	sessionClosedFlat bool
+	// stoppedByCommand is true once the Owner's /stop has actually been
+	// issued (set only at Stop, the /stop command's call site), as opposed
+	// to a durable ControlStopped reached for an unrelated reason (a fresh
+	// restart that starts STOPPED by design to adopt an existing position,
+	// an incomplete audit, an identity block, and so on). Per the Owner's
+	// §4 requirement, a commanded /stop must eventually close out existing
+	// exposure WITHOUT requiring the AI, rather than hold it open
+	// indefinitely; those other ControlStopped causes must not — they are
+	// reconciling or awaiting a deliberate /start, not shutting down. It is
+	// reset only by Start, alongside sessionFinalized.
+	stoppedByCommand bool
 }
 
 // NewEngine builds an engine. The venue and the recorder are injected, so the
@@ -572,6 +770,7 @@ func NewEngine(cfg *Config, venue ExecutionVenue, rec Recorder, now func() time.
 		exposure: Exposure{State: SlotFree, Side: SideFlat},
 		// A restart begins STOPPED. Exposure is still reconciled and managed.
 		health: Health{ControlState: ControlStopped},
+		settle: positionSettleFor(venue),
 	}
 	if v, ok := venue.(*DemoVenue); ok {
 		v.reducing = e.reductionEvent
@@ -726,7 +925,7 @@ func (e *Engine) revalidateAtSubmission() error {
 // AMBIGUOUS slot is resolved and the only way capacity is released.
 func (e *Engine) Reconcile(ctx context.Context) (Reconciliation, error) {
 	r := Reconciliation{AtUTC: e.now().UTC()}
-	pos, err := e.venue.Position(ctx)
+	pos, err := e.readPosition(ctx)
 	if err != nil {
 		e.invalidateIncompleteRead(nil, r.AtUTC)
 		return r, fmt.Errorf("reconcile position: %w", err)
@@ -849,6 +1048,7 @@ func (e *Engine) Reconcile(ctx context.Context) (Reconciliation, error) {
 		}
 	}
 	r.FlatProven = pos.BaseQty <= 0 && working == 0
+	e.noteLeftovers(r)
 
 	// The exchange's own unrealized figure reaches the risk book here. r1 left
 	// the risk book at 0 while the venue showed -100, so the loss limits were
@@ -1081,6 +1281,9 @@ func (e *Engine) Start(ctx context.Context, sessionID string) (Reconciliation, e
 	}
 	e.health.ControlState = ControlStarted
 	e.health.SessionExpired = false
+	e.sessionFinalized = false
+	e.sessionClosedFlat = false
+	e.stoppedByCommand = false
 	e.accounting.SessionID = sessionID
 	e.accounting.SessionStartUTC = e.now().UTC()
 	// A NEW session starts with a clean SESSION base. The UTC-day base is NOT
@@ -1101,13 +1304,19 @@ func (e *Engine) Start(ctx context.Context, sessionID string) (Reconciliation, e
 	return r, nil
 }
 
-// Stop handles /stop: new entries stop immediately, exposure management does
-// NOT. Nothing is closed by /stop itself.
+// Stop sets the durable ControlStopped state. It is called from several
+// places beyond the Owner's own /stop command (an audit failure on /start,
+// EXT-001's terminal stage, shutdown safety, and more) — none of which mean
+// "the Owner asked to end this deployment", so Stop itself must never set
+// stoppedByCommand; only the /stop command's own call site (Controller.handle)
+// does that. new entries stop immediately; exposure management is unaffected
+// here — its own deterministic, AI-independent closure, when due, is driven
+// separately by stoppedByCommand/SessionExpired in the runtime's cycle.
 func (e *Engine) Stop() {
 	e.submitMu.Lock()
 	defer e.submitMu.Unlock()
 	e.health.ControlState = ControlStopped
-	e.logf("session stopped: new entries are blocked, exposure management continues")
+	e.logf("session stopped: new entries are blocked")
 }
 
 // CloseSession checks that a session may end: either confirmed flat with no
@@ -1129,10 +1338,13 @@ func (e *Engine) CloseSession(ctx context.Context, explicitHandover bool) error 
 	switch {
 	case flat:
 		e.health.ControlState = ControlStopped
+		e.sessionFinalized = true
+		e.sessionClosedFlat = true
 		e.logf("session closed flat: no exposure and no residual entry order")
 		return nil
 	case explicitHandover:
 		e.health.ControlState = ControlStopped
+		e.sessionFinalized = true
 		e.logf("session closed with an EXPLICIT HANDOVER: exposure %.8f and %d entry order(s) remain and "+
 			"stay under management", r.Position.BaseQty, len(r.EntryOrders))
 		return nil
@@ -1249,6 +1461,7 @@ func (e *Engine) OpenEntry(ctx context.Context, plan SubmissionPlan, gate Gate, 
 		e.health.ControlState = ControlStopped
 		return e.fail(ErrReconcileRequired)
 	}
+	e.exitFilledUTC = time.Time{}
 	ack, serr := e.venue.SubmitEntry(ctx, in)
 	e.accounting.RecordOrderAttempt(false)
 	// The send has happened. What it produced is recorded even when the
@@ -1261,7 +1474,7 @@ func (e *Engine) OpenEntry(ctx context.Context, plan SubmissionPlan, gate Gate, 
 		case VenueUnknown:
 			e.exposure.State = SlotAmbiguous
 			e.noteOrderEvent(rctx, "the UNKNOWN entry outcome", func(r OrderEventRecorder) error {
-				return r.RecordUnknownAcknowledgement(rctx, in.ClientOrderID, e.now().UTC())
+				return r.RecordUnknownAcknowledgement(rctx, in.ClientOrderID, sanitizedUnknownReason(serr), e.now().UTC())
 			})
 			e.logf("entry %s outcome UNKNOWN (%v): the slot is AMBIGUOUS, capacity is HELD, and the "+
 				"exchange must be read before any resend", in.ClientOrderID, serr)
@@ -1272,7 +1485,33 @@ func (e *Engine) OpenEntry(ctx context.Context, plan SubmissionPlan, gate Gate, 
 				"so the order may be live", ErrUnknownAck, serr)
 		case VenueDefinitiveReject, VenueRetryable, VenueNotSent:
 			// Only a TYPED venue answer, or proof that nothing was sent,
-			// releases the slot.
+			// releases the slot -- and only once that answer is itself
+			// DURABLE. A rejection released in memory only, with no
+			// terminal row distinct from an accepted ACK or an UNKNOWN
+			// outcome, is invisible to Recover after a restart: the
+			// submission row is the only trace, so the identity still
+			// looks unresolved (OEF-01).
+			outcome := ClassifyVenueError(serr)
+			status := terminalRejectionStatus(outcome, serr)
+			var recErr error
+			if rec, ok := e.recorder.(OrderEventRecorder); ok {
+				recErr = rec.RecordAcknowledgement(rctx, in.ClientOrderID, OrderAck{ClientOrderID: in.ClientOrderID, Status: status}, e.now().UTC())
+			}
+			if recErr != nil {
+				if _, pg := e.recorder.(*PGStore); pg {
+					e.health.DatabaseAvailable = false
+				}
+				e.AuditIncomplete = append(e.AuditIncomplete,
+					fmt.Sprintf("the typed rejection outcome for %s was not recorded: %v", in.ClientOrderID, recErr))
+				// The outcome is not durable: the slot stays HELD, exactly
+				// like an UNKNOWN acknowledgement, rather than being
+				// released on an answer a restart could not see.
+				e.exposure.State = SlotAmbiguous
+				e.logf("entry %s was refused (%v) but recording that outcome failed (%v); the slot is "+
+					"HELD, not released, until it is durable", in.ClientOrderID, serr, recErr)
+				return fmt.Errorf("%w: the venue refused the entry but recording that outcome failed (%v)",
+					ErrUnknownAck, recErr)
+			}
 			e.exposure = Exposure{State: SlotFree, Side: SideFlat}
 			e.persistedIntent = Intent{}
 			e.logf("entry %s was definitively refused (%v); the slot is released", in.ClientOrderID, serr)
@@ -1743,6 +1982,7 @@ func (e *Engine) exit(ctx context.Context, reason, auditKind string,
 			e.exposure.FilledBaseQty -= ack.FilledBaseQty
 			if e.exposure.FilledBaseQty <= 1e-12 {
 				e.exposure.FilledBaseQty = 0
+				e.exitFilledUTC = e.now().UTC()
 			}
 			// The exchange's own realized result, fees and funding for this
 			// close reach both accounting bases.
@@ -1910,15 +2150,48 @@ func (e *Engine) ResolveUnknownEntry(ctx context.Context, clientOrderID string) 
 			r.Notes = append(r.Notes, fmt.Sprintf(
 				"the history lookup found order %s with status %s and filled %.8f, so the send DID take "+
 					"effect", clientOrderID, orUnknown(o.Status), o.FilledBaseQty))
+			e.releaseFinishedEntry(r, o)
 		default:
-			if _, sim := e.venue.(*SimVenue); !sim {
+			// The lookup alone is not proof of absence: a real venue's
+			// client-order-id history can lag an order that was in fact
+			// accepted (R7-xx: a genuinely live "not found" answer, seen
+			// together with a flat position and no resting orders, was
+			// previously accepted ONLY for *SimVenue, so a real venue's
+			// proven-absent lookup blocked resolution forever even when
+			// reconciliation also proved flat). Any venue's "not found" is
+			// now combined with FlatProven -- BOTH order sources and the
+			// position read agreeing there is nothing -- before the slot is
+			// released; without that corroboration the send still stays
+			// UNKNOWN.
+			if !r.FlatProven {
 				return r, ErrUnknownAck
 			}
-			if r.FlatProven {
-				e.exposure = Exposure{State: SlotFree, Side: SideFlat}
+			// R7UE-01: releasing the slot in memory only, with the proof
+			// recorded nowhere, meant a crash right after this line forgot
+			// the resolution and a reviewer could not see it happened at
+			// all. The durable row is committed BEFORE the release, and a
+			// write failure blocks the release instead of silently losing
+			// it: the slot stays AMBIGUOUS, which is the safe direction.
+			if rec, ok := e.recorder.(OrderEventRecorder); ok {
+				if werr := rec.RecordResolvedNotFoundFlat(ctx, e.exposure.IntentID, clientOrderID,
+					r.Position.BaseQty, 0, e.now().UTC()); werr != nil {
+					e.logf("unknown entry %s NOT resolved: the not-found+flat record could not be "+
+						"committed (%v); the slot stays AMBIGUOUS", clientOrderID, werr)
+					return r, fmt.Errorf("%w: the resolution record could not be committed: %v",
+						ErrUnknownAck, werr)
+				}
 			}
+			e.exposure = Exposure{State: SlotFree, Side: SideFlat}
+			// R7UE-02A: this lookup and flat reconciliation prove only that
+			// nothing is found NOW; they are never proof that the original
+			// send never took effect historically (no fill, no closed
+			// position, no P&L entry). The historical send outcome stays
+			// genuinely UNKNOWN, matching RESOLVED_NOT_FOUND_CURRENT_FLAT.
 			r.Notes = append(r.Notes, fmt.Sprintf(
-				"the history lookup proves no order exists for client id %s", clientOrderID))
+				"the history lookup finds no order for client id %s, and reconciliation proves the "+
+					"venue currently flat; the historical send outcome remains unknown, and this "+
+					"current-flat resolution is durably recorded",
+				clientOrderID))
 		}
 	}
 	switch {
@@ -1928,8 +2201,8 @@ func (e *Engine) ResolveUnknownEntry(ctx context.Context, clientOrderID string) 
 	case found:
 		e.logf("unknown entry %s resolved: the order is resting at the venue", clientOrderID)
 	default:
-		e.logf("unknown entry %s resolved: no order and no exposure exist, so the send did NOT take effect",
-			clientOrderID)
+		e.logf("unknown entry %s resolved: no order and no exposure exist now, but whether the "+
+			"original send ever took effect stays unknown", clientOrderID)
 	}
 	return r, nil
 }

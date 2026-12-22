@@ -131,7 +131,7 @@ func TestXAUComposedSQLUnknownRestart(t *testing.T) {
 			must(db.OpenSession(ctx, in.SessionID, in.CreatedUTC, "test"))
 			must(db.CommitIntent(ctx, in))
 			must(db.RecordSubmission(ctx, in.IntentID, in.ClientOrderID, in.CreatedUTC))
-			must(db.RecordUnknownAcknowledgement(ctx, in.ClientOrderID, in.CreatedUTC))
+			must(db.RecordUnknownAcknowledgement(ctx, in.ClientOrderID, "transport error", in.CreatedUTC))
 			var entry synOrder
 			h.venue(func(v *SyntheticVenue) { entry = *v.orders[in.ClientOrderID] })
 			must(db.RecordEpisodeSettlements(ctx, "episode-"+in.IntentID, 0, true, h.rt.episodeSchedule, in.CreatedUTC))

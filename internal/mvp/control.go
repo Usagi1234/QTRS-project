@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Owner-scoped control surface: /start, /stop, /status.
@@ -34,6 +36,40 @@ var (
 	ErrWrongChannel   = errors.New("mvp: control commands are accepted from the configured channel only")
 	ErrUnknownCommand = errors.New("mvp: unknown control command")
 )
+
+// classifyDuplicateStartErr labels why the /start duplicate-check query
+// returned an error, so a false "duplicate or unverifiable start" refusal
+// (the query failed) can be told apart from an actual replay (seen == true)
+// in a log line, WITHOUT ever including the SQL text, the interaction id
+// argument, the DSN or any credential. Every branch here names only a
+// transport/connection SHAPE or a SQLSTATE code, never a value from the row
+// or the query.
+func classifyDuplicateStartErr(err error) string {
+	if err == nil {
+		return "none"
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "context-deadline-exceeded (the command_timeout budget ran out before the query returned)"
+	case errors.Is(err, context.Canceled):
+		return "context-canceled"
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return "sqlstate:" + pgErr.Code
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "conn busy"):
+		return "conn-busy (the shared connection was in use by another operation; see pgbounded.go serialization)"
+	case strings.Contains(msg, "conn closed"):
+		return "conn-closed"
+	case strings.Contains(msg, "conn uninitialized"):
+		return "conn-uninitialized"
+	default:
+		return "other (type " + fmt.Sprintf("%T", err) + ")"
+	}
+}
 
 // Command is one parsed control command.
 type Command struct {
@@ -76,26 +112,37 @@ type CommandResult struct {
 	Message   string          `json:"message,omitempty"`
 	Status    *StatusReport   `json:"status,omitempty"`
 	Reconcile *Reconciliation `json:"reconciliation,omitempty"`
+	// recorded is set when the command row was already committed with the
+	// session it started.
+	recorded bool
 }
 
 // StatusReport is the /status answer. It contains no credential, no account
 // identifier and no webhook URL.
 type StatusReport struct {
-	ControlState   string  `json:"control_state"`
-	SessionID      string  `json:"session_id,omitempty"`
-	SessionAgeSecs int64   `json:"session_age_seconds"`
-	SessionExpired bool    `json:"session_expired"`
-	TradingEnabled bool    `json:"trading_enabled_in_policy"`
-	SlotState      string  `json:"position_slot_state"`
-	Side           string  `json:"side"`
-	FilledBaseQty  float64 `json:"filled_base_qty"`
-	PendingBaseQty float64 `json:"pending_base_qty"`
-	Protected      bool    `json:"protection_covers_filled_qty"`
-	Unprotected    bool    `json:"emergency_unprotected"`
-	UnprotectedFor string  `json:"unprotected_for,omitempty"`
-	NetQuote       float64 `json:"net_quote_after_fees_and_funding"`
-	LossQuote      float64 `json:"loss_quote_session"`
-	DailyLossQuote float64 `json:"loss_quote_utc_day"`
+	ControlState   string `json:"control_state"`
+	SessionID      string `json:"session_id,omitempty"`
+	SessionAgeSecs int64  `json:"session_age_seconds"`
+	SessionExpired bool   `json:"session_expired"`
+	// SessionFinalized and SessionClosedFlat distinguish, in STRUCTURED
+	// state rather than only a log line, whether this session's outcome is
+	// still undecided, a genuine flat close (no exposure, no residual entry
+	// order), or an EXPLICIT HANDOVER that still carries live exposure
+	// under management elsewhere. A caller must never read SessionFinalized
+	// alone as "closed out" — check SessionClosedFlat too.
+	SessionFinalized  bool    `json:"session_finalized"`
+	SessionClosedFlat bool    `json:"session_closed_flat"`
+	TradingEnabled    bool    `json:"trading_enabled_in_policy"`
+	SlotState         string  `json:"position_slot_state"`
+	Side              string  `json:"side"`
+	FilledBaseQty     float64 `json:"filled_base_qty"`
+	PendingBaseQty    float64 `json:"pending_base_qty"`
+	Protected         bool    `json:"protection_covers_filled_qty"`
+	Unprotected       bool    `json:"emergency_unprotected"`
+	UnprotectedFor    string  `json:"unprotected_for,omitempty"`
+	NetQuote          float64 `json:"net_quote_after_fees_and_funding"`
+	LossQuote         float64 `json:"loss_quote_session"`
+	DailyLossQuote    float64 `json:"loss_quote_utc_day"`
 	// RealizedQuote, UnrealizedQuote, FeesQuote and FundingQuote are reported
 	// separately, because "the loss" is not one number and an Owner deciding
 	// whether to continue needs to see which part moved.
@@ -104,10 +151,50 @@ type StatusReport struct {
 	FeesQuote       float64 `json:"fees_quote_session"`
 	FundingQuote    float64 `json:"funding_quote_session"`
 
-	OrdersToday           int      `json:"orders_today_all_attempts"`
-	OrdersSession         int      `json:"orders_session_all_attempts"`
-	EntryOrdersSession    int      `json:"entry_orders_session"`
-	ProtectiveOrdersSess  int      `json:"protective_orders_session"`
+	// OrdersSession ("orders_session_all_attempts") is EVERY mutation attempt
+	// this session, including cancel operations (accounting.RecordOrderAttempt
+	// counts a cancel submission too) -- it is a count of ATTEMPTS, not of
+	// order identities. OrdersSessionOutcomesKnown below is a DIFFERENT,
+	// smaller denominator: the number of distinct ORDER IDENTITIES (entry,
+	// protection, exit -- never a cancel operation itself) this session whose
+	// own latest outcome is durably known. The two numbers are expected to
+	// differ whenever a cancel was attempted; CancelOpsSession reports that
+	// difference explicitly instead of leaving it unexplained.
+	OrdersToday          int `json:"orders_today_all_attempts"`
+	OrdersSession        int `json:"orders_session_all_attempts"`
+	EntryOrdersSession   int `json:"entry_orders_session"`
+	ProtectiveOrdersSess int `json:"protective_orders_session"`
+	// AcceptedSession, RejectedSession, NotSentSession, UnknownSession and
+	// FilledSession are a session-scoped breakdown of OrdersSessionOutcomesKnown
+	// by each order identity's OWN LATEST durably recorded outcome (OEF-02):
+	// mutually exclusive buckets that sum to OrdersSessionOutcomesKnown, never
+	// to OrdersSession itself (see above). A MemoryStore-backed run, or a
+	// query failure, reports all-zero here; that is NOT the same as zero
+	// orders. A historical RESOLVED_* outcome (R7UE-01/02) is always counted
+	// Unknown, never Accepted or Filled; a local pre-send refusal is NotSent,
+	// never Rejected, because it never reached the venue.
+	OrdersSessionOutcomesKnown int `json:"orders_session_outcomes_known"`
+	AcceptedSession            int `json:"accepted_session"`
+	RejectedSession            int `json:"rejected_session"`
+	NotSentSession             int `json:"not_sent_session"`
+	UnknownSession             int `json:"unknown_session"`
+	FilledSession              int `json:"filled_session"`
+	// CancelOpsSession/CancelSucceededSession/CancelRejectedSession/
+	// CancelUnknownSession are a SEPARATE breakdown of cancel OPERATIONS, not
+	// of order identities: cancelling an order never changes that order's own
+	// Accepted/Rejected/Unknown/Filled bucket above, so whether the cancel
+	// itself succeeded, was rejected, or never resolved is reported here
+	// instead. CancelOpsSession is the denominator the other three sum to.
+	CancelOpsSession       int `json:"cancel_operations_session"`
+	CancelSucceededSession int `json:"cancel_succeeded_session"`
+	CancelRejectedSession  int `json:"cancel_rejected_session"`
+	CancelUnknownSession   int `json:"cancel_unknown_session"`
+	// CancelNoSendSession counts cancel ACKs that resolved no outstanding
+	// wire attempt (the venue's no-send "trial absent" NOT_FOUND path, or a
+	// replayed/duplicate ACK). It is NOT part of CancelOpsSession's
+	// denominator: CancelOpsSession only counts rows proving a wire attempt
+	// actually happened, so this stays a separate, additive count.
+	CancelNoSendSession   int      `json:"cancel_no_send_session"`
 	AICallsToday          int      `json:"ai_calls_today"`
 	AITokensToday         int      `json:"ai_tokens_today"`
 	AICostUSDToday        float64  `json:"ai_cost_usd_today"`
@@ -399,6 +486,7 @@ func (c *Controller) applyQueuedStop(cmd Command) {
 
 // handleLocked runs one command with the serial lock held.
 func (c *Controller) handleLocked(ctx context.Context, cmd Command) CommandResult {
+	defer c.engine.flushAuditGaps(ctx)
 	db, _ := c.engine.recorder.(*PGStore)
 	if db != nil && cmd.InteractionID == "" {
 		return CommandResult{Refusal: "interaction id required"}
@@ -406,12 +494,26 @@ func (c *Controller) handleLocked(ctx context.Context, cmd Command) CommandResul
 	if db != nil && cmd.InteractionID != "" && strings.TrimPrefix(strings.ToLower(cmd.Name), "/") == "start" {
 		var seen bool
 		if err := db.db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM demo_control_commands WHERE interaction_id=$1)", cmd.InteractionID).Scan(&seen); err != nil || seen {
+			if err != nil {
+				// Sanitized classification only: no SQL text, no argument
+				// value (the interaction id itself is not a secret but is
+				// still withheld here), no DSN, no credential. This exists so
+				// a real refusal can be told apart from an actual replay
+				// (seen == true, a committed row really exists) without
+				// ever needing to log anything sensitive -- see
+				// classifyDuplicateStartErr.
+				c.engine.logf("control /start duplicate-check query failed (not a replay finding): %s", classifyDuplicateStartErr(err))
+			}
 			return CommandResult{Refusal: "duplicate or unverifiable start"}
 		}
 	}
 	res := c.handle(ctx, cmd)
-	if db != nil && cmd.InteractionID != "" {
-		if err := db.RecordCommand(ctx, cmd, res, false); err != nil {
+	if db != nil && cmd.InteractionID != "" && !res.recorded {
+		// The command already took effect, so its record is not dropped because
+		// the reply deadline ran out while it was being applied.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultSQLOperationTimeout)
+		defer cancel()
+		if err := db.RecordCommand(rctx, cmd, res, false); err != nil {
 			c.engine.auditFailure("control")
 			if res.Command == "/start" {
 				c.engine.Stop()
@@ -498,6 +600,13 @@ func (c *Controller) handle(ctx context.Context, cmd Command) CommandResult {
 			res.Status = &st
 			return c.remember(key, res)
 		}
+		// A new session id would orphan the previous session's record while its
+		// entry is still being settled after a restart.
+		if st := c.engine.exposure.State; c.engine.accounting.SessionID != "" && !c.engine.sessionFinalized &&
+			(st == SlotAmbiguous || st == SlotClosing) {
+			res.Refusal = "the previous session is still being settled with the exchange; try /start again in a minute"
+			return res
+		}
 		if c.startInventory != nil {
 			if err := c.startInventory(ctx); err != nil {
 				res.Refusal = err.Error()
@@ -507,12 +616,8 @@ func (c *Controller) handle(ctx context.Context, cmd Command) CommandResult {
 		sessionID := fmt.Sprintf("demo-%s", c.now().UTC().Format("20060102T150405Z"))
 		// An emergency halt is cleared ONLY here, by a deliberate Owner
 		// command. The decision loop can never clear it for itself.
-		if db, ok := c.engine.recorder.(*PGStore); ok {
+		if _, ok := c.engine.recorder.(*PGStore); ok {
 			sessionID = fmt.Sprintf("demo-%d", c.now().UnixNano())
-			if err := db.OpenSession(ctx, sessionID, c.now(), ""); err != nil {
-				res.Refusal = "session recording unavailable"
-				return res
-			}
 		}
 		halted := c.engine.EmergencyHaltReason()
 		c.engine.ClearEmergencyHalt()
@@ -532,13 +637,34 @@ func (c *Controller) handle(ctx context.Context, cmd Command) CommandResult {
 			"orphan) were reconciled first", sessionID)
 		st := c.Status(ctx)
 		res.Status = &st
+		if db, ok := c.engine.recorder.(*PGStore); ok {
+			// The session, its policy and this command are committed together,
+			// and only after the reconciliation succeeded. The serial lock is
+			// held, so no cycle can trade before this returns. Leverage and
+			// margin type are one fixed value per deployment, so they are
+			// anchored here once instead of on every row.
+			policy := fmt.Sprintf(
+				"symbol=%s leverage=%v margin_type=%s hedge_mode=%v config_version=%s",
+				c.cfg.Account.Symbol, *c.cfg.Account.ExpectedLeverage, c.cfg.Account.ExpectedMarginType,
+				*c.cfg.Account.ExpectedHedgeMode, c.cfg.ConfigVersion)
+			if err := db.StartSession(ctx, sessionID, c.now(), policy, cmd, res); err != nil {
+				return c.startNotRecorded(ctx, err, halted)
+			}
+			res.recorded = true
+		}
 		return c.remember(key, res)
 
 	case "stop":
-		// Idempotent, and it never disables exposure management.
+		// Idempotent. Per the Owner's §4 requirement, /stop does not merely
+		// pause: it drives any existing exposure to a safe, deterministic
+		// close WITHOUT requiring the AI. stoppedByCommand is set ONLY here —
+		// at the Owner's own command — never by Engine.Stop's many other,
+		// unrelated callers (an audit failure, EXT-001, shutdown safety),
+		// none of which mean "the deployment is over".
 		c.engine.Stop()
+		c.engine.stoppedByCommand = true
 		res.Accepted = true
-		res.Message = "new entries are blocked; protection, exits and the emergency flatten remain active"
+		res.Message = "new entries are blocked; the exposure will be managed to a safe, deterministic close"
 		st := c.Status(ctx)
 		res.Status = &st
 		return c.remember(key, res)
@@ -568,6 +694,34 @@ func (c *Controller) handle(ctx context.Context, cmd Command) CommandResult {
 	}
 }
 
+// startNotRecorded undoes a /start whose record did not commit.
+func (c *Controller) startNotRecorded(ctx context.Context, err error, halted string) CommandResult {
+	e := c.engine
+	e.Stop()
+	e.haltReason = halted
+	res := CommandResult{Command: "/start", recorded: true}
+	if errors.Is(err, errStartOutcomeUnknown) {
+		// A STARTED session may exist. Entries stay blocked until a restart
+		// reads the database back.
+		e.auditFailure("control")
+		res.Refusal = "session recording outcome unknown; not started, restart the service before trying again"
+	} else {
+		// Proven: nothing was written, so nothing is missing and /start can be
+		// sent again.
+		e.accounting.SessionID, e.accounting.SessionStartUTC = "", time.Time{}
+		e.lastError = "session start not recorded: " + classifyDuplicateStartErr(err)
+		if e.gaps.logf != nil {
+			e.gaps.logf("/start refused: the session could not be recorded (%s); nothing was written",
+				classifyDuplicateStartErr(err))
+		}
+		res.Refusal = "session recording unavailable; nothing was started or recorded. Send /start again; " +
+			"if this repeats, restart the service"
+	}
+	st := c.Status(ctx)
+	res.Status = &st
+	return res
+}
+
 // Status builds the /status answer, including why a new entry is currently
 // refused and the standing invariant that exposure management is never off.
 func (c *Controller) Status(ctx context.Context) StatusReport {
@@ -588,6 +742,8 @@ func (c *Controller) Status(ctx context.Context) StatusReport {
 		ControlState:            h.ControlState,
 		SessionID:               acc.SessionID,
 		SessionExpired:          h.SessionExpired,
+		SessionFinalized:        e.sessionFinalized,
+		SessionClosedFlat:       e.sessionClosedFlat,
 		TradingEnabled:          *c.cfg.TradingEnabled,
 		SlotState:               string(exp.State),
 		Side:                    string(exp.Side),
@@ -649,6 +805,37 @@ func (c *Controller) Status(ctx context.Context) StatusReport {
 	}
 	if p := e.Prerequisites(); !p.ReconciledUTC.IsZero() {
 		st.LastReconcileUTC = p.ReconciledUTC.UTC().Format(time.RFC3339)
+	}
+	if pg, ok := e.recorder.(*PGStore); ok && acc.SessionID != "" {
+		if sum, serr := pg.OrderOutcomeSummaryForSession(ctx, acc.SessionID); serr == nil {
+			st.OrdersSessionOutcomesKnown = sum.Attempted
+			st.AcceptedSession = sum.Accepted
+			st.RejectedSession = sum.Rejected
+			st.NotSentSession = sum.NotSent
+			st.UnknownSession = sum.Unknown
+			st.FilledSession = sum.Filled
+			st.CancelOpsSession = sum.CancelAttempted
+			st.CancelSucceededSession = sum.CancelSucceeded
+			st.CancelRejectedSession = sum.CancelRejected
+			st.CancelUnknownSession = sum.CancelUnknown
+			st.CancelNoSendSession = sum.CancelNoSend
+			if sum.FillCoverageIncomplete {
+				st.AuditIncomplete = append(st.AuditIncomplete,
+					"a durable venue fill in this session could not be bound to any order "+
+						"identity (no, or more than one, order claims its venue_order_id); "+
+						"it is excluded from filled_session rather than guessed onto an order")
+			}
+			if sum.CancelCoverageIncomplete {
+				st.AuditIncomplete = append(st.AuditIncomplete,
+					"a cancel acknowledgement in this session could not be explained by a prior "+
+						"wire attempt and is not the venue's own no-send evidence either; it is "+
+						"folded into cancel_unknown_session, so cancel_operations_session is a "+
+						"lower bound, not a complete count")
+			}
+		} else {
+			st.AuditIncomplete = append(st.AuditIncomplete,
+				fmt.Sprintf("the session order-outcome summary could not be read: %v", serr))
+		}
 	}
 	st.AsOfUTC = c.now().UTC().Format(time.RFC3339)
 	cp := st

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -71,6 +72,20 @@ var demoTables = []string{
 	"demo_ai_calls", "demo_fills", "demo_income_events", "demo_control_commands", "demo_position_episodes",
 }
 
+// demoSnapshotIndicatorColumns are the 6 columns the indicator persistence
+// fix added to demo_snapshots (DMVP-Section-11, SDM-03). They are the ONE
+// part of the schema this repository can write to without the table itself
+// being missing: `CREATE TABLE IF NOT EXISTS` in the draft migration never
+// adds a column to a table that was already installed from an OLDER copy of
+// the same draft, so table presence alone proves nothing about them. Listed
+// here, by name, so VerifySchema can tell "table missing" (apply the
+// migration) apart from "table present but stale" (apply an additive
+// ALTER, never assumed and never run by this repository) instead of letting
+// the gap surface later as an opaque INSERT failure mid-session.
+var demoSnapshotIndicatorColumns = []string{
+	"sma_fast", "sma_slow", "atr", "rsi", "last_bar_range_bps", "trend_sign",
+}
+
 // PGStore is the pgx-backed Store.
 type PGStore struct {
 	db PGConn
@@ -84,6 +99,8 @@ type PGStore struct {
 	// store to back an engine that sends to a SIMULATED venue. It is set only
 	// by NewRollbackFixtureStore and never by production composition.
 	AllowFixtureSends bool
+	// lastWriteErr is the sanitized class of the latest failed write (a string).
+	lastWriteErr atomic.Value
 	// PolicyVersion is recorded with each session.
 	PolicyVersion string
 	// Writes counts statements that actually committed, so a report can state a
@@ -162,12 +179,59 @@ func (s *PGStore) VerifySchema(ctx context.Context) error {
 		return fmt.Errorf("%w: %s. This repository does not create tables; apply the approved "+
 			"migration to the approved target first", ErrSchemaMissing, strings.Join(missing, ", "))
 	}
+	return s.verifySnapshotIndicatorColumns(ctx)
+}
+
+// verifySnapshotIndicatorColumns is the column-level half of the schema
+// check (SDM-03). demo_snapshots existing is not enough: a target that
+// installed an EARLIER copy of the draft migration, before the indicator
+// columns were added, has the table but not these columns, and
+// RecordSnapshot's INSERT would otherwise be the first thing to discover
+// that, mid-session, as an opaque "column does not exist". This read is
+// metadata-only (information_schema), exactly like the table check above,
+// and never ALTERs or assumes anything about a target it has not read.
+func (s *PGStore) verifySnapshotIndicatorColumns(ctx context.Context) error {
+	rows, err := s.db.Query(ctx, `
+		SELECT column_name
+		  FROM information_schema.columns
+		 WHERE table_schema = current_schema()
+		   AND table_name = 'demo_snapshots'
+		   AND column_name = ANY($1)`, demoSnapshotIndicatorColumns)
+	if err != nil {
+		return fmt.Errorf("mvp: the schema check failed: %w", err)
+	}
+	defer rows.Close()
+	found := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		found[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var missing []string
+	for _, c := range demoSnapshotIndicatorColumns {
+		if !found[c] {
+			missing = append(missing, c)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: demo_snapshots is missing column(s) %s. The table exists but was installed "+
+			"from an OLDER copy of the draft migration, before these columns were added; this repository "+
+			"never ALTERs a table itself, so an additive migration (ADD COLUMN IF NOT EXISTS, never a "+
+			"rewrite of the original draft) must be applied to THIS target before recording resumes",
+			ErrSchemaMissing, strings.Join(missing, ", "))
+	}
 	return nil
 }
 
 func (s *PGStore) exec(ctx context.Context, sql string, args ...any) error {
 	tag, err := s.db.Exec(ctx, sql, args...)
 	if err != nil {
+		s.noteWriteFailure(err)
 		return translatePGError(err)
 	}
 	s.Writes += int(tag.RowsAffected())
@@ -317,7 +381,11 @@ func (s *PGStore) CommitIntent(ctx context.Context, in Intent) error {
 	if s.fixture {
 		return s.exec(ctx, statement, args...)
 	}
-	return s.commitOwn(ctx, statement, args...)
+	err = s.commitOwn(ctx, statement, args...)
+	if err != nil {
+		s.noteWriteFailure(err)
+	}
+	return err
 }
 
 // commitOwn runs ONE statement in the store's OWN transaction and returns only
@@ -423,9 +491,418 @@ func (s *PGStore) RecordAcknowledgement(ctx context.Context, clientOrderID strin
 
 // RecordUnknownAcknowledgement records that the outcome is NOT KNOWN. This row
 // is what makes an uncertain send recoverable rather than a mystery.
-func (s *PGStore) RecordUnknownAcknowledgement(ctx context.Context, clientOrderID string,
+//
+// reason is the already-sanitized, already-classified error that caused the
+// UNKNOWN outcome (see ClassifyVenueError's callers), stored in the existing
+// status column so it survives this process exiting: without it, the only
+// place the cause ever appeared was the in-memory log, which a restart loses
+// (the gap identified while investigating session demo-1797858436929858000 /
+// client qtrs-short-1797859894513250000, whose ENTRY_ACK_UNKNOWN row carries
+// no cause at all).
+func (s *PGStore) RecordUnknownAcknowledgement(ctx context.Context, clientOrderID, reason string,
 	atUTC time.Time) error {
-	return s.recordOrderEvent(ctx, "", clientOrderID, "ENTRY_ACK_UNKNOWN", "", nil, nil, atUTC)
+	return s.recordOrderEvent(ctx, "", clientOrderID, "ENTRY_ACK_UNKNOWN", reason, nil, nil, atUTC)
+}
+
+// classifyOrderOutcomeRow buckets ONE order identity's latest recorded
+// event, PLUS any durable fill quantity proven for it (its own ack's
+// filled_base_quantity added to demo_fills, by the caller), into exactly one
+// OrderOutcomeSummary category.
+//
+// Proven fill evidence is checked FIRST and wins over every status string:
+// a later cancellation, or a terse ACK status, never erases a durable fill
+// that already happened (the "accepted order then cancel" and "partial fill
+// then cancel" cases). It never reclassifies a historical UNKNOWN as
+// accepted: a RESOLVED_* status (R7UE-01/02) only proves a later lookup,
+// never the original outcome -- UNLESS a real fill was separately proven,
+// in which case the fill evidence (not the resolved-flat status) is what
+// decides it.
+//
+// status is matched against what PRODUCTION actually writes, not only this
+// package's own synthesized tags: DemoVenue.send and CancelOrder write a
+// bare "REJECTED" (venue_demo.go), while OpenEntry's typed-rejection path
+// (terminalRejectionStatus) writes "REJECTED_TERMINAL|<code>" or
+// "REJECTED_RETRYABLE|<code>" -- both must classify as rejected.
+func classifyOrderOutcomeRow(kind, status string, filledBaseQty float64) string {
+	if filledBaseQty > 0 {
+		return "filled"
+	}
+	switch {
+	case strings.HasSuffix(kind, "_ACK_UNKNOWN"), strings.HasSuffix(kind, "_SUBMITTED"):
+		return "unknown"
+	case strings.HasSuffix(kind, "_ACK"):
+		switch {
+		case strings.HasPrefix(status, "RESOLVED_"):
+			return "unknown"
+		case status == "REJECTED", strings.HasPrefix(status, "REJECTED_"):
+			return "rejected"
+		case strings.HasPrefix(status, "NOT_SENT"):
+			return "not_sent"
+		case strings.Contains(strings.ToUpper(status), "FILLED"):
+			return "filled"
+		default:
+			return "accepted"
+		}
+	default:
+		return "unknown"
+	}
+}
+
+// classifyCancelOutcomeRow buckets ONE cancel OPERATION's latest recorded
+// event (venue_demo.go's CancelOrder) into exactly one cancel-outcome
+// category, kept separate from classifyOrderOutcomeRow's own order-identity
+// bucket: "NOT_FOUND" is counted as a successful cancel because it is the
+// state the caller wanted (nothing left to cancel, see CancelOrder), never
+// as a rejection or an order outcome.
+func classifyCancelOutcomeRow(kind, status string) string {
+	switch kind {
+	case "CANCEL_ACK":
+		switch status {
+		case "CANCELED", "NOT_FOUND":
+			return "succeeded"
+		case "REJECTED":
+			return "rejected"
+		default:
+			return "unknown"
+		}
+	default: // CANCEL_SUBMITTED or CANCEL_ACK_UNKNOWN with no later resolution
+		return "unknown"
+	}
+}
+
+// OrderOutcomeSummaryForSession builds the session-scoped attempted/accepted/
+// rejected/unknown/filled breakdown (OEF-02) from the EXISTING
+// demo_order_events and demo_fills trail, across the entry, protection and
+// exit families. Entry events are scoped by client_order_id, because an
+// ENTRY_ACK/ENTRY_ACK_UNKNOWN row is written with intent_id NULL (see
+// RecordAcknowledgement/RecordUnknownAcknowledgement) and so can never join
+// demo_entry_intents through intent_id; the other families ARE scoped
+// through intent_id, exactly as recoverOperations already does. The CTE is
+// named "order_scoped" (not "entry_scoped"): its second UNION ALL branch
+// already includes the protection and exit families too, through intent_id.
+//
+// CANCEL_* rows are EXCLUDED from the identity's own latest-status pick: a
+// cancellation targets an EXISTING order's client_order_id (it is an
+// operation on that identity, not a new order attempt), so including it
+// would let a later CANCEL_ACK overwrite -- and so lose -- the original
+// order's own accepted/rejected/unknown outcome from this summary
+// (a cancelled order is still exactly as accepted, or as filled, as it ever
+// was; cancellation never erases that). The identity itself is still
+// counted exactly once, from its OWN family's latest non-cancel row. The
+// cancel operation's OWN outcome is not discarded, though -- it is counted
+// separately, below, into CancelAttempted/CancelSucceeded/CancelRejected/
+// CancelUnknown/CancelNoSend, so a cancel that failed or never resolved is
+// still visible.
+//
+// demo_fills is matched to an order identity two ways, neither of which
+// trusts a single row in isolation:
+//
+//   - A fill WITH a client_order_id (the test/seed path) is attributed to
+//     that identity ONLY when this session's own latest row for that exact
+//     client_order_id also carries the fill's OWN symbol -- the client being
+//     known to this session is not proof that a fill naming a DIFFERENT
+//     symbol belongs to it, even before any venue_order_id is ever proven for
+//     that identity. Beyond that, it is attributed UNLESS it conflicts with
+//     proven evidence: if that same client_order_id has its OWN
+//     durably-proven venue_order_id (from ANY of
+//     its own historical rows, not just its latest one -- an ACK's
+//     venue_order_id never changes, so an earlier proven value must not be
+//     lost just because a later event in the same identity's trail happens
+//     not to carry one) and it differs from this fill's venue_order_id, or if
+//     ANY other client_order_id anywhere also carries this fill's exact
+//     (venue_order_id, symbol) pair, the fill is NOT guessed onto the row's
+//     stated client_order_id -- it is left unattributed and surfaces through
+//     FillCoverageIncomplete instead.
+//   - A fill with NO client_order_id (production's real path --
+//     DemoVenue.recordTrades -> PGStore.RecordFill never sets one) is matched
+//     by (venue_order_id, symbol) against this SESSION's own proven history,
+//     but ONLY when that exact (venue_order_id, symbol) pair is claimed by
+//     exactly one client_order_id GLOBALLY, across every session -- not just
+//     within this one. Two different sessions whose own order identities
+//     happen to share the same venue_order_id are a genuine ownership
+//     conflict; checking only the current session's own rows can never see
+//     that and would wrongly award the fill. An ambiguous or reused
+//     venue_order_id is never guessed onto an order.
+//
+// Either way the matched quantity is added to that identity's own
+// ack-reported filled_base_quantity, so a partial fill recorded by a LATER
+// reconciliation -- including one recorded after the order was cancelled --
+// still counts as Filled: proven fill evidence is never lost to a cancel or
+// to a terse ACK status (see classifyOrderOutcomeRow). A fill row matched by
+// client_order_id and one matched by venue_order_id can never be the same
+// row (the match is partitioned by whether the row's own client_order_id is
+// NULL), so a fill is never counted twice.
+//
+// Only the LATEST non-cancel row per client_order_id is read for the row's
+// own kind/status/filled_base_quantity, so a retried reconciliation or a
+// restart never double-counts an identity's own outcome.
+func (s *PGStore) OrderOutcomeSummaryForSession(ctx context.Context, sessionID string) (OrderOutcomeSummary, error) {
+	var out OrderOutcomeSummary
+	if strings.TrimSpace(sessionID) == "" {
+		return out, nil
+	}
+	const identityCTEs = `
+		WITH order_scoped AS (
+			SELECT e.client_order_id, e.kind, e.status, e.filled_base_quantity, e.event_id,
+			       e.venue_order_id, i.symbol
+			  FROM demo_order_events e JOIN demo_entry_intents i ON i.client_order_id = e.client_order_id
+			 WHERE e.kind LIKE 'ENTRY\_%' ESCAPE '\' AND e.kind NOT LIKE 'CANCEL\_%' ESCAPE '\'
+			       AND i.session_id = $1
+			 UNION ALL
+			SELECT e.client_order_id, e.kind, e.status, e.filled_base_quantity, e.event_id,
+			       e.venue_order_id, i.symbol
+			  FROM demo_order_events e JOIN demo_entry_intents i ON i.intent_id = e.intent_id
+			 WHERE e.kind NOT LIKE 'ENTRY\_%' ESCAPE '\' AND e.kind NOT LIKE 'CANCEL\_%' ESCAPE '\'
+			       AND i.session_id = $1
+		), latest AS (
+			SELECT DISTINCT ON (client_order_id) client_order_id, kind,
+			       COALESCE(status, '') AS status, COALESCE(filled_base_quantity, 0) AS filled_base_quantity,
+			       symbol
+			  FROM order_scoped
+			 ORDER BY client_order_id, event_id DESC
+		), order_venue AS (
+			-- Each identity's OWN proven venue_order_id, from ANY of its own
+			-- historical rows -- not just its latest one. distinct_venues
+			-- counts how many DIFFERENT venue_order_id values that SAME
+			-- client_order_id has ever had; when it is more than one, the
+			-- client's own history is self-conflicting (e.g. a stale or
+			-- replayed ACK carrying a different venue_order_id than the one
+			-- already proven), and MAX would silently pick one of the two
+			-- contradicting values as if it were the client's unique proven
+			-- identity. Callers must fail closed on distinct_venues > 1
+			-- instead of trusting the MAX.
+			SELECT client_order_id, MAX(venue_order_id) AS venue_order_id, MAX(symbol) AS symbol,
+			       COUNT(DISTINCT venue_order_id) AS distinct_venues
+			  FROM order_scoped
+			 WHERE venue_order_id IS NOT NULL
+			 GROUP BY client_order_id
+		), global_scoped AS (
+			-- The SAME identity/venue mapping, WITHOUT the session filter: used
+			-- only to detect a venue_order_id claimed by more than one distinct
+			-- client_order_id anywhere, including in a different session.
+			SELECT e.client_order_id, e.venue_order_id, i.symbol
+			  FROM demo_order_events e JOIN demo_entry_intents i ON i.client_order_id = e.client_order_id
+			 WHERE e.kind LIKE 'ENTRY\_%' ESCAPE '\' AND e.kind NOT LIKE 'CANCEL\_%' ESCAPE '\'
+			 UNION ALL
+			SELECT e.client_order_id, e.venue_order_id, i.symbol
+			  FROM demo_order_events e JOIN demo_entry_intents i ON i.intent_id = e.intent_id
+			 WHERE e.kind NOT LIKE 'ENTRY\_%' ESCAPE '\' AND e.kind NOT LIKE 'CANCEL\_%' ESCAPE '\'
+		), global_claims AS (
+			SELECT venue_order_id, symbol, COUNT(DISTINCT client_order_id) AS claimants
+			  FROM global_scoped
+			 WHERE venue_order_id IS NOT NULL
+			 GROUP BY venue_order_id, symbol
+		), venue_identity AS (
+			SELECT ov.client_order_id, ov.venue_order_id, ov.symbol
+			  FROM order_venue ov
+			  JOIN global_claims gc ON gc.venue_order_id = ov.venue_order_id AND gc.symbol = ov.symbol
+			 WHERE gc.claimants = 1 AND ov.distinct_venues = 1
+		), fills_scoped AS (
+			SELECT client_order_id AS fc, venue_order_id AS fv, symbol AS fsym, base_quantity AS qty
+			  FROM demo_fills
+			 WHERE session_id = $1
+		), fills_resolved AS (
+			SELECT fs.qty,
+			       CASE
+			         WHEN fs.fc IS NOT NULL THEN
+			           CASE
+			             WHEN NOT EXISTS (
+			                    SELECT 1 FROM latest ll
+			                     WHERE ll.client_order_id = fs.fc AND ll.symbol = fs.fsym
+			                  ) THEN NULL
+			             WHEN ov.distinct_venues > 1 THEN NULL
+			             WHEN ov.venue_order_id IS NOT NULL
+			                  AND (ov.venue_order_id <> fs.fv OR ov.symbol <> fs.fsym) THEN NULL
+			             WHEN EXISTS (
+			                    SELECT 1 FROM global_scoped x
+			                     WHERE x.venue_order_id = fs.fv AND x.symbol = fs.fsym
+			                       AND x.client_order_id <> fs.fc
+			                  ) THEN NULL
+			             ELSE fs.fc
+			           END
+			         ELSE (
+			           SELECT vi.client_order_id FROM venue_identity vi
+			            WHERE vi.venue_order_id = fs.fv AND vi.symbol = fs.fsym
+			         )
+			       END AS client_order_id
+			  FROM fills_scoped fs
+			  LEFT JOIN order_venue ov ON ov.client_order_id = fs.fc
+		), fills AS (
+			SELECT client_order_id, sum(qty) AS qty
+			  FROM fills_resolved
+			 WHERE client_order_id IS NOT NULL
+			 GROUP BY client_order_id
+		)`
+	rows, err := s.db.Query(ctx, identityCTEs+`
+		SELECT l.kind, l.status, l.filled_base_quantity + COALESCE(f.qty, 0)
+		  FROM latest l LEFT JOIN fills f ON f.client_order_id = l.client_order_id`, sessionID)
+	if err != nil {
+		return out, translateReadError(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, status string
+		var filled float64
+		if err := rows.Scan(&kind, &status, &filled); err != nil {
+			return out, err
+		}
+		out.Attempted++
+		switch classifyOrderOutcomeRow(kind, status, filled) {
+		case "accepted":
+			out.Accepted++
+		case "rejected":
+			out.Rejected++
+		case "not_sent":
+			out.NotSent++
+		case "filled":
+			out.Filled++
+		default:
+			out.Unknown++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+
+	incompleteRows, err := s.db.Query(ctx, identityCTEs+`
+		SELECT 1 FROM fills_resolved WHERE client_order_id IS NULL LIMIT 1`, sessionID)
+	if err != nil {
+		return out, translateReadError(err)
+	}
+	out.FillCoverageIncomplete = incompleteRows.Next()
+	incompleteRows.Close()
+	if err := incompleteRows.Err(); err != nil {
+		return out, err
+	}
+
+	// cancel_scoped carries every CANCEL_* row for this session, in event
+	// order per identity -- not just the latest one -- so that a target
+	// cancelled more than once still counts every attempt, not just its
+	// final state. UNION (not UNION ALL) drops the exact-duplicate row an
+	// ENTRY identity's CANCEL_* event would otherwise produce by matching
+	// both join branches.
+	cancelRows, err := s.db.Query(ctx, `
+		WITH cancel_scoped AS (
+			SELECT e.client_order_id, e.kind, COALESCE(e.status, '') AS status, e.event_id
+			  FROM demo_order_events e JOIN demo_entry_intents i ON i.client_order_id = e.client_order_id
+			 WHERE e.kind LIKE 'CANCEL\_%' ESCAPE '\' AND i.session_id = $1
+			 UNION
+			SELECT e.client_order_id, e.kind, COALESCE(e.status, '') AS status, e.event_id
+			  FROM demo_order_events e JOIN demo_entry_intents i ON i.intent_id = e.intent_id
+			 WHERE e.kind LIKE 'CANCEL\_%' ESCAPE '\' AND i.session_id = $1
+		)
+		SELECT client_order_id, kind, status
+		  FROM cancel_scoped
+		 ORDER BY client_order_id, event_id`, sessionID)
+	if err != nil {
+		return out, translateReadError(err)
+	}
+	defer cancelRows.Close()
+
+	// A CANCEL_SUBMITTED row is the only evidence a wire attempt actually
+	// happened; it is always counted, and marks that identity as having
+	// been attempted at least once (everAttempted), for the rest of its
+	// trail. A CANCEL_ACK_UNKNOWN does NOT resolve the pending attempt --
+	// it is not a final outcome, only a statement that the outcome is not
+	// YET known -- so it leaves the pending count untouched; a later
+	// CANCEL_ACK for the same identity is that SAME attempt's actual,
+	// authoritative resolution, not a new event. Only a CANCEL_ACK (a real
+	// terminal status) consumes a pending slot and is classified into
+	// CancelSucceeded/CancelRejected.
+	//
+	// lastTerminal records the (kind, status) of the most recently resolved
+	// terminal ACK per identity. Raw rows carry no per-attempt correlation,
+	// so when a CANCEL_ACK arrives while a NEW attempt is pending and its
+	// (kind, status) is IDENTICAL to the one that just resolved the PRIOR
+	// attempt, it cannot be told apart from a genuine second success using
+	// client_order_id alone -- it is as likely to be a replayed/duplicate
+	// delivery of the earlier resolution. Guessing a success in that
+	// genuinely ambiguous case would fabricate one; it is left pending
+	// instead (surfacing as CancelUnknown once the trail ends, if nothing
+	// else resolves it), matching this package's standing rule to report a
+	// coverage gap rather than invent a result. DemoVenue.CancelOrder's own
+	// call is synchronous (one CANCEL_SUBMITTED immediately followed by its
+	// own outcome), so two attempts genuinely overlapping like this is not
+	// a normal producer shape; this is a documented bound on what the
+	// existing event rows can prove, not a new dedup framework.
+	//
+	// Once every pending slot for an identity has already been consumed,
+	// any further CANCEL_ACK or CANCEL_ACK_UNKNOWN for it is either a
+	// replayed/duplicate delivery of an already-resolved attempt
+	// (everAttempted true: ignored entirely, never fabricating a new
+	// count) or, when the identity was NEVER attempted at all, unexplained
+	// history: the absence of a CANCEL_SUBMITTED is not, by itself, proof
+	// that the operation was never sent -- only the venue's "trial absent"
+	// no-send path (CANCEL_ACK/NOT_FOUND with no preceding
+	// CANCEL_SUBMITTED) is positive, explicit no-send evidence and is
+	// counted into CancelNoSend; any OTHER status with no preceding
+	// CANCEL_SUBMITTED (e.g. an UNKNOWN or REJECTED whose attempt history
+	// this session's trail does not carry) is counted into CancelUnknown
+	// instead, never guessed as a no-send. This also sets
+	// CancelCoverageIncomplete: that row proves nothing was actually
+	// attempted, so folding it into CancelUnknown rather than
+	// CancelAttempted means CancelAttempted is a LOWER BOUND, not a
+	// complete count, and callers must say so rather than present the
+	// breakdown as exhaustive. A SUBMITTED still pending once the trail
+	// ends -- whether or not it saw an intervening ACK_UNKNOWN or an
+	// ambiguous duplicate -- is a genuinely unresolved attempt, already
+	// counted in CancelAttempted, and does not set this flag.
+	pendingByClient := map[string]int{}
+	everAttempted := map[string]bool{}
+	lastTerminal := map[string]string{}
+	for cancelRows.Next() {
+		var client, kind, status string
+		if err := cancelRows.Scan(&client, &kind, &status); err != nil {
+			return out, err
+		}
+		switch kind {
+		case "CANCEL_SUBMITTED":
+			out.CancelAttempted++
+			pendingByClient[client]++
+			everAttempted[client] = true
+		case "CANCEL_ACK":
+			key := kind + "/" + status
+			switch {
+			case pendingByClient[client] > 0 && lastTerminal[client] == key:
+				// Ambiguous: identical to the prior resolution while a new
+				// attempt is pending. Do not guess; leave it pending.
+			case pendingByClient[client] > 0:
+				pendingByClient[client]--
+				lastTerminal[client] = key
+				switch classifyCancelOutcomeRow(kind, status) {
+				case "succeeded":
+					out.CancelSucceeded++
+				case "rejected":
+					out.CancelRejected++
+				default:
+					out.CancelUnknown++
+				}
+			case !everAttempted[client]:
+				if status == "NOT_FOUND" {
+					out.CancelNoSend++
+				} else {
+					out.CancelUnknown++
+					out.CancelCoverageIncomplete = true
+				}
+			}
+			// pending == 0 && everAttempted: a duplicate/replay of an
+			// already-resolved attempt -- ignored entirely.
+		case "CANCEL_ACK_UNKNOWN":
+			if pendingByClient[client] == 0 && !everAttempted[client] {
+				out.CancelUnknown++
+				out.CancelCoverageIncomplete = true
+			}
+			// pending > 0: tentative, leaves the pending attempt open.
+			// pending == 0 && everAttempted: duplicate -- ignored entirely.
+		}
+	}
+	if err := cancelRows.Err(); err != nil {
+		return out, err
+	}
+	for _, pending := range pendingByClient {
+		out.CancelUnknown += pending
+	}
+	return out, nil
 }
 
 // EntryTrail is the recorded history of ONE entry identity, as the production
@@ -575,8 +1052,85 @@ func (s *PGStore) SettleAbsentEntry(ctx context.Context, ev AbsentEntryEvidence)
 		return fmt.Errorf("%w: the identity %s is not unresolved, so there is nothing to settle",
 			ErrUnknownAck, ev.ClientOrderID)
 	}
+	// R7UE-02: ev.valid() above trusts the CALLER's claim that WireAttempts
+	// is zero, and that claim came from an in-process counter that is
+	// absent outside an EXT-001 trial. The durable book itself is checked
+	// here too, independently of what the caller believed, so a caller
+	// bug can never make this record a genuinely submitted entry as
+	// never-sent.
+	for _, k := range trail.Kinds {
+		if k == "ENTRY_SUBMITTED" {
+			return fmt.Errorf("%w: the durable book shows %s was actually submitted, so it cannot "+
+				"be settled as never sent", ErrUnknownAck, ev.ClientOrderID)
+		}
+	}
 	return s.recordOrderEvent(ctx, ev.IntentID, ev.ClientOrderID, "ENTRY_ACK",
 		"RESOLVED_ABSENT_NO_WIRE|"+ev.fingerprint(), nil, nil, ev.AtUTC)
+}
+
+// notFoundFlatFingerprint is the short, stable digest of the evidence that an
+// UNKNOWN-acknowledged entry does not exist at the venue right now, recorded
+// with the settlement so the row can be traced back to the reads that
+// justified it.
+func notFoundFlatFingerprint(clientOrderID string, positionBaseQty float64, openOrdersForID int,
+	atUTC time.Time) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%.8f|%d|%s", clientOrderID, positionBaseQty,
+		openOrdersForID, atUTC.UTC().Format(time.RFC3339Nano))))
+	return fmt.Sprintf("%x", sum[:8])
+}
+
+// RecordResolvedNotFoundFlat settles ONE entry whose acknowledgement was
+// UNKNOWN through the ORDINARY recorded path, in the production vocabulary
+// already used for a settled entry: an appended ENTRY_ACK row, exactly like
+// SettleAbsentEntry's, but with a status that says RESOLVED_NOT_FOUND_
+// CURRENT_FLAT rather than RESOLVED_ABSENT_NO_WIRE (R7UE-01/02).
+//
+// The distinction is deliberate and must stay truthful: SettleAbsentEntry
+// claims the identity was NEVER sent (zero wire attempts). This method is
+// reached only from ResolveUnknownEntry, which only ever runs on a slot that
+// is already AMBIGUOUS -- meaning a wire attempt for this identity genuinely
+// happened. What is proven here is only that the venue's own lookup now
+// reports no such order and the account is currently flat, never that
+// nothing was ever sent.
+//
+// It appends, never updates or deletes, and is idempotent: an identity
+// already resolved (by this method, by SettleAbsentEntry, or by a real
+// acknowledgement) is a no-op, so a restart or a repeated call never
+// double-appends.
+func (s *PGStore) RecordResolvedNotFoundFlat(ctx context.Context, intentID, clientOrderID string,
+	positionBaseQty float64, openOrdersForID int, atUTC time.Time) error {
+	// R7UE-01A: EntryTrail is keyed by clientOrderID alone, so it proves SOME
+	// intent exists for this client order id but not that intentID is the
+	// SAME committed pair. Without this explicit pair check, a caller bug
+	// could supply a wrong-but-real intentID for a right clientOrderID and
+	// have it accepted, exactly like SettleAbsentEntry already guards
+	// against. Any mismatch, or a failure while checking it, must fail
+	// closed: never append, never treat as an idempotent no-op.
+	var committed bool
+	if err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM demo_entry_intents
+		                WHERE intent_id = $1 AND client_order_id = $2)`,
+		intentID, clientOrderID).Scan(&committed); err != nil {
+		return translateReadError(err)
+	}
+	if !committed {
+		return fmt.Errorf("%w: no committed intent carries the identity %s/%s", ErrUnknownAck,
+			intentID, clientOrderID)
+	}
+	trail, err := s.EntryTrail(ctx, clientOrderID)
+	if err != nil {
+		return err
+	}
+	if !trail.IntentCommitted {
+		return fmt.Errorf("%w: no committed intent carries client order id %s", ErrUnknownAck,
+			clientOrderID)
+	}
+	if !trail.Unresolved {
+		return nil
+	}
+	fp := notFoundFlatFingerprint(clientOrderID, positionBaseQty, openOrdersForID, atUTC)
+	return s.recordOrderEvent(ctx, intentID, clientOrderID, "ENTRY_ACK",
+		"RESOLVED_NOT_FOUND_CURRENT_FLAT|"+fp, nil, nil, atUTC)
 }
 
 func (s *PGStore) recordOrderEvent(ctx context.Context, intentID, clientOrderID, kind, status string,
@@ -966,18 +1520,22 @@ func (s *PGStore) RecordSnapshot(ctx context.Context, snap Snapshot) error {
 	return s.exec(ctx, `
 		INSERT INTO demo_snapshots
 			(snapshot_id, symbol, timeframe, as_of_utc, last_close_time_utc, bars_used, rejected_bars,
-			 data_age_ms, last_close, ready_for_new_entry, blockers, warnings,
+			 data_age_ms, last_close, sma_fast, sma_slow, atr, rsi, last_bar_range_bps, trend_sign,
+			 ready_for_new_entry, blockers, warnings,
 			 funding_present, funding_rate, funding_as_of_utc, funding_source, funding_missing_reason,
 			 open_interest_present, open_interest_base, open_interest_as_of_utc, open_interest_source,
 			 open_interest_missing,
 			 mark_present, mark_price, mark_as_of_utc, mark_source, mark_missing_reason,
 			 created_at_utc)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-		        $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+		        $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)
 		ON CONFLICT (snapshot_id) DO NOTHING`,
 		snap.SnapshotID, strings.ToUpper(snap.Symbol), snap.Timeframe, utc(snap.AsOfUTC),
 		utc(snap.LastClosedCloseUTC), snap.BarsUsed, snap.RejectedBars,
-		snap.DataAge.Milliseconds(), lastClose, snap.Readiness.ReadyForNewEntry,
+		snap.DataAge.Milliseconds(), lastClose,
+		mustDecStr(snap.SMAFast), mustDecStr(snap.SMASlow), mustDecStr(snap.ATR), mustDecStr(snap.RSI),
+		mustDecStr(snap.RangeBps), snap.TrendSign,
+		snap.Readiness.ReadyForNewEntry,
 		nullText(strings.Join(snap.Readiness.Blockers, "; ")),
 		nullText(strings.Join(snap.Readiness.Warnings, "; ")),
 		snap.Funding.Present, fv, ft, fs, fm,

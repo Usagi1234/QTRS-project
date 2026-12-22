@@ -18,16 +18,24 @@ import (
 	"time"
 )
 
-func TestGuardXAUCompiledServeKeepsStoppedExposureProtected(t *testing.T) {
+// TestGuardXAUCompiledServeStopClosesExposureSafelyWithoutAI was named
+// ...KeepsStoppedExposureProtected until the Owner's explicit §4
+// clarification: /stop must "continue managing existing positions until
+// safely closed" and "complete shutdown without requiring AI or agent
+// intervention", so an active, protected position must not be held open
+// indefinitely once stopped. Renamed and its post-/stop assertion updated
+// accordingly; nothing before the /stop command in this test changed.
+func TestGuardXAUCompiledServeStopClosesExposureSafelyWithoutAI(t *testing.T) {
 	artifacts := filepath.Dir(buildCLI(t))
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// switchedPolicy already supplies the Owner-simulated THB/USD rate
+	// required for admission; this test no longer needs its own patch.
 	policy := switchedPolicy(t, true, true, true)
-	raw, _ := os.ReadFile(policy)
-	raw = []byte(strings.Replace(string(raw), "fx_rate_validity: 24h", "fx_rate_validity: 24h\n    fx_rate_thb_per_usd: 32\n    fx_rate_source: loopback\n    fx_rate_observed_at_utc: "+e2eAt, 1))
-	if err := os.WriteFile(policy, raw, 0600); err != nil {
+	raw, err := os.ReadFile(policy)
+	if err != nil {
 		t.Fatal(err)
 	}
 	owner, channel := yamlValue(string(raw), "owner_user_id"), yamlValue(string(raw), "channel_id")
@@ -94,11 +102,26 @@ func TestGuardXAUCompiledServeKeepsStoppedExposureProtected(t *testing.T) {
 	if body = post("stop"); !strings.Contains(body, "accepted") {
 		t.Fatal(body)
 	}
-	time.Sleep(1100 * time.Millisecond)
-	body = post("status")
-	t.Logf("after /stop: %s", body)
-	if !strings.Contains(body, "state=STOPPED") || !strings.Contains(body, "protected=true") || !strings.Contains(body, "new_entry=false") {
-		t.Fatal("stop disabled protection or kept admission open")
+	// Owner's §4 (explicit, authoritative over the earlier pause-only
+	// reading): /stop must "continue managing existing positions until
+	// safely closed" and "complete shutdown without requiring AI or agent
+	// intervention" — holding the position open and protected forever is
+	// NOT successful session completion. Poll until the exposure reaches a
+	// genuine flat close, rather than asserting it stays open indefinitely.
+	deadline = time.Now().Add(4 * time.Second)
+	for {
+		body = post("status")
+		if strings.Contains(body, "state=STOPPED") && strings.Contains(body, "filled=0.00000000") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a /stop'd position was never safely closed out: %s", body)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Logf("after /stop, the exposure reached a safe deterministic close: %s", body)
+	if !strings.Contains(body, "new_entry=false") {
+		t.Fatal("/stop must still keep new-entry admission closed")
 	}
 	if err = cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)

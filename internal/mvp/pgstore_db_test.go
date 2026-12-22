@@ -79,7 +79,17 @@ func readBaseline(ctx context.Context, t *testing.T, q PGConn) dbBaseline {
 		 WHERE table_schema = current_schema() AND table_name LIKE 'demo\_%'`).Scan(&b.DemoTables); err != nil {
 		t.Fatalf("reading the demo_ table count failed: %v", err)
 	}
-	if b.Migrations != 4 || b.Identities != 6 || b.DemoTables != 0 {
+	// Identities (market_series row count) is allowed to be either the
+	// legacy seeded disposable target's 6 BTCUSDT/PERPETUAL rows, or 0 for a
+	// genuinely pristine disposable target that was only migrated, never
+	// seeded -- both are legitimate starting states for this suite. Any
+	// OTHER count still fails closed: it is evidence of an unexpected or
+	// dirty target, not a known-safe one. This does not relax the actual
+	// isolation guard (testdb.AuthorizeConnected) or the per-test
+	// before/after fingerprint equality check in openDemoRepoDB's cleanup,
+	// which still catch any drift during a test regardless of the starting
+	// identity count.
+	if b.Migrations != 4 || (b.Identities != 0 && b.Identities != 6) || b.DemoTables != 0 {
 		t.Fatal("unexpected disposable baseline")
 	}
 	t.Logf("baseline %+v", b)
@@ -326,7 +336,7 @@ func TestTheWholeRecordingSurfaceWritesAndReadsBackInsideARolledBackTransaction(
 		if err := store.RecordSubmission(ctx, "intent-1", "qtrs-long-1", at); err != nil {
 			t.Fatalf("RecordSubmission: %v", err)
 		}
-		if err := store.RecordUnknownAcknowledgement(ctx, "qtrs-long-1", at.Add(time.Second)); err != nil {
+		if err := store.RecordUnknownAcknowledgement(ctx, "qtrs-long-1", "transport error", at.Add(time.Second)); err != nil {
 			t.Fatalf("RecordUnknownAcknowledgement: %v", err)
 		}
 		if err := store.RecordSubmission(ctx, "intent-1", "", at); err == nil {
@@ -719,6 +729,18 @@ func TestRuntimePGRecordingAndRestart(t *testing.T) {
 			if err = tx.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n); err != nil || n < want {
 				t.Fatalf("%s count %d %v", table, n, err)
 			}
+		}
+		// The fixed account-level leverage and margin type are anchored to this
+		// session as their own durable fact at /start, not left to a free-text
+		// policy_version label (DMVP-Section-11).
+		var detail string
+		if err = tx.QueryRow(ctx,
+			"SELECT detail FROM demo_audit_events WHERE kind = 'POLICY_SNAPSHOT' ORDER BY audit_id LIMIT 1",
+		).Scan(&detail); err != nil {
+			t.Fatalf("policy snapshot audit row: %v", err)
+		}
+		if !strings.Contains(detail, "leverage=") || !strings.Contains(detail, "margin_type=") {
+			t.Fatalf("policy snapshot audit detail missing leverage/margin_type: %s", detail)
 		}
 		l.Runtime = makeRuntime()
 		if err = l.Prepare(ctx, false); err != nil {

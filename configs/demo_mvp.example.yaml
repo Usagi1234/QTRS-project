@@ -121,12 +121,47 @@ risk:
 
 ai:
   entry_policy:
-    # GPT proposes, Claude checks. Both must be different adapters.
+    # GPT proposes, Claude checks. Both must be different adapters. This
+    # shipped example keeps the existing paid-provider dual-consensus
+    # default unchanged (many tests load this file as their fixture). The
+    # separate, OPT-IN async_subscription path below defaults to GPT alone
+    # and only adds Claude when require_agreement is true, independently of
+    # this file -- see ai.async_subscription and docs/ASYNC_AI_WEBHOOK_CONTRACT.md.
     proposer: "gpt"
     checker: "claude"
     # A disagreement, an unavailable model or a stale proposal means NO NEW
     # ENTRY. The deterministic emergency exit does not consult either model.
     require_agreement: true
+
+  # async_subscription is OPT-IN (ASYNC-AI-INTEGRATION-002, final round).
+  # Disabled here: every existing paid-provider behaviour above is unchanged
+  # unless this is explicitly turned on with a real secret_path. When
+  # enabled, GPT is composed as a flat-fee AsyncCallbackAdapter (no API key)
+  # and is the only adapter asked unless require_agreement above is true.
+  #
+  # This file's LIVE entry_policy.require_agreement stays true above (many
+  # tests pin that exact dual-consensus default and must not change). The
+  # selected, SHIPPED DEFAULT for an actual async_subscription deployment is
+  # the single-provider (GPT-only) one shown below instead -- it needs its
+  # OWN require_agreement: false, set only inside this commented block, so
+  # enabling async_subscription never silently asks Claude too (which would
+  # otherwise bind a second, ephemeral-port listener outside this round's
+  # scope -- see composeBound in internal/mvp/composition.go).
+  #
+  # entry_policy:
+  #   proposer: "gpt"
+  #   checker: "claude"
+  #   require_agreement: false
+  # async_subscription:
+  #   enabled: true
+  #   secret_path: "/absolute/path/outside/the/repo/async-webhook-secret"
+  #   dispatch_url: "https://example.invalid/configured-by-chief"
+  #   dispatch_timeout: 10s
+  #   # callback_listen is OPTIONAL: a fixed loopback address (instead of an
+  #   # OS-assigned ephemeral port) lets Chief pre-configure the OpenBot
+  #   # routine's reply target to this EXACT address before the process (or
+  #   # the cmd/qtrs-async-probe proof harness) ever runs.
+  #   callback_listen: "127.0.0.1:38080"
 
   proposal_interval: 15m
   proposal_timeout: 20s
@@ -183,6 +218,10 @@ discord:
   # The incoming interaction receiver stays OFF until the Owner enables it.
   # While it is false no command endpoint is served at all.
   interactions_enabled: false
+  # The OUTGOING webhook notifier stays OFF until the Owner enables it. While
+  # it is false no notification is ever posted, even if webhook_url_env names
+  # a real secret: the gate is this flag, not whether the secret exists.
+  notifications_enabled: false
 
 feed:
   # An unfinished bar is never a decision input. Must be true.

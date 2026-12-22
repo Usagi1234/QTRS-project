@@ -46,7 +46,7 @@ func TestXAUR2SQLWriteBoundaries(t *testing.T) {
 		check("before send", zero, false)
 		must(db.RecordSubmission(ctx, "i", "own", at))
 		check("missing ack", zero, false)
-		must(db.RecordUnknownAcknowledgement(ctx, "own", at))
+		must(db.RecordUnknownAcknowledgement(ctx, "own", "transport error", at))
 		check("unknown", zero, false)
 		must(db.RecordAcknowledgement(ctx, "own", OrderAck{OrderID: 88, FilledBaseQty: .014, AvgPrice: 3734.86, Status: "FILLED"}, at))
 		check("before schedule and fill", zero, false)

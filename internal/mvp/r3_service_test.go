@@ -79,7 +79,7 @@ func TestR3BindingsRefuseUnknownFieldsAndPublicListen(t *testing.T) {
 		return p
 	}
 	good := `{"listen":"127.0.0.1:8080","cycle_interval":"30s","recording":{"host":"h.neon.tech","database":"d","role":"r","port":5432,"dsn_env":"QTRS_DSN"},"gpt":{"model":"g","key_env":"K1","max_usd_per_token":0.1},"claude":{"model":"c","key_env":"K2","max_usd_per_token":0.1}}`
-	if _, _, err := LoadServiceBindings(write(good)); err != nil {
+	if _, _, err := LoadServiceBindings(write(good), true); err != nil {
 		t.Fatalf("valid bindings refused: %v", err)
 	}
 	for name, body := range map[string]string{
@@ -87,7 +87,7 @@ func TestR3BindingsRefuseUnknownFieldsAndPublicListen(t *testing.T) {
 		"public listen": strings.Replace(good, "127.0.0.1:8080", "0.0.0.0:8080", 1),
 		"bad env name":  strings.Replace(good, `"QTRS_DSN"`, `"postgres://u:p@h/d"`, 1),
 	} {
-		if _, _, err := LoadServiceBindings(write(body)); err == nil {
+		if _, _, err := LoadServiceBindings(write(body), true); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}

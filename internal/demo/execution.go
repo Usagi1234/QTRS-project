@@ -285,6 +285,11 @@ var (
 		-4003: true, // quantity is less than zero
 		-4046: true, // no need to change the margin type
 		-4164: true, // order notional is below the minimum
+		// -4411 is NOT listed here: see the dedicated, status-gated check in
+		// ClassifyOrderError below (DEMO2-4411-001 correction). A plain map
+		// entry would classify ANY status carrying this code as terminal,
+		// including a 5xx venue fault, which must stay UNKNOWN like every
+		// other 5xx.
 	}
 	retryableCodes = map[int64]bool{
 		-1003: true, // too many requests
@@ -324,6 +329,27 @@ func ClassifyOrderError(err error) OrderOutcome {
 		switch {
 		case unknownCodes[ve.Code]:
 			return OrderUnknown
+		case ve.Code == -4411 && ve.Status == http.StatusBadRequest:
+			// DEMO2-4411-001 (correction, D24411-01/D24411-02): this build's
+			// own durable evidence for this code is a synchronous HTTP 400
+			// only (see demo2-order-error-evidence.json: client order id,
+			// code, resolved by reconciliation to "not found, currently
+			// flat" -- this does not by itself prove the order was NEVER
+			// filled at any point, only that none is found now). The raw
+			// venue message is never retained by this client (VenueError
+			// deliberately keeps only status, code and path), so this build
+			// has no message text of its own for -4411; the account-level,
+			// one-time-agreement meaning is attributed to an independent,
+			// third-party report of the identical code for the same kind of
+			// contract (freqtrade/freqtrade#12900), not to Binance's own
+			// published error-code reference, which omits this code. A 5xx,
+			// or any other status, carrying this same numeric code is the
+			// venue's own fault or an unrelated passthrough, not the HTTP
+			// 400 this evidence and that report both describe, and must
+			// fall through to the ordinary 5xx/unknown handling below like
+			// every other unrecognised status -- never forced terminal on
+			// the code number alone.
+			return OrderTerminalReject
 		case terminalCodes[ve.Code]:
 			return OrderTerminalReject
 		case retryableCodes[ve.Code]:

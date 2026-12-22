@@ -1,2 +1,2 @@
-// Package backtest will simulate long-only spot strategies (Phase 3).
+// Package backtest replays the rule-based strategy over closed candles.
 package backtest

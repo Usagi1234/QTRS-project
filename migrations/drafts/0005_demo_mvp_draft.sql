@@ -210,6 +210,14 @@ CREATE TABLE IF NOT EXISTS demo_snapshots (
     rejected_bars           INTEGER     NOT NULL DEFAULT 0 CHECK (rejected_bars >= 0),
     data_age_ms             BIGINT      NOT NULL CHECK (data_age_ms >= 0),
     last_close              NUMERIC(38, 18) NOT NULL CHECK (last_close > 0),
+    -- The computed indicators a decision was actually offered, so the AI's
+    -- input is auditable rather than re-derivable only from raw bars.
+    sma_fast                NUMERIC(38, 18),
+    sma_slow                NUMERIC(38, 18),
+    atr                     NUMERIC(38, 18),
+    rsi                     NUMERIC(38, 18),
+    last_bar_range_bps      NUMERIC(38, 18),
+    trend_sign              INTEGER,
     ready_for_new_entry     BOOLEAN     NOT NULL,
     blockers                TEXT,
     warnings                TEXT,

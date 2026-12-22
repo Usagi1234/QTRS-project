@@ -285,7 +285,7 @@ func extDiagnose(ctx context.Context, args []string) error {
 // extTarget rebuilds the pinned recording target from the approved bindings.
 // The DSN is read from the variable the bindings name, never from a flag.
 func extTarget(path string) (mvp.RecordingTarget, string, mvp.ServiceBindings, error) {
-	b, _, err := mvp.LoadServiceBindings(path)
+	b, _, err := mvp.LoadServiceBindings(path, true)
 	if err != nil {
 		return mvp.RecordingTarget{}, "", b, err
 	}
@@ -516,7 +516,7 @@ func extServe(ctx context.Context, args []string) error {
 	if *stageStart != (t.Phase() == "long" || t.Phase() == "short") {
 		return errors.New("invalid attended stage start")
 	}
-	b, cycle, err := mvp.LoadServiceBindings(*bindings)
+	b, cycle, err := mvp.LoadServiceBindings(*bindings, true)
 	if err != nil {
 		return err
 	}

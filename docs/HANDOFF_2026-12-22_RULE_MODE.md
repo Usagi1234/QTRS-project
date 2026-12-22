@@ -1,0 +1,151 @@
+# Handoff to OpenBot: work done by Claude Code on 2026-12-22
+
+Authorized by the Owner in chat. Demo only. Live stays OFF. Nothing was
+committed or pushed, and nothing was written to Neon.
+Do not redo or revert the items under "Done".
+
+## Facts established
+- `UNKNOWN` order: earlier evidence in the code records HTTP 400 / -4411
+  (TradFi-Perps agreement). The Owner completed Binance's quiz on 2026-12-22.
+  An API order placed after that was accepted. The quiz is the likely fix, not
+  a proven one: no API order was tried immediately before it.
+- Real Demo lifecycle at 22:24 (+07), client id `qtrs-lc-1797953087088`:
+  BUY 0.010 at 3617.80, stop 3578.77 seen resting at the venue, SELL 0.010 at
+  3614.62. Net -0.0607 USDT, fee 4 bps per side. Account flat afterwards.
+  It used `internal/demo` directly, not the full runtime, and has no Neon rows.
+- `canTrade=true`, one-way mode, CROSSED, leverage 3.
+- The position endpoint LAGS fills: it said "flat" while the position was open,
+  then "open" after it was closed.
+
+## Done
+1. Stale position reads: `internal/mvp/position_settle.go`, `execution.go`.
+   A read that contradicts a known fill is repeated up to 6 times, 1s apart,
+   on the real Demo host only. If it still disagrees, the exchange wins.
+2. Rule mode, SMA 9/21 + RSI 14: `internal/strategy/smarsi.go`,
+   `internal/mvp/rule_adapter.go`, plus gates in `config.go`, `composition.go`,
+   `adapters.go`, `lifecycle.go`, `service.go`, `cmd/qtrs-demo/serve_cmd.go`.
+   - LONG: fast above slow by at least 0.25 ATR, close above fast, RSI 50-70.
+   - SHORT: the mirror image, RSI 30-50.
+   - CLOSE: the averages cross against the position.
+   - Existing sizing, risk limits, stop 1.0%, take-profit 1.5% and /stop apply.
+   - No AI call, webhook or callback listener. Config refuses mixing them.
+3. New config `configs/demo_mvp.session_xauusdt_rules.yaml`.
+4. `r7-session-launch/start.sh` and `preflight.sh` (git-ignored): set
+   `QTRS_SESSION_MODE=rules` to select it. The default is still async AI.
+5. Test compile error (`reviewR2Complete` undefined) in
+   `internal/mvp/e2e_openbot_webhook_test.go`: now uses a real signed callback.
+
+## Verification (offline)
+- `go vet ./cmd/... ./internal/...` passes.
+- `internal/mvp`, `internal/demo`, `internal/strategy`, `cmd/qtrs-demo` pass.
+  Some database tests skip because no test database was configured.
+- `cmd/qtrs` and `internal/intel` fail because BTCUSDT is disabled in the asset
+  registry. The same tests failed before this work. Not changed.
+- Use the paths above, not `./...`: old evidence in `artifacts/` and `tmp/`
+  does not compile.
+
+## Done, second pass (same day)
+6. `/start` is one transaction: `internal/mvp/pgstart.go`, `control.go`.
+   Session, policy snapshot and command commit together, AFTER reconciliation
+   succeeds. If any write fails, nothing is stored, the session does not start
+   and `/start` can be sent again. An ambiguous commit is read back; if that
+   read fails too, entries stay blocked until a restart.
+   A `/start` refused by reconciliation no longer leaves a STARTED session row.
+7. Recording failures survive a restart: `internal/mvp/audit_gaps.go`,
+   `pgstore.go`, `runtime.go`, `execution.go`, `serve_cmd.go`, `start.sh`.
+   Each one goes to the log and `runs/<time>/recording_gaps.jsonl` at once, and
+   to `demo_audit_events` (kind `RECORDING_GAP`) when the database accepts it.
+   No migration needed. Entries stay blocked as before.
+   Limit: the service has one database connection and does not reconnect. If it
+   dies, the gap is only in the log and the file.
+8. Backtest: `internal/backtest`, `go run ./cmd/qtrs-backtest` (public candles
+   only, same snapshot code and rules as the bot).
+
+### Backtest result: NO EDGE
+2025-12-11 to 2026-12-22, 36,126 candles, 2,086 trades, stop 100 / target 150
+bps, fee 4 + slippage 1 bps per side, real funding rates.
+- Before costs: +0.51 bps per trade (t = 0.48, indistinguishable from zero).
+- After costs: -9.57 bps per trade (t = -9.00), win rate 29.5%.
+- About -120 USDT over the period at 60 USDT per position.
+- The last 30% of the data, long only and short only all lose too. It still
+  loses with zero slippage.
+- Session limits and order caps are not modelled.
+Use this strategy to test the pipeline, not to seek profit. Do not tune its
+thresholds on this same data and call the result validated.
+
+### Verification
+- `go vet` passes; `internal/mvp`, `cmd/qtrs-demo`, `internal/backtest` pass.
+- The start transaction and gap recording were also checked on a throwaway
+  local PostgreSQL 15. Neon was not contacted.
+- The same 17 BTCUSDT tests in `cmd/qtrs` and `internal/intel` still fail.
+- `TestStartSessionIsAtomicOnPostgres` skips without the disposable database.
+
+## Third pass: answers to ISSUES_2026-12-22_RULE_MODE_SESSION.md
+
+### P1 is NOT a missing stop. The query looked in the wrong place.
+Binance keeps conditional orders in a separate book. `openOrders`, `allOrders`
+and `GET /fapi/v1/order` never show them, so `[]` and `-2013` prove nothing.
+Use `GET /fapi/v1/openAlgoOrders` and `GET /fapi/v1/algoOrder?clientAlgoId=...`.
+- Read there while the position was open (23:09 +07): 2 conditional orders.
+- Read there after it was closed, both `NEW`, reduceOnly, created 16:00:13 UTC:
+  `qtrs-long-1797955205956599000-stop` trigger 3573.27 (algoId 1000000339504587)
+  `qtrs-long-1797955205956599000-tp` trigger 3663.50 (algoId 1000000339504596)
+- PROTECTION_CONFIRMED was correct: it is a fresh read of that book.
+Consequence: `qtrs-manual-close-1797955873` left both orders resting on a flat
+account. A manual close must also cancel them through the algo endpoint.
+
+### P2 is NOT an AI call. The message was misleading.
+Management uses the rule adapter. It was asked 33 s after entry, inside the 10
+minute cadence, and "not due yet" shared the "provider unavailable" error.
+The averages-crossed exit works; it is evaluated every 10 minutes.
+
+### Real defects found while checking, now fixed (`internal/mvp/leftover.go`)
+9. After a stop or take-profit triggered, or a manual close, the other order
+   stayed resting, the slot stayed occupied, and the bot could neither enter
+   again nor close its session. Now, once the account has been flat for 20 s
+   and a fresh read agrees, the bot cancels its OWN leftover orders (`qtrs-`
+   ids only).
+10. After a restart, an entry that had been filled and closed meanwhile stayed
+    AMBIGUOUS for ever. It is now settled from the venue's order status.
+    `/start` is refused while that is still in progress.
+11. "Not due yet" is no longer reported as an error.
+12. Discord now reports every close, including rule exits and venue-side ones.
+13. P3: a signal shutdown on a proven flat account closes the session row. With
+    an open position or a resting order it stays STARTED on purpose, so a
+    restart can resume it.
+14. A cycle in progress at shutdown finishes its records. This was the cause of
+    the "fills incomplete" and "snapshot incomplete" gaps.
+
+15. The same false alarm on the ENTRY side ("the proposal cadence 10m0s has not
+    elapsed") is fixed too. Built after run `20261222T162726Z`, so that run
+    still shows it. It is harmless: do not stop or restart the session for it.
+
+Live evidence, run `20261222T162726Z` at 23:32 +07: `openAlgoOrders` = 0, so
+the two leftover orders are gone.
+
+### Verification
+- Tests failed before the fixes and pass after: `internal/mvp/leftover_test.go`.
+- The incident (manual close, process killed, restart) was replayed with the
+  synthetic venue and a throwaway PostgreSQL: orders cancelled, episode and
+  session closed, new session accepted. Not yet run against Binance or Neon.
+- `internal/mvp`, `cmd/qtrs-demo`, `internal/demo` pass; the same 17 BTCUSDT
+  tests still fail.
+
+## Next, in order
+1. Start through `start.sh` (`QTRS_SESSION_MODE=rules`), Owner go-ahead needed.
+   Refresh `capital.fx_rate_*` if older than 24h (observed 2026-12-22T12:18Z).
+2. BEFORE `/start`, wait about a minute. The bot should cancel the two leftover
+   orders by itself and close session `demo-1797954712722642000`. Confirm with
+   `openAlgoOrders` = [] and that row = STOPPED. If not, stop and report.
+3. Then `/start`, and let the bot close the trade itself (`/stop` is enough).
+   Do not close by hand and do not kill the process with a position open.
+4. Check: position 0, `openAlgoOrders` [], session STOPPED, fills in Neon.
+
+## Open, not fixed
+- AI mode is parked. Dropping an answer when a new candle closes is deliberate
+  and pinned by a test; do not "fix" it. The 404 at second 41 is unexplained.
+- The `UNKNOWN` cause stays likely, not proven.
+- The strategy has no edge (see the backtest above).
+- The free Discord tunnel URL can still change. Needs a fixed domain.
+- One database connection, no reconnect.
+- Nothing is committed.

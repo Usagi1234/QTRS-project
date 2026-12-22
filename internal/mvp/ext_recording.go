@@ -26,7 +26,7 @@ import (
 // because the installer refuses any byte change and a comment therefore cannot
 // preserve an old pin. The hash and the statement count below are code
 // constants and move in the same change as the file.
-const trialDDLHash = "444c12b8ebd48149a1740b44546b198f8cdc48901563c9bc27f32b96c93e00b9"
+const trialDDLHash = "6f09506d695f865788b1779996b6170fd9837d3eebd7980dc72491d4c254a25a"
 
 func trialDDL(raw []byte) ([]string, error) {
 	if fmt.Sprintf("%x", sha256.Sum256(raw)) != trialDDLHash {

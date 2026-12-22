@@ -244,6 +244,57 @@ type AIPolicy struct {
 	// ProvidersEnabled must be explicitly true before any real provider call
 	// is attempted. It is false in every configuration shipped by this task.
 	ProvidersEnabled *bool `yaml:"providers_enabled"`
+	// Async is OPT-IN async-subscription-mode wiring (ASYNC-AI-INTEGRATION-002,
+	// final round). Nil, or Enabled false/nil, leaves the existing paid-provider
+	// HTTPProvider path for every adapter name completely unchanged.
+	Async *AsyncSubscriptionConfig `yaml:"async_subscription"`
+}
+
+// AsyncSubscriptionConfig replaces the proposer (and, only when
+// EntryPolicy.RequireAgreement is also true, the checker) with an
+// AsyncCallbackAdapter instead of an HTTPProvider -- no API key and no paid
+// provider initialization is required for a name composed this way. It is
+// read only when Enabled is explicitly true; composeDemo never falls back to
+// it on its own.
+type AsyncSubscriptionConfig struct {
+	Enabled *bool `yaml:"enabled"`
+	// SecretPath is a file OUTSIDE the repo holding the shared signing
+	// secret (schedule.SecretMinLen bytes minimum) for both the inbound
+	// callback listener and any outbound dispatch below. It is read with
+	// schedule.LoadSecret and never logged, copied, or embedded in any
+	// config checked into the repo. Required whenever Enabled is true.
+	SecretPath string `yaml:"secret_path"`
+	// DispatchURL is the already-configured OpenBot webhook route that
+	// receives a newly opened question, signed. Empty means the loopback
+	// callback listener still runs -- so a manually triggered analysis run
+	// can still answer a question -- but no outbound call is ever attempted.
+	DispatchURL string `yaml:"dispatch_url"`
+	// DispatchTimeout bounds one background outbound send so a stalled or
+	// unreachable endpoint can never block the runtime loop or its stop
+	// path. Zero uses AsyncCallbackAdapter's own 10s default.
+	DispatchTimeout time.Duration `yaml:"dispatch_timeout"`
+	// CallbackListen is an OPTIONAL fixed loopback address (e.g.
+	// "127.0.0.1:38080") for the primary (GPT) callback listener. Left
+	// empty, the listener binds an OS-assigned ephemeral port, which is
+	// fine for a loopback-deps/test run but undisclosed to anyone outside
+	// the process -- there is nothing to configure an OpenBot routine's
+	// reply target to in advance. Setting this to a specific, known
+	// loopback address lets Chief configure that EXACT address into the
+	// routine before the process (or the proof harness) ever runs, so the
+	// first real signed question already has a preconfigured reply target.
+	// Validated loopback-only, same rule as ServiceBindings.Listen.
+	CallbackListen string `yaml:"callback_listen"`
+}
+
+// AsyncSubscriptionEnabled reports whether cfg's opt-in async-subscription
+// path is turned on. It is the one place this boolean is computed, reused by
+// composeBound (to relax the providers_enabled gate and skip legacy
+// HTTPProvider construction) and by ServiceSwitchesOn/LoadServiceBindings (to
+// skip the legacy paid-provider metadata requirement for a subscription-only
+// serve) -- one rule, not three copies of it.
+func AsyncSubscriptionEnabled(cfg *Config) bool {
+	return cfg != nil && cfg.AI != nil && cfg.AI.Async != nil &&
+		cfg.AI.Async.Enabled != nil && *cfg.AI.Async.Enabled
 }
 
 // Control authorization modes (EXT-R7-01).
@@ -300,6 +351,10 @@ type DiscordPolicy struct {
 	// WebhookEnvVar names the environment variable holding the webhook URL.
 	// The URL itself is never written in configuration.
 	WebhookEnvVar string `yaml:"webhook_url_env"`
+	// NotificationsEnabled gates the OUTGOING webhook notifier. It defaults to
+	// false: no notification is ever posted, even when WebhookEnvVar names a
+	// real secret, until the Owner explicitly turns this on.
+	NotificationsEnabled *bool `yaml:"notifications_enabled"`
 	// CommandTimeout bounds one command's handling.
 	CommandTimeout *time.Duration `yaml:"command_timeout"`
 }
@@ -729,6 +784,31 @@ func (c *Config) validateAI() error {
 	if e.RequireAgreement == nil {
 		return missing("ai.entry_policy.require_agreement")
 	}
+	if e.Checker == AdapterRule {
+		return bad("ai.entry_policy.checker", "the rule adapter can only be the proposer")
+	}
+	if RuleBasedEnabled(c) {
+		// Rule mode must never wait for a model, so no model path may be on.
+		if *e.RequireAgreement {
+			return bad("ai.entry_policy.require_agreement", "must be false when the proposer is "+AdapterRule)
+		}
+		if AsyncSubscriptionEnabled(c) || (a.ProvidersEnabled != nil && *a.ProvidersEnabled) {
+			return bad("ai", "providers_enabled and async_subscription must be off when the proposer is "+AdapterRule)
+		}
+	}
+	if a.Async != nil && a.Async.Enabled != nil && *a.Async.Enabled {
+		if strings.TrimSpace(a.Async.SecretPath) == "" {
+			return missing("ai.async_subscription.secret_path")
+		}
+		if a.Async.DispatchTimeout < 0 {
+			return bad("ai.async_subscription.dispatch_timeout", "must not be negative")
+		}
+		if strings.TrimSpace(a.Async.CallbackListen) != "" {
+			if err := ValidateLoopbackListen(a.Async.CallbackListen); err != nil {
+				return bad("ai.async_subscription.callback_listen", err.Error())
+			}
+		}
+	}
 	type pd struct {
 		name string
 		v    *time.Duration
@@ -853,6 +933,17 @@ func (c *Config) validateDiscord() error {
 				"cannot be true without discord.guild_id: the command scope must be bound to one server")
 		}
 	}
+	// NotificationsEnabled is new on an existing policy surface: unlike
+	// InteractionsEnabled (part of the original contract, required explicit),
+	// an older policy that predates this field has never considered it, and
+	// "not considered" and "off" are the same safe state for an OUTGOING,
+	// non-safety-critical notice. Omitted therefore defaults to false here,
+	// the one place it is read as a pointer, rather than failing closed like
+	// an unreported safety-relevant flag.
+	if d.NotificationsEnabled == nil {
+		off := false
+		d.NotificationsEnabled = &off
+	}
 	return nil
 }
 
@@ -966,6 +1057,7 @@ func (c *Config) Resolved() map[string]any {
 			"channel_id":            c.Discord.ChannelID,
 			"webhook_url_env":       c.Discord.WebhookEnvVar,
 			"command_timeout":       c.Discord.CommandTimeout.String(),
+			"notifications_enabled": *c.Discord.NotificationsEnabled,
 			"secret_handling":       "the webhook URL is read from the environment at send time and never stored",
 		},
 		"feed": map[string]any{

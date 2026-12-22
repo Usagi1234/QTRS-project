@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"qtrs/internal/demo"
 )
 
 // --- durability classification -------------------------------------------
@@ -280,6 +282,122 @@ func TestAProvenVenueRejectionReleasesTheSlot(t *testing.T) {
 	}
 	if got := ClassifyVenueError(errors.New("who knows")); got != VenueUnknown {
 		t.Fatalf("an untyped error classifies as %s, want %s", got, VenueUnknown)
+	}
+}
+
+// TestAnUnsignedAccountAgreementReleasesTheSlotWithADurableTerminalStatus is
+// the DEMO2-4411-001 end-to-end control: code -4411 (the venue's own typed
+// answer for a required, one-time account-level agreement that is not
+// signed) must classify as a terminal rejection, release the slot with no
+// retry, and leave a durable, sanitized, identity-bound outcome distinct
+// from both a venue acceptance and an UNKNOWN acknowledgement -- the same
+// recovery path TestAProvenVenueRejectionReleasesTheSlot proves for -2019.
+func TestAnUnsignedAccountAgreementReleasesTheSlotWithADurableTerminalStatus(t *testing.T) {
+	h := newHarness(t)
+	h.venue.EntryBehaviour = []SimBehaviour{{Outcome: SimReject,
+		Err: &VenueRejection{Code: -4411, Message: "account action required", Terminal: true}}}
+	if err := h.eng.OpenEntry(context.Background(), h.plan, h.gate, h.intent("1")); err == nil {
+		t.Fatal("an unsigned required agreement must be reported, not silently absorbed")
+	}
+	if st := h.eng.Exposure().State; st != SlotFree {
+		t.Fatalf("a proven terminal rejection releases the slot, got %s", st)
+	}
+	if got := countCalls(h.venue.MutatingCalls(), "SubmitEntry"); got != 1 {
+		t.Fatalf("a terminal rejection must never be retried, submissions: %d", got)
+	}
+	outcome := ClassifyVenueError(&VenueRejection{Code: -4411, Terminal: true})
+	if outcome != VenueDefinitiveReject {
+		t.Fatalf("code -4411 classifies as %s, want %s", outcome, VenueDefinitiveReject)
+	}
+	if got := terminalRejectionStatus(outcome, &VenueRejection{Code: -4411, Terminal: true}); got != "REJECTED_TERMINAL|-4411" {
+		t.Fatalf("durable status = %q, want %q (sanitized, code-only, no free-form venue text)",
+			got, "REJECTED_TERMINAL|-4411")
+	}
+}
+
+// recordBeforeReleaseSpy wraps the harness's own MemoryStore to observe the
+// slot's state AT THE MOMENT RecordAcknowledgement is called, and can
+// optionally fail that write, for TestAnUnsignedAccountAgreement...Ordering
+// below.
+type recordBeforeReleaseSpy struct {
+	*MemoryStore
+	eng         *Engine
+	failWith    error
+	called      bool
+	stateAtCall SlotState
+}
+
+func (r *recordBeforeReleaseSpy) RecordAcknowledgement(ctx context.Context, clientOrderID string, ack OrderAck, at time.Time) error {
+	r.called = true
+	r.stateAtCall = r.eng.Exposure().State
+	if r.failWith != nil {
+		return r.failWith
+	}
+	return r.MemoryStore.RecordAcknowledgement(ctx, clientOrderID, ack, at)
+}
+
+// TestAnUnsignedAccountAgreementRecordsBeforeReleasingAndStaysHeldOnWriteFailure
+// is the DEMO2-4411-001 correction's companion control (mirrors the
+// independent Reviewer's recording-before-release property, reused here
+// under this agent's own authorship): the durable REJECTED_TERMINAL|-4411
+// row must exist BEFORE the slot is released, and if that write itself
+// fails, the slot stays AMBIGUOUS (held, not released) exactly like any
+// other unrecorded terminal outcome -- never silently dropped just because
+// the classification itself was confident.
+func TestAnUnsignedAccountAgreementRecordsBeforeReleasingAndStaysHeldOnWriteFailure(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		name := "recorded then released"
+		if fail {
+			name = "recording failed, slot stays held"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			spy := &recordBeforeReleaseSpy{MemoryStore: h.store, eng: h.eng}
+			if fail {
+				spy.failWith = errors.New("synthetic persistence failure")
+			}
+			h.eng.recorder = spy
+			h.venue.EntryBehaviour = []SimBehaviour{{Outcome: SimReject,
+				Err: translateOrderError(&demo.VenueError{Status: 400, Code: -4411}, "entry")}}
+
+			err := h.eng.OpenEntry(context.Background(), h.plan, h.gate, h.intent("1"))
+			if !spy.called {
+				t.Fatal("the terminal outcome was never recorded")
+			}
+			if spy.stateAtCall == SlotFree {
+				t.Fatal("the slot was released before its outcome was durable")
+			}
+			if fail {
+				if h.eng.Exposure().State != SlotAmbiguous {
+					t.Fatalf("a failed recording must hold the slot, got %s", h.eng.Exposure().State)
+				}
+				if !errors.Is(err, ErrUnknownAck) {
+					t.Fatalf("a failed recording must be reported as unresolved, got %v", err)
+				}
+				return
+			}
+			if h.eng.Exposure().State != SlotFree {
+				t.Fatalf("a durably recorded terminal rejection releases the slot, got %s", h.eng.Exposure().State)
+			}
+			if len(h.store.Acks) != 1 || h.store.Acks[0].Status != "REJECTED_TERMINAL|-4411" {
+				t.Fatalf("the durable row is missing or wrong: %+v", h.store.Acks)
+			}
+			if countCalls(h.venue.MutatingCalls(), "SubmitEntry") != 1 {
+				t.Fatal("a terminal rejection must never be resent")
+			}
+		})
+	}
+}
+
+// TestAServerFaultCarryingTheSameCodeStaysUnknownNotTerminal is the
+// DEMO2-4411-001 correction's negative control at the mvp translation layer:
+// a 5xx carrying the identical numeric code -4411 must translate to
+// VenueUnknown, never VenueDefinitiveReject -- the code alone never decides
+// this without the evidenced HTTP 400.
+func TestAServerFaultCarryingTheSameCodeStaysUnknownNotTerminal(t *testing.T) {
+	err := translateOrderError(&demo.VenueError{Status: 503, Code: -4411}, "entry")
+	if got := ClassifyVenueError(err); got != VenueUnknown {
+		t.Fatalf("a 503 carrying code -4411 translated to %s, want %s: %v", got, VenueUnknown, err)
 	}
 }
 

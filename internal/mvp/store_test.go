@@ -35,7 +35,7 @@ func TestTheMemoryStoreRecordsTheWholeLifecycle(t *testing.T) {
 		fixedNow); err != nil {
 		t.Fatalf("RecordAcknowledgement: %v", err)
 	}
-	if err := s.RecordUnknownAcknowledgement(ctx, "c1", fixedNow); err != nil {
+	if err := s.RecordUnknownAcknowledgement(ctx, "c1", "transport error", fixedNow); err != nil {
 		t.Fatalf("RecordUnknownAcknowledgement: %v", err)
 	}
 	if err := s.RecordReconciliation(ctx, "s1", Reconciliation{AtUTC: fixedNow}); err != nil {

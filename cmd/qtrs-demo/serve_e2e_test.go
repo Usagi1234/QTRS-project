@@ -44,6 +44,15 @@ func switchedPolicy(t *testing.T, trading, providers, interactions bool) string 
 	s = strings.Replace(s, `guild_id: ""`, `guild_id: "guild-e2e"`, 1)
 	s = strings.Replace(s, `application_id: ""`, `application_id: "app-e2e"`, 1)
 	s = strings.Replace(s, `public_key_env: "DISCORD_PUBLIC_KEY"`, `public_key_env: "QTRS_E2E_DISCORD_PUBLIC_KEY"`, 1)
+	// The example policy deliberately omits the Owner-supplied THB/USD rate
+	// (demo_mvp.example.yaml:110-112), so admission fails closed without one.
+	// The E2E fixture supplies one dated at e2eAt, well inside fx_rate_validity,
+	// nested under risk.capital alongside capital_reserve_quote.
+	s = strings.Replace(s, "capital_reserve_quote: 6.25",
+		"capital_reserve_quote: 6.25\n"+
+			"    fx_rate_thb_per_usd: 32.0\n"+
+			"    fx_rate_observed_at_utc: "+e2eAt+"\n"+
+			`    fx_rate_source: "e2e-fixture"`, 1)
 	p := filepath.Join(t.TempDir(), "policy.yaml")
 	if err := os.WriteFile(p, []byte(s), 0o600); err != nil {
 		t.Fatal(err)

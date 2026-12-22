@@ -151,8 +151,10 @@ func TestStopBlocksNewEntriesAndNeverDisablesExposureManagement(t *testing.T) {
 	if !r.Accepted {
 		t.Fatalf("/stop: %+v", r)
 	}
-	if !strings.Contains(r.Message, "remain active") {
-		t.Fatalf("/stop must state that management continues: %q", r.Message)
+	// Owner's §4: /stop is not an indefinite pause message — it says the
+	// exposure will be driven to a safe, deterministic close.
+	if !strings.Contains(r.Message, "safe, deterministic close") {
+		t.Fatalf("/stop must state that the exposure will be closed safely: %q", r.Message)
 	}
 	if !r.Status.ExposureManaged {
 		t.Fatal("the status must assert the invariant")

@@ -148,6 +148,7 @@ func ProductionRegistry(cfg *Config) Registry {
 	return Registry{
 		AdapterGPT:    ProviderAdapter{AdapterName: AdapterGPT, Enabled: enabled},
 		AdapterClaude: ProviderAdapter{AdapterName: AdapterClaude, Enabled: enabled},
+		AdapterRule:   RuleAdapter{},
 	}
 }
 
@@ -180,6 +181,19 @@ type AIRunner struct {
 	now         func() time.Time
 
 	lastAsked time.Time
+
+	// pendingAgreement holds a proposer's already-validated EntryProposal
+	// while RequireAgreement is waiting on the checker (AAI-03, round 4).
+	// The proposer's original async request is CONSUMED the moment it is
+	// validated, so asking the proposer again on a later cycle would not
+	// retrieve that same answer -- it would open a brand new question and
+	// silently discard the one already held. Keeping it here means the
+	// checker alone is polled on every later cycle, with no new proposer
+	// call and no re-billing, until the checker answers or this proposal's
+	// own original expiry/staleness makes it unusable (checked by
+	// DecideEntry exactly as for any other proposal -- holding it here
+	// never extends its TTL).
+	pendingAgreement *EntryProposal
 }
 
 // NewAIRunner builds a runner over a resolved registry.
@@ -234,7 +248,35 @@ func (r *AIRunner) BudgetBlockers(a Accounting) []string {
 // per-call cap before accounting, so a 200-token answer under a 100-token cap
 // was booked as 100 and accepted: the budget showed 199 of 100 used and the
 // decision proceeded. Actual spend is not a policy choice.
-func (r *AIRunner) charge(a *Accounting, raw RawResponse, callErr error) error {
+// subscriptionAdapter is implemented ONLY by an adapter that is flat-fee and
+// therefore NEVER has per-call token/cost usage to report -- this is an
+// explicit opt-in, not an inference from "not *HTTPProvider": an unknown or
+// test-double adapter that does not implement it keeps the strict rule
+// below unchanged, exactly as a real metered provider would. Blanket-
+// exempting every non-HTTPProvider adapter was AAI-01's actual regression
+// risk, called out explicitly in the correction: "never blanket-treat
+// non-HTTPProvider adapters as free."
+type subscriptionAdapter interface {
+	Subscription() bool
+}
+
+func isSubscriptionAdapter(ad Adapter) bool {
+	s, ok := ad.(subscriptionAdapter)
+	return ok && s.Subscription()
+}
+
+// charge's "paid continuation stops when spend is UNKNOWN" prohibition is
+// about a METERED call: one that is expected to report real usage. A
+// subscription adapter never has usage to report, so a successful
+// subscription answer with none is not itself a budget violation: AAI-01
+// was this gate rejecting EVERY completed answer, subscription or metered
+// alike, which made a subscription adapter permanently unusable through the
+// real runner. The unknown-usage call is still always counted
+// (AIUsageUnknownCalls), so the audit trail never hides it; this does not
+// exempt a subscription adapter from any other bound (retries, cadence,
+// pending/concurrency, token/cost budgets), and it grants nothing to an
+// adapter that does not explicitly declare itself a subscription.
+func (r *AIRunner) charge(a *Accounting, raw RawResponse, callErr error, ad Adapter) error {
 	a.AICallsSession++
 	a.AICallsToday++
 	tokens := maxInt(raw.TokensUsed, 0)
@@ -246,16 +288,17 @@ func (r *AIRunner) charge(a *Accounting, raw RawResponse, callErr error) error {
 	if !raw.UsageKnown() {
 		// The spend of this call is UNKNOWN. That is always recorded.
 		a.AIUsageUnknownCalls++
-		if callErr == nil {
+		if callErr == nil && !isSubscriptionAdapter(ad) {
 			// The provider ANSWERED and reported no usage at all. Continuing to
 			// pay for calls while the spend is unknown is exactly what a budget
 			// forbids, so paid continuation stops here.
 			return fmt.Errorf("%w: the provider answered without reporting its usage, so the spend is "+
 				"UNKNOWN and paid continuation stops", ErrProviderUnavailable)
 		}
-		// The call FAILED. A failed attempt usually reports nothing, and the
-		// bounded retry exists for exactly that case: the attempt is counted,
-		// the unknown spend is flagged, and the retry is allowed.
+		// The call FAILED, or it is a non-metered (subscription) adapter that
+		// never has usage to report. A failed attempt usually reports nothing,
+		// and the bounded retry exists for exactly that case: the attempt is
+		// counted, the unknown spend is flagged, and the retry is allowed.
 	}
 	if tokens > *r.cfg.AI.MaxTokensPerCall {
 		return fmt.Errorf("%w: the provider used %d tokens for one call, above max_tokens_per_call %d; "+
@@ -292,7 +335,7 @@ func (r *AIRunner) askEntry(ctx context.Context, a *Accounting, ad Adapter, req 
 		}
 		cancel()
 		// Charge first: an attempt that failed may still have been billed.
-		if cerr := r.charge(a, raw, err); cerr != nil {
+		if cerr := r.charge(a, raw, err, ad); cerr != nil {
 			// A usage or budget violation is terminal for this decision: paying
 			// more to find out is exactly what the budget forbids.
 			return EntryProposal{}, cerr
@@ -302,7 +345,7 @@ func (r *AIRunner) askEntry(ctx context.Context, a *Accounting, ad Adapter, req 
 			a.AIRetries++
 			continue
 		}
-		p, verr := ValidateEntry(ad.Name(), req, raw, r.now().UTC())
+		p, verr := ValidateEntry(ad.Name(), req, raw, r.now().UTC(), isSubscriptionAdapter(ad))
 		if verr != nil {
 			lastErr = verr
 			a.AIRetries++
@@ -317,6 +360,9 @@ func (r *AIRunner) askEntry(ctx context.Context, a *Accounting, ad Adapter, req 
 	}
 	return EntryProposal{}, lastErr
 }
+
+// errManagementNotDue means the cadence has not elapsed. Nothing failed.
+var errManagementNotDue = fmt.Errorf("%w: the next management decision is not due yet", ErrProviderUnavailable)
 
 // ManageDecisionNow is the MANAGEMENT path, and it goes through the runner for
 // exactly the same reason the entry path does.
@@ -334,8 +380,27 @@ func (r *AIRunner) ManageDecisionNow(ctx context.Context, a *Accounting, req AIR
 	if err := req.Validate(); err != nil {
 		return ManageProposal{}, err
 	}
-	if !r.Due() {
-		return ManageProposal{}, ErrProviderUnavailable
+	now := r.now().UTC()
+	// AAI-03: the cadence gate governs when a NEW analysis may be OPENED. It
+	// must never also block CONSUMING an async answer that already arrived,
+	// still fresh, for the exact position/session/snapshot already being
+	// asked about -- that is not a new paid question, so it owes the cadence
+	// nothing. Without this, an answer that arrived well inside its own TTL
+	// was still discarded because the next cadence-gated poll came later than
+	// the answer's own expiry (ProposalInterval=15m vs MaxStaleness=5m).
+	asyncHit := asyncReady(r.proposer, req, now)
+	if !r.Due() && !asyncHit {
+		return ManageProposal{}, errManagementNotDue
+	}
+	// AAI-02 (round 3): when a ready async answer is being consumed, it is
+	// validated against the ORIGINAL request it actually answered, never
+	// against this call's live `req` -- production mints a new RequestID (and
+	// RequestedUTC) on every poll, so validating against the live req would
+	// let a late poll rejuvenate an already-expired answer's freshness. See
+	// originalRequest's comment in async_adapter.go.
+	effectiveReq := req
+	if asyncHit {
+		effectiveReq = asyncOriginalRequest(r.proposer, req, now)
 	}
 	r.lastAsked = r.now().UTC()
 	if b.OpenPosition == nil {
@@ -352,14 +417,14 @@ func (r *AIRunner) ManageDecisionNow(ctx context.Context, a *Accounting, req AIR
 			return ManageProposal{}, lastErr
 		}
 		cctx, cancel := context.WithTimeout(ctx, *r.cfg.AI.ProposalTimeout)
-		b.Context = req
+		b.Context = effectiveReq
 		raw, err := r.invoke(cctx, a, r.proposer, b, i, true)
 		if errors.Is(err, errSpendBlocked) {
 			cancel()
 			return ManageProposal{}, err
 		}
 		cancel()
-		if cerr := r.charge(a, raw, err); cerr != nil {
+		if cerr := r.charge(a, raw, err, r.proposer); cerr != nil {
 			return ManageProposal{}, cerr
 		}
 		if err != nil {
@@ -367,13 +432,13 @@ func (r *AIRunner) ManageDecisionNow(ctx context.Context, a *Accounting, req AIR
 			a.AIRetries++
 			continue
 		}
-		p, verr := ValidateManage(r.proposer.Name(), req, raw, r.now().UTC())
+		p, verr := ValidateManage(r.proposer.Name(), effectiveReq, raw, r.now().UTC(), isSubscriptionAdapter(r.proposer))
 		if verr != nil {
 			lastErr = verr
 			a.AIRetries++
 			continue
 		}
-		if berr := p.BindsTo(req, r.now().UTC()); berr != nil {
+		if berr := p.BindsTo(effectiveReq, r.now().UTC()); berr != nil {
 			lastErr = berr
 			a.AIRetries++
 			continue
@@ -415,13 +480,13 @@ func (r *AIRunner) PreflightCall(ctx context.Context, a *Accounting, ad Adapter,
 		return EntryProposal{}, raw, err
 	}
 	// Charge first: an attempt that failed may still have been billed.
-	if cerr := r.charge(a, raw, err); cerr != nil {
+	if cerr := r.charge(a, raw, err, ad); cerr != nil {
 		return EntryProposal{}, raw, cerr
 	}
 	if err != nil {
 		return EntryProposal{}, raw, err
 	}
-	p, verr := ValidateEntry(ad.Name(), req, raw, r.now().UTC())
+	p, verr := ValidateEntry(ad.Name(), req, raw, r.now().UTC(), isSubscriptionAdapter(ad))
 	if verr != nil {
 		return EntryProposal{}, raw, verr
 	}
@@ -437,21 +502,6 @@ func (r *AIRunner) PreflightCall(ctx context.Context, a *Accounting, ad Adapter,
 // A provider failure, an invalid structure, a stale proposal or a disagreement
 // all end in a BLOCKED decision. None of them touches exposure management.
 func (r *AIRunner) EntryDecisionNow(ctx context.Context, a *Accounting, b Brief) EntryDecision {
-	// The CADENCE IS ENFORCED HERE, before any call is made. In r1 Due() was
-	// advisory: EntryDecisionNow stamped lastAsked and called the provider
-	// regardless, so two decisions in the same instant made two paid calls
-	// under a 15-minute cadence. A cadence that the calling path can skip is
-	// not a cadence.
-	if !r.Due() {
-		return EntryDecision{Action: ActionNoTrade, Blocked: true,
-			BlockedReason: fmt.Sprintf(
-				"the proposal cadence %s has not elapsed since the last request at %s, so no provider "+
-					"call is made", r.cfg.AI.ProposalInterval, r.lastAsked.Format(time.RFC3339))}
-	}
-	r.lastAsked = r.now().UTC()
-	if bl := r.BudgetBlockers(*a); len(bl) > 0 {
-		return EntryDecision{Action: ActionNoTrade, Blocked: true, BlockedReason: bl[0]}
-	}
 	req := b.Context
 	if req.RequestID == "" {
 		// A brief with no bound context cannot produce a bindable answer. The
@@ -460,8 +510,58 @@ func (r *AIRunner) EntryDecisionNow(ctx context.Context, a *Accounting, b Brief)
 		req = AIRequest{Purpose: PurposeEntryProposal, PromptVersion: PromptVersion,
 			RequestedUTC: r.now().UTC(), TTL: *r.cfg.AI.MaxStaleness}
 	}
+	now := r.now().UTC()
+
+	// AAI-03 (round 4): a proposer answer already validated on an earlier
+	// cycle, still waiting on the checker's agreement, is replayed from
+	// here instead of asking the proposer again. See pendingAgreement's
+	// comment on the struct for why re-asking would lose it.
+	if r.pendingAgreement != nil {
+		if r.pendingAgreement.Expired(now) {
+			// The checker never caught up before the proposer's own
+			// original answer ran out. Dropping it here is not a TTL
+			// extension -- it is giving up on an answer that is no longer
+			// usable, so the next cycle, if due, may ask a fresh one.
+			r.pendingAgreement = nil
+		} else {
+			return r.finishEntryAgreement(ctx, a, b, req, *r.pendingAgreement)
+		}
+	}
+
 	proposerReq := req
 	proposerReq.Purpose = PurposeEntryProposal
+	// The CADENCE IS ENFORCED HERE, before any NEW call is made. In r1 Due()
+	// was advisory: EntryDecisionNow stamped lastAsked and called the
+	// provider regardless, so two decisions in the same instant made two
+	// paid calls under a 15-minute cadence. A cadence that the calling path
+	// can skip is not a cadence.
+	//
+	// AAI-03: that gate must not ALSO block picking up an async answer that
+	// already arrived, still fresh, for this exact proposal -- consuming it
+	// opens no new question, so it owes the cadence nothing. See the
+	// matching comment in ManageDecisionNow. Round 3 additionally fixes the
+	// ACTUAL caller: runtime.go used to return NO_ENTRY on !Due() before this
+	// function (and its asyncReady bypass) was ever reached, which made this
+	// bypass unreachable from the real Step() path; that outer gate is
+	// removed in runtime.go so this is the only cadence gate on entry.
+	asyncHit := asyncReady(r.proposer, proposerReq, now)
+	if !r.Due() && !asyncHit {
+		return EntryDecision{Action: ActionNoTrade, Blocked: true, NotDue: true,
+			BlockedReason: fmt.Sprintf(
+				"the proposal cadence %s has not elapsed since the last request at %s, so no provider "+
+					"call is made", r.cfg.AI.ProposalInterval, r.lastAsked.Format(time.RFC3339))}
+	}
+	// AAI-02 (round 3): validate against the ORIGINAL request the ready
+	// answer actually answered, never this call's live proposerReq -- see
+	// the matching comment and asyncOriginalRequest in ManageDecisionNow /
+	// async_adapter.go.
+	if asyncHit {
+		proposerReq = asyncOriginalRequest(r.proposer, proposerReq, now)
+	}
+	r.lastAsked = r.now().UTC()
+	if bl := r.BudgetBlockers(*a); len(bl) > 0 {
+		return EntryDecision{Action: ActionNoTrade, Blocked: true, BlockedReason: bl[0]}
+	}
 	p, err := r.askEntry(ctx, a, r.proposer, proposerReq, b)
 	if err != nil {
 		return EntryDecision{Action: ActionNoTrade, Blocked: true,
@@ -470,13 +570,29 @@ func (r *AIRunner) EntryDecisionNow(ctx context.Context, a *Accounting, b Brief)
 	if !*r.cfg.AI.Entry.RequireAgreement {
 		return DecideEntry(r.cfg, &p, nil, r.now().UTC())
 	}
+	return r.finishEntryAgreement(ctx, a, b, req, p)
+}
+
+// finishEntryAgreement asks the checker for the SAME question the proposer
+// (p) already answered, never the proposer again. If the checker has not
+// answered yet, p is held as r.pendingAgreement so the next cycle polls only
+// the checker; if the checker answers, the two are combined through the same
+// DecideEntry every other path uses, which applies its own staleness/expiry
+// check to p exactly as it would to a freshly asked proposal.
+func (r *AIRunner) finishEntryAgreement(ctx context.Context, a *Accounting, b Brief, req AIRequest,
+	p EntryProposal) EntryDecision {
 	checkerReq := req
 	checkerReq.Purpose = PurposeEntryCheck
 	checkerReq.RequestID += "-check"
+	if asyncReady(r.checker, checkerReq, r.now().UTC()) {
+		checkerReq = asyncOriginalRequest(r.checker, checkerReq, r.now().UTC())
+	}
 	c, cerr := r.askEntry(ctx, a, r.checker, checkerReq, b)
 	if cerr != nil {
+		r.pendingAgreement = &p
 		return EntryDecision{Action: ActionNoTrade, Blocked: true,
 			BlockedReason: fmt.Sprintf("the checker %s produced no usable proposal: %v", r.checker.Name(), cerr)}
 	}
+	r.pendingAgreement = nil
 	return DecideEntry(r.cfg, &p, &c, r.now().UTC())
 }

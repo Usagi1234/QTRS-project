@@ -383,6 +383,10 @@ type Prerequisites struct {
 	LeverageVerified   int
 	MarginTypeVerified string
 	HedgeModeVerified  bool
+	// MarginModeVerified is the venue-reported multiAssetsMargin value. This
+	// task supports single-asset (non-portfolio) margin only, mirroring the
+	// one-way-mode-only constraint on HedgeModeVerified.
+	MarginModeVerified bool
 	// HedgeModeReported and MarginModeReported are whether the venue actually
 	// STATED each mode. An omitted boolean decodes as false, which reads just
 	// like a confirmed "off"; these flags keep the two apart.
@@ -495,6 +499,9 @@ func EvaluateGate(cfg *Config, s Snapshot, e Exposure, a Accounting, p Prerequis
 	if !p.MarginModeReported {
 		block("the venue did not state the margin-mode flag, so the margin mode is UNVERIFIED; " +
 			"this prerequisite fails closed")
+	} else if p.MarginModeVerified {
+		block("verified multi-assets margin mode is on; this task supports single-asset " +
+			"(non-portfolio) margin only")
 	}
 	if *cfg.Account.RequireCanTradeFlag {
 		switch {

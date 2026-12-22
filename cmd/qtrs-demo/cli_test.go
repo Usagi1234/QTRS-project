@@ -128,7 +128,7 @@ func TestCLIFailsClosedOnAnIncompletePolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	broken := strings.Replace(string(raw), "max_daily_loss_quote: 6.0", "", 1)
+	broken := strings.Replace(string(raw), "max_daily_loss_quote: 3.80", "", 1)
 	if broken == string(raw) {
 		t.Fatal("fixture failed to omit daily loss cap")
 	}
@@ -514,7 +514,7 @@ func TestCLIAdversarialScenariosAllBehaveSafely(t *testing.T) {
 			break
 		}
 	}
-	if !strings.HasSuffix(prot, ":0.00100000") {
+	if !strings.HasSuffix(prot, ":0.00700000") {
 		t.Fatalf("protection was not sized to the filled half: %q in %v", prot, pf.Calls)
 	}
 

@@ -79,7 +79,13 @@ type AIRequest struct {
 	RequestID  string `json:"request_id"`
 	Purpose    string `json:"purpose"`
 	SnapshotID string `json:"snapshot_id"`
-	SessionID  string `json:"session_id"`
+	// BarWindowID, when the request was built from a real Snapshot, is that
+	// snapshot's closed-bar-window identity (see Snapshot.BarWindowID). It
+	// is used only by the async adapter to decide whether a later poll is
+	// still asking about the same outstanding question; it plays no part in
+	// validating a model's answer, which stays bound to SnapshotID alone.
+	BarWindowID string `json:"bar_window_id,omitempty"`
+	SessionID   string `json:"session_id"`
 	// PositionID is required for a management decision and empty for an entry
 	// decision: there is no position yet.
 	PositionID    string        `json:"position_id,omitempty"`
@@ -99,7 +105,8 @@ type AIRequest struct {
 func NewAIRequest(purpose string, s Snapshot, sessionID, positionID string, now time.Time,
 	ttl time.Duration) AIRequest {
 	r := AIRequest{
-		Purpose: purpose, SnapshotID: s.SnapshotID, SessionID: sessionID, PositionID: positionID,
+		Purpose: purpose, SnapshotID: s.SnapshotID, BarWindowID: s.BarWindowID,
+		SessionID: sessionID, PositionID: positionID,
 		Symbol: s.Symbol, Timeframe: s.Timeframe, PromptVersion: PromptVersion,
 		RequestedUTC: now.UTC(), TTL: ttl,
 	}
@@ -273,9 +280,17 @@ func BriefForPosition(cfg *Config, s Snapshot, e Exposure, now time.Time) (Brief
 // ExpiresUTC is computed from the request, not from the answer — otherwise a
 // late answer would silently extend its own life.
 type ProposalIdentity struct {
-	RequestID     string    `json:"request_id"`
-	Purpose       string    `json:"purpose"`
-	SnapshotID    string    `json:"snapshot_id"`
+	RequestID  string `json:"request_id"`
+	Purpose    string `json:"purpose"`
+	SnapshotID string `json:"snapshot_id"`
+	// BarWindowID is the request's bar-window identity (DEMO2-ASYNC-PENDING-001),
+	// carried through unchanged from the request that produced this answer. It
+	// is empty whenever that request had none (legacy/manual fixtures), and it
+	// never substitutes for SnapshotID in BindsTo: it exists only so
+	// MatchesLiveContext can recognise a same-closed-bar re-check despite live
+	// observation drift. SnapshotID above still carries the full, original
+	// identity untouched.
+	BarWindowID   string    `json:"bar_window_id,omitempty"`
 	SessionID     string    `json:"session_id"`
 	PositionID    string    `json:"position_id,omitempty"`
 	Symbol        string    `json:"symbol"`
@@ -289,15 +304,27 @@ type ProposalIdentity struct {
 	// it is false the spend is UNKNOWN, which must stop paid continuation
 	// rather than be treated as zero.
 	UsageKnown bool `json:"usage_known"`
+
+	// Subscription states that the answering adapter EXPLICITLY declared
+	// itself flat-fee (AsyncCallbackAdapter.Subscription(), see adapters.go's
+	// subscriptionAdapter). It is recorded truthfully from the adapter's own
+	// opt-in, never inferred or fabricated, and it never substitutes for
+	// UsageKnown: a subscription answer still truthfully reports UNKNOWN
+	// usage. It exists only so DecideEntry can tell "this provider never has
+	// usage to report" apart from "this metered provider answered without
+	// reporting its usage", which stays blocked exactly as before.
+	Subscription bool `json:"subscription"`
 }
 
-func identityFrom(req AIRequest, now time.Time, usageKnown bool) ProposalIdentity {
+func identityFrom(req AIRequest, now time.Time, usageKnown, subscription bool) ProposalIdentity {
 	return ProposalIdentity{
 		RequestID: req.RequestID, Purpose: req.Purpose, SnapshotID: req.SnapshotID,
-		SessionID: req.SessionID, PositionID: req.PositionID, Symbol: req.Symbol,
+		BarWindowID: req.BarWindowID,
+		SessionID:   req.SessionID, PositionID: req.PositionID, Symbol: req.Symbol,
 		Timeframe: req.Timeframe, PromptVersion: req.PromptVersion,
 		RequestedUTC: req.RequestedUTC.UTC(), GeneratedUTC: now.UTC(),
 		ExpiresUTC: req.RequestedUTC.UTC().Add(req.TTL), UsageKnown: usageKnown,
+		Subscription: subscription,
 	}
 }
 
@@ -352,6 +379,60 @@ func (id ProposalIdentity) BindsTo(req AIRequest, now time.Time) error {
 	return nil
 }
 
+// MatchesLiveContext re-checks that an already-validated answer is still
+// about the CURRENT snapshot, session and position, and still unexpired, at
+// the moment it is actually ACTED on (as opposed to the moment it was
+// validated). It deliberately omits BindsTo's RequestID check: a consumed
+// async answer is validated against its own ORIGINAL request identity (see
+// ManageDecisionNow/EntryDecisionNow and asyncOriginalRequest in
+// async_adapter.go), which by design differs from the new RequestID a live
+// poll mints every cycle for the same still-open question. Requiring
+// RequestID equality here would reject every legitimately-consumed async
+// answer; the drift this guards against -- the exposure or session having
+// moved on since validation -- is still fully caught by SnapshotID,
+// SessionID, PositionID and Expired.
+//
+// DEMO2-ASYNC-PENDING-001 (correction): the snapshot check below accepts a
+// BarWindowID match in place of full SnapshotID equality, using the exact
+// same same-closed-bar-window fallback semantics as the async adapter's
+// sameOpenQuestion (async_adapter.go) -- when BOTH sides carry a
+// BarWindowID, that decides; otherwise the full SnapshotID comparison below
+// still applies unchanged. Without this, the async adapter's own
+// BarWindowID-aware consumption (which already returns id.SnapshotID exactly
+// as the ORIGINAL answered snapshot, never relabelled) was still rejected
+// here, because this re-check compared that original snapshot against the
+// CURRENT live req, which drifts on every tick whenever only live
+// observations (funding/open-interest/mark) moved. id.SnapshotID itself is
+// never changed or ignored: a genuinely new closed bar, a new session, a new
+// position or an expired answer are all still refused exactly as before.
+func (id ProposalIdentity) MatchesLiveContext(req AIRequest, now time.Time) error {
+	switch {
+	case !sameBarWindowOrSnapshot(id.BarWindowID, id.SnapshotID, req.BarWindowID, req.SnapshotID):
+		return fmt.Errorf("%w: the answer is about snapshot %q, not the live snapshot %q",
+			ErrProposalInvalid, truncate(id.SnapshotID, 40), truncate(req.SnapshotID, 40))
+	case id.SessionID != req.SessionID:
+		return fmt.Errorf("%w: the answer belongs to another session", ErrProposalInvalid)
+	case id.PositionID != req.PositionID:
+		return fmt.Errorf("%w: the answer is about another position", ErrProposalInvalid)
+	}
+	if id.Expired(now) {
+		return fmt.Errorf("%w: the answer expired at %s", ErrProposalStale,
+			id.ExpiresUTC.Format(time.RFC3339))
+	}
+	return nil
+}
+
+// sameBarWindowOrSnapshot mirrors async_adapter.go's sameOpenQuestion
+// fallback: when both sides carry a BarWindowID, that alone decides; when
+// either side lacks one, the full SnapshotID comparison is authoritative, so
+// legacy and manually-built requests see no behavior change.
+func sameBarWindowOrSnapshot(haveBarWindow, haveSnapshot, wantBarWindow, wantSnapshot string) bool {
+	if haveBarWindow != "" && wantBarWindow != "" {
+		return haveBarWindow == wantBarWindow
+	}
+	return haveSnapshot == wantSnapshot
+}
+
 // Expired reports whether the answer has passed its expiry.
 func (id ProposalIdentity) Expired(now time.Time) bool {
 	if id.ExpiresUTC.IsZero() {
@@ -400,7 +481,8 @@ func (r RawResponse) UsageKnown() bool { return r.UsageReported || r.TokensUsed 
 // keyword. Confidence must be a real number in [0,1].
 // The answer is also bound to the request that produced it, and it is given an
 // expiry derived from that request.
-func ValidateEntry(adapter string, req AIRequest, r RawResponse, now time.Time) (EntryProposal, error) {
+func ValidateEntry(adapter string, req AIRequest, r RawResponse, now time.Time,
+	subscription bool) (EntryProposal, error) {
 	if err := req.Validate(); err != nil {
 		return EntryProposal{}, err
 	}
@@ -422,7 +504,7 @@ func ValidateEntry(adapter string, req AIRequest, r RawResponse, now time.Time) 
 		return EntryProposal{}, fmt.Errorf("%w: %v", ErrProposalInvalid, err)
 	}
 	return EntryProposal{
-		ProposalIdentity: identityFrom(req, now, r.UsageKnown()),
+		ProposalIdentity: identityFrom(req, now, r.UsageKnown(), subscription),
 		Adapter:          adapter, Action: action, Confidence: r.Confidence,
 		Rationale: sanitizeRationale(r.Rationale), IssuedUTC: now.UTC(),
 		TokensUsed: maxInt(r.TokensUsed, 0), CostUSD: maxFloat(r.CostUSD, 0),
@@ -430,7 +512,8 @@ func ValidateEntry(adapter string, req AIRequest, r RawResponse, now time.Time) 
 }
 
 // ValidateManage is the management counterpart.
-func ValidateManage(adapter string, req AIRequest, r RawResponse, now time.Time) (ManageProposal, error) {
+func ValidateManage(adapter string, req AIRequest, r RawResponse, now time.Time,
+	subscription bool) (ManageProposal, error) {
 	if err := req.Validate(); err != nil {
 		return ManageProposal{}, err
 	}
@@ -452,7 +535,7 @@ func ValidateManage(adapter string, req AIRequest, r RawResponse, now time.Time)
 		return ManageProposal{}, fmt.Errorf("%w: %v", ErrProposalInvalid, err)
 	}
 	return ManageProposal{
-		ProposalIdentity: identityFrom(req, now, r.UsageKnown()),
+		ProposalIdentity: identityFrom(req, now, r.UsageKnown(), subscription),
 		Adapter:          adapter, Action: action, Confidence: r.Confidence,
 		Rationale: sanitizeRationale(r.Rationale), IssuedUTC: now.UTC(),
 		TokensUsed: maxInt(r.TokensUsed, 0), CostUSD: maxFloat(r.CostUSD, 0),
@@ -489,6 +572,9 @@ type EntryDecision struct {
 	Checker       *EntryProposal `json:"checker_proposal,omitempty"`
 	Blocked       bool           `json:"blocked"`
 	BlockedReason string         `json:"blocked_reason,omitempty"`
+	// NotDue marks a block that is only the cadence: nothing was asked and
+	// nothing failed.
+	NotDue bool `json:"not_due,omitempty"`
 }
 
 // DecideEntry applies the configured proposer-and-checker policy.
@@ -503,8 +589,16 @@ func DecideEntry(cfg *Config, proposer, checker *EntryProposal, now time.Time) E
 	}
 	// An answer whose spend is unknown must not authorize a new entry: the next
 	// paid call would be made with no idea what the budget has left.
+	//
+	// A proposal from an adapter that EXPLICITLY declared itself a flat-fee
+	// subscription (Subscription=true, set only from the adapter's own opt-in
+	// marker, never inferred) is the one exception: it never has usage to
+	// report, so "no usage reported" is not evidence of an unaccounted paid
+	// call. This does not relax the rule for any metered/paid adapter: an
+	// unknown-usage answer from one of those still blocks here exactly as
+	// before, because its Subscription field is false.
 	for _, p := range []*EntryProposal{proposer, checker} {
-		if p != nil && !p.UsageKnown {
+		if p != nil && !p.UsageKnown && !p.Subscription {
 			d.Blocked = true
 			d.BlockedReason = fmt.Sprintf("the %s provider reported no usage, so the spend is UNKNOWN; "+
 				"paid continuation stops until it is known", p.Adapter)
