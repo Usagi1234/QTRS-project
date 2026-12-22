@@ -193,3 +193,22 @@ suites pass except the same 17 BTCUSDT tests. NOT run against Binance or Neon.
 - Package: `artifacts/qtrs-pc/qtrs-pc.zip` (git-ignored, no secrets).
 - Verified: suites, the lock on a throwaway PostgreSQL, the launcher with a fake
   bot on macOS, and cross-compilation. NOT yet run on Windows.
+- Limits changed by the Owner on 2026-12-23, now set in USD: 5 per UTC day (and
+  per session), 10 in total. This replaces item 19 (4.39 / 10.24 USDT).
+- Capital is now `capital_usd: 30` (Owner, same day), counted 1:1 in USDT. In this
+  mode no exchange rate is fetched or used; `capital_thb` still works elsewhere.
+- Discord (Owner, same day): commands are accepted in every channel of the server
+  (`control_authorization: guild_members`); notifications go to channel
+  1581398751715655750.
+- Discord notices and command replies are now short Thai cards
+  (`internal/mvp/notify_card.go`). The technical text stays in the runtime log.
+  Trade cards carry Buy/Sell buttons that are always disabled; a pressed button
+  is refused by the receiver. The real webhook answered 400 to the buttons and the
+  card was resent without them (2026-12-23), so notices are now posted by the QTRS
+  bot (`discord.bot_token_env`, `DISCORD_BOT_TOKEN` in `.env`) to
+  `discord.channel_id`; the webhook is the fallback. Tried with the real
+  token on 2026-12-23: the card arrived with both disabled buttons.
+- `/status` now shows each entry condition for the last closed candle and the next
+  check time (`internal/mvp/entry_signal.go`, report only). The ordinary wait
+  between candles is no longer shown as a data problem; the gate is unchanged.
+- Run folder on the PC: `C:\Users\noino\QTRS-bot` (outside OneDrive).

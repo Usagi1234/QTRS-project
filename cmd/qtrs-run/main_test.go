@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -26,11 +27,20 @@ func TestReadEnvAndMissingSettings(t *testing.T) {
 	}
 }
 
-func TestApplyFXKeepsTheShippedPolicyValid(t *testing.T) {
+func TestApplyFXKeepsATHBPolicyValid(t *testing.T) {
 	text, err := os.ReadFile("../../configs/demo_mvp.session_xauusdt_rules.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if fxLine.Match(text) {
+		t.Fatal("the shipped policy is in USD, so the launcher must not look for a rate")
+	}
+	usd := regexp.MustCompile(`(?m)^    capital_usd: .*$`)
+	if !usd.Match(text) {
+		t.Fatal("capital_usd not found")
+	}
+	text = usd.ReplaceAll(text, []byte("    capital_thb: 1000.0\n    fx_rate_validity: 24h\n    fx_rate_thb_per_usd: 34.17\n"+
+		"    fx_rate_observed_at_utc: 2026-12-22T12:18:22Z\n    fx_rate_source: \"test\""))
 	now := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
 	out, err := applyFX(text, 34.5, now.Add(-time.Hour), now)
 	if err != nil {

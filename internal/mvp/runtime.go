@@ -84,6 +84,8 @@ type Runtime struct {
 	// notify delivers material-event notices. It is never nil: NewRuntime
 	// defaults it to the no-op notifier.
 	notify Notifier
+	// trade describes the open position for its closing card.
+	trade tradeMark
 	// managementUnavailableNotified latches once management/AI becomes
 	// unavailable while managing an open position, so a stall that persists
 	// across many cycles sends exactly ONE notice, not one per cycle. It
@@ -398,6 +400,18 @@ func (r *Runtime) actNotify(kind, f string, a ...any) {
 	}
 }
 
+// actCard is actNotify with a card for a notifier that can show one. The log
+// keeps the full technical text either way.
+func (r *Runtime) actCard(kind string, c Card, f string, a ...any) {
+	cn, ok := r.notify.(cardNotifier)
+	if !ok {
+		r.actNotify(kind, f, a...)
+		return
+	}
+	r.act(f, a...)
+	cn.NotifyCard(kind, c)
+}
+
 // closeNotifier drains and stops the notifier at the one lifecycle boundary
 // (shutdownSafety). A bound separate from the shutdown safety bound is used
 // deliberately: it is sized for a few queued, already-paced sends, not for
@@ -526,7 +540,12 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		if ferr := r.eng.Flatten(safe, gate.EmergencyReason, r.sleep); ferr != nil {
 			rep.Detail += "; " + ferr.Error()
 		}
-		r.actNotify("ฉุกเฉิน", "emergency exit: %s", rep.Detail)
+		state := "ปิดโพซิชันแล้ว"
+		if r.eng.exposure.FilledBaseQty > 0 {
+			state = "**ยังมีโพซิชันเปิดอยู่ เช็คบัญชี Demo**"
+		}
+		r.actCard("ฉุกเฉิน", Card{Title: "🚨 ปิดฉุกเฉิน", Color: cardRed,
+			Text: thaiReason(orUnknown(gate.EmergencyReason)) + "\n" + state}, "emergency exit: %s", rep.Detail)
 		r.closeReported()
 		rep.Status = r.ctl.Status(ctx)
 		return rep, nil
@@ -537,9 +556,10 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	switch {
 	case exp.FilledBaseQty > 0:
 		r.held = true
+		r.markHeld(exp)
 	case r.held && exp.State == SlotFree:
 		r.held = false
-		r.actNotify("ปิดโพซิชัน", "the position is flat at the exchange: its stop or take-profit triggered, or it was closed by hand")
+		r.actCard("ปิดโพซิชัน", r.closedCard("ชน TP/SL หรือปิดเอง", nil), "the position is flat at the exchange: its stop or take-profit triggered, or it was closed by hand")
 	}
 
 	// 6. Protection for exposure that has none. This is never gated on the AI,
@@ -603,9 +623,11 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	h := r.eng.Health()
 	usable, why := r.feed.Usable()
 	h.FeedUsable = usable && snap.Readiness.ReadyForNewEntry
+	h.FeedLive = usable
 	if r.refresh != nil {
 		r.feed.mu.Lock()
 		h.FeedUsable = h.FeedUsable && r.feed.online
+		h.FeedLive = h.FeedLive && r.feed.online
 		r.feed.mu.Unlock()
 	}
 	if db != nil && db.RecordSnapshot(safe, snap) != nil {
@@ -630,10 +652,11 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		// The AI can still close earlier, in the branch below.
 		if due, reason := r.closeoutDue(at); due {
 			rep.Detail = reason
-			if xerr := r.eng.ExitPosition(safe, reason, r.sleep); xerr != nil {
+			xerr := r.eng.ExitPosition(safe, reason, r.sleep)
+			if xerr != nil {
 				rep.Detail += "; " + xerr.Error()
 			}
-			r.actNotify("ปิดโพซิชัน", "closeout: %s", rep.Detail)
+			r.actCard("ปิดโพซิชัน", r.closedCard(thaiReason(reason), xerr), "closeout: %s", rep.Detail)
 			r.closeReported()
 			rep.Status = r.ctl.Status(ctx)
 			return rep, nil
@@ -664,10 +687,11 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 				reason = "stop: closing the still-open exposure deterministically, without AI"
 			}
 			rep.Detail = reason
-			if xerr := r.eng.ExitPosition(safe, reason, r.sleep); xerr != nil {
+			xerr := r.eng.ExitPosition(safe, reason, r.sleep)
+			if xerr != nil {
 				rep.Detail += "; " + xerr.Error()
 			}
-			r.actNotify("ปิดโพซิชัน", "expiry/stop close: %s", rep.Detail)
+			r.actCard("ปิดโพซิชัน", r.closedCard(thaiReason(reason), xerr), "expiry/stop close: %s", rep.Detail)
 			r.closeReported()
 			rep.Status = r.ctl.Status(ctx)
 			return rep, nil
@@ -719,17 +743,22 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 			// every cycle for as long as it stays down.
 			if !r.managementUnavailableNotified {
 				r.managementUnavailableNotified = true
-				r.actNotify("ข้อผิดพลาด", "manage: %s", rep.Detail)
+				r.actCard("ข้อผิดพลาด", errorCard("ดูแลโพซิชันมีปัญหา", rep.Detail), "manage: %s", rep.Detail)
 			} else {
 				r.act("manage: %s", rep.Detail)
 			}
 		case p.Action == ActionClose:
 			r.managementUnavailableNotified = false
 			rep.Detail = "the management decision was CLOSE"
-			if xerr := r.eng.ExitPosition(safe, rep.Detail, r.sleep); xerr != nil {
+			xerr := r.eng.ExitPosition(safe, rep.Detail, r.sleep)
+			if xerr != nil {
 				rep.Detail += "; " + xerr.Error()
 			}
-			r.actNotify("ปิดโพซิชัน", "manage: %s", rep.Detail)
+			why := "AI สั่งปิด"
+			if RuleBasedEnabled(r.cfg) {
+				why = "เทรนด์กลับทิศ"
+			}
+			r.actCard("ปิดโพซิชัน", r.closedCard(why, xerr), "manage: %s", rep.Detail)
 			r.closeReported()
 		default:
 			r.managementUnavailableNotified = false
@@ -904,7 +933,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 			// path, so a stalled provider does not refire this every cycle.
 			if !r.entryUnavailableNotified {
 				r.entryUnavailableNotified = true
-				r.actNotify("ข้อผิดพลาด", "entry: %s", rep.Detail)
+				r.actCard("ข้อผิดพลาด", errorCard("ยังเปิดไม้ใหม่ไม่ได้", rep.Detail), "entry: %s", rep.Detail)
 			} else {
 				r.act("no entry: %s", rep.Detail)
 			}
@@ -975,6 +1004,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 			orUnknown(adapterOf(dec.Proposer)), orUnknown(adapterOf(dec.Checker)), snap.SnapshotID),
 	}
 	rep.Action = "OPEN_ENTRY"
+	r.markOpening()
 	if oerr := r.eng.OpenEntry(ctx, plan, gate, in); oerr != nil {
 		rep.Detail = oerr.Error()
 		r.act("entry refused or uncertain: %s", rep.Detail)
@@ -1012,7 +1042,10 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		return rep, nil
 	}
 	rep.Detail = fmt.Sprintf("%s %s filled and protected", plan.Side, plan.QtyExact)
-	r.actNotify("เปิดโพซิชัน", "entry: %s", rep.Detail)
+	r.markHeld(Exposure{Side: plan.Side, EntryPrice: plan.ReferencePx})
+	r.markHeld(r.eng.Exposure())
+	r.actCard("เปิดโพซิชัน", openedCard(r.cfg, plan, r.eng.Exposure(), snap,
+		r.eng.Prerequisites().LeverageVerified), "entry: %s", rep.Detail)
 	r.held = true
 	rep.Status = r.ctl.Status(ctx)
 	return rep, nil
@@ -1077,6 +1110,15 @@ func (r *Runtime) finalizeIfDue(ctx context.Context) {
 	// AuditIncomplete rather than in a message this notifier can forward
 	// externally.
 	breakdown := "order outcome breakdown unavailable"
+	card := Card{Title: "⏹️ จบเซสชัน", Color: resultColor(acc.NetQuote())}
+	card.field("กำไร/ขาดทุน", "**"+money(acc.NetQuote())+"**")
+	card.field("ค่าธรรมเนียม", fmt.Sprintf("%.2f USDT", acc.FeesQuote))
+	if !acc.SessionStartUTC.IsZero() {
+		card.field("เวลา", shortDuration(r.now().UTC().Sub(acc.SessionStartUTC)))
+	}
+	if r.eng.incomeUnknown {
+		card.line("⚠️ อ่านยอดจาก Binance ไม่ครบ ตัวเลขอาจไม่ตรง")
+	}
 	if pg, ok := r.eng.recorder.(*PGStore); ok && sessionID != "" {
 		if sum, err := pg.OrderOutcomeSummaryForSession(ctx, sessionID); err == nil {
 			// orders here are DISTINCT order identities (entry/protection/
@@ -1088,6 +1130,12 @@ func (r *Runtime) finalizeIfDue(ctx context.Context) {
 				sum.Accepted, sum.Rejected, sum.NotSent, sum.Unknown, sum.Filled, sum.Attempted,
 				sum.CancelAttempted, sum.CancelSucceeded, sum.CancelRejected, sum.CancelUnknown,
 				sum.CancelNoSend)
+			if n := sum.Unknown + sum.CancelUnknown; n > 0 {
+				card.line(fmt.Sprintf("⚠️ มี %d คำสั่งที่ยังไม่รู้ผล", n))
+			}
+			if sum.FillCoverageIncomplete || sum.CancelCoverageIncomplete {
+				card.line("⚠️ บันทึกคำสั่งไม่ครบ")
+			}
 			if sum.FillCoverageIncomplete {
 				breakdown += "; a durable fill could not be bound to any order and is excluded"
 				r.eng.AuditIncomplete = append(r.eng.AuditIncomplete,
@@ -1107,9 +1155,10 @@ func (r *Runtime) finalizeIfDue(ctx context.Context) {
 			r.eng.AuditIncomplete = append(r.eng.AuditIncomplete,
 				fmt.Sprintf("session %s close summary breakdown could not be read: %v", sessionID, err))
 			breakdown = "order outcome breakdown incomplete (accepted/rejected/unknown/filled unread)"
+			card.line("⚠️ อ่านบันทึกคำสั่งไม่ได้")
 		}
 	}
-	r.actNotify("สรุปเซสชัน", "session %s closed automatically (flat after stop/expiry): net %.8f, "+
+	r.actCard("สรุปเซสชัน", card, "session %s closed automatically (flat after stop/expiry): net %.8f, "+
 		"realized %.8f, fees %.8f, funding %.8f, orders %d, %s", sessionID, acc.NetQuote(), acc.RealizedQuote,
 		acc.FeesQuote, acc.FundingQuote, acc.OrdersSession, breakdown)
 }
@@ -1176,7 +1225,7 @@ func (r *Runtime) Run(ctx context.Context, dial StreamDialer, interval time.Dura
 			return r.shutdownSafety(ctx)
 		}
 		if _, err := r.Step(ctx); err != nil {
-			r.actNotify("ข้อผิดพลาด", "cycle failed: %v", err)
+			r.actCard("ข้อผิดพลาด", errorCard("รอบทำงานมีปัญหา", err.Error()), "cycle failed: %v", err)
 		}
 		// EXT-001: the stage ends ITSELF — on the approved window, on the
 		// closed package or on a budget that reached its declared close-out
@@ -1273,7 +1322,9 @@ func (r *Runtime) shutdownSafety(ctx context.Context) error {
 	r.eng.Stop()
 	unresolved := func(why string, a ...any) error {
 		msg := fmt.Sprintf(why, a...)
-		r.actNotify("ข้อผิดพลาด", "shutdown safety: %s", msg)
+		c := errorCard("ปิดบอทแล้ว แต่ต้องเช็คบัญชี", msg)
+		c.Color = cardRed
+		r.actCard("ข้อผิดพลาด", c, "shutdown safety: %s", msg)
 		return fmt.Errorf("%w: %s", ErrShutdownExposureUnresolved, msg)
 	}
 	rec, err := r.eng.Reconcile(safe)
@@ -1316,7 +1367,12 @@ func (r *Runtime) shutdownSafety(ctx context.Context) error {
 	case workingEntries(final) > 0:
 		return unresolved("%d working entry order(s) could not be cancelled", workingEntries(final))
 	}
-	r.actNotify("สรุปเซสชัน", "shutdown safety: exposure %.8f, covered %.8f; clean stop",
+	off := Card{Title: "⏻ ปิดบอทแล้ว", Text: "ไม่มีโพซิชันค้าง", Color: cardGrey}
+	if exp.FilledBaseQty > 0 {
+		off.Text = fmt.Sprintf("ยังถือ %s %s · มี SL ครบ", exp.Side, plainNumber(exp.FilledBaseQty))
+		off.Color = cardYellow
+	}
+	r.actCard("สรุปเซสชัน", off, "shutdown safety: exposure %.8f, covered %.8f; clean stop",
 		exp.FilledBaseQty, exp.Protection.CoveredBaseQty)
 	r.closeFlatSession(safe, final)
 	return ctx.Err()

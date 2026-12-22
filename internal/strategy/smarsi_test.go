@@ -44,3 +44,23 @@ func TestSMARSIExit(t *testing.T) {
 		}
 	}
 }
+
+// The itemised checks and the decision must agree on every input.
+func TestChecksAgreeWithTheDecision(t *testing.T) {
+	for _, gap := range []float64{-1, -.25, -.2, 0, .2, .25, 1} {
+		for _, off := range []float64{-1, 0, 1} {
+			for _, rsi := range []float64{20, 30, 40, 50, 60, 70, 80} {
+				in := Inputs{SMASlow: 3600, SMAFast: 3600 + gap*8, Close: 3600 + gap*8 + off, ATR: 8, RSI: rsi}
+				l, _ := SMARSIChecks(true, in)
+				s, _ := SMARSIChecks(false, in)
+				got, _ := SMARSIEntry(in)
+				if (got == Long) != l.All() || (got == Short) != s.All() {
+					t.Fatalf("%+v: %s long=%+v short=%+v", in, got, l, s)
+				}
+			}
+		}
+	}
+	if _, ok := SMARSIChecks(true, Inputs{}); ok {
+		t.Fatal("unusable values were judged")
+	}
+}

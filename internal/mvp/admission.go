@@ -423,15 +423,16 @@ func capitalPolicy(cfg *Config) (*CapitalPolicy, error) {
 
 // usableCapital computes usable = min(C, available_margin) - capital_reserve.
 //
-// C is the Owner's THB capital expressed in quote units at the supplied FX
-// rate. The reserve is fixed and untouchable.
+// C is the Owner's capital in quote units (see capitalQuote). The reserve is fixed and untouchable.
 func usableCapital(cfg *Config, in AdmissionCapital, now time.Time) (Dec, Dec, Dec, Dec, error) {
 	pol, err := capitalPolicy(cfg)
 	if err != nil {
 		return DecZero, DecZero, DecZero, DecZero, err
 	}
-	if err := in.FX.Validate(*pol.FXRateValidity, now); err != nil {
-		return DecZero, DecZero, DecZero, DecZero, err
+	if pol.CapitalUSD == nil {
+		if err := in.FX.Validate(*pol.FXRateValidity, now); err != nil {
+			return DecZero, DecZero, DecZero, DecZero, err
+		}
 	}
 	if in.AvailableMarginQuote == nil {
 		return DecZero, DecZero, DecZero, DecZero, fmt.Errorf(
@@ -450,15 +451,7 @@ func usableCapital(cfg *Config, in AdmissionCapital, now time.Time) (Dec, Dec, D
 			"mvp: the available margin was read %s ago, outside max_data_age %s", age.Round(time.Second),
 			cfg.Risk.MaxDataAge.String())
 	}
-	thb, err := DecFromFloat(*pol.CapitalTHB, "risk.capital.capital_thb")
-	if err != nil {
-		return DecZero, DecZero, DecZero, DecZero, err
-	}
-	fx, err := DecFromFloat(in.FX.RateTHBPerUSD, "fx.rate_thb_per_usd")
-	if err != nil {
-		return DecZero, DecZero, DecZero, DecZero, err
-	}
-	capital, err := thb.Div(fx)
+	capital, err := capitalQuote(pol, in.FX)
 	if err != nil {
 		return DecZero, DecZero, DecZero, DecZero, err
 	}
@@ -484,6 +477,23 @@ func usableCapital(cfg *Config, in AdmissionCapital, now time.Time) (Dec, Dec, D
 			usable, reserve)
 	}
 	return capital, available, reserve, usable, nil
+}
+
+// capitalQuote is the Owner's capital in quote units: the USD amount as it is,
+// or the THB amount at the supplied FX rate.
+func capitalQuote(pol *CapitalPolicy, rate FXRate) (Dec, error) {
+	if pol.CapitalUSD != nil {
+		return DecFromFloat(*pol.CapitalUSD, "risk.capital.capital_usd")
+	}
+	thb, err := DecFromFloat(*pol.CapitalTHB, "risk.capital.capital_thb")
+	if err != nil {
+		return DecZero, err
+	}
+	fx, err := DecFromFloat(rate.RateTHBPerUSD, "fx.rate_thb_per_usd")
+	if err != nil {
+		return DecZero, err
+	}
+	return thb.Div(fx)
 }
 
 // costRates resolves the per-side cost rates and their labels.
@@ -642,6 +652,9 @@ func FixtureCapital(cfg *Config, now time.Time) AdmissionCapital {
 		// The fixture balance is the illustrated capital at the example rate,
 		// so the offline figures match the documented policy table.
 		available = *cfg.Risk.Capital.CapitalTHB / fixtureFXRate
+	}
+	if cfg != nil && cfg.Risk != nil && cfg.Risk.Capital != nil && cfg.Risk.Capital.CapitalUSD != nil {
+		available = *cfg.Risk.Capital.CapitalUSD
 	}
 	if cfg != nil && cfg.Account != nil && cfg.Account.ExpectedLeverage != nil {
 		leverage = *cfg.Account.ExpectedLeverage

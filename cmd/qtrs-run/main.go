@@ -1,8 +1,8 @@
 // Command qtrs-run starts the rule-based Demo bot and keeps it running. It is
 // the portable form of start.sh, for a computer without Go or bash.
 //
-// It reads settings from .env beside it, refreshes the exchange rate, starts
-// qtrs-demo and starts it again until the run state says EXIT. Ctrl-C ends both.
+// It reads settings from .env beside it, refreshes the exchange rate if the
+// policy uses one, starts qtrs-demo and starts it again until the run state says EXIT. Ctrl-C ends both.
 package main
 
 import (
@@ -28,6 +28,10 @@ import (
 
 var required = []string{"BINANCE_DEMO_API_KEY", "BINANCE_DEMO_SECRET_KEY", "NEON_DATABASE_URL",
 	"DISCORD_WEBHOOK_URL", "DISCORD_PUBLIC_KEY", "QTRS_DEMO_EXECUTION_ENABLED"}
+
+// optional settings are passed on when present. Without the bot token, notices
+// go out through the webhook, which cannot carry buttons.
+var optional = []string{"DISCORD_BOT_TOKEN"}
 
 func main() {
 	if err := run(); err != nil {
@@ -87,7 +91,9 @@ func run() error {
 
 	delay := 5 * time.Second
 	for {
-		refreshFX(ctx, cfg)
+		if fxLine.Match(policy) { // capital set in USD needs no rate
+			refreshFX(ctx, cfg)
+		}
 		if ctx.Err() != nil {
 			break
 		}
@@ -184,6 +190,11 @@ func merge(base []string, env map[string]string) []string {
 	out := append([]string{}, base...)
 	for _, k := range required {
 		out = append(out, k+"="+env[k])
+	}
+	for _, k := range optional {
+		if env[k] != "" {
+			out = append(out, k+"="+env[k])
+		}
 	}
 	return out
 }

@@ -44,6 +44,30 @@ func (in Inputs) usable() bool {
 	return in.Close > 0 && in.SMAFast > 0 && in.SMASlow > 0 && in.ATR > 0 && in.RSI <= 100
 }
 
+// Checks is the outcome of each entry condition for one direction.
+type Checks struct {
+	Trend, Price, RSI bool
+}
+
+// All reports whether every condition holds, which is the entry signal.
+func (c Checks) All() bool { return c.Trend && c.Price && c.RSI }
+
+// SMARSIChecks evaluates the entry conditions one by one. ok is false when the
+// indicator values cannot be used. SMARSIEntry decides from these same checks,
+// so a report can never disagree with the decision.
+func SMARSIChecks(long bool, in Inputs) (c Checks, ok bool) {
+	if !in.usable() {
+		return Checks{}, false
+	}
+	gap := (in.SMAFast - in.SMASlow) / in.ATR
+	if long {
+		return Checks{Trend: gap >= MinTrendATR, Price: in.Close > in.SMAFast,
+			RSI: in.RSI > RSIMiddle && in.RSI < RSIHigh}, true
+	}
+	return Checks{Trend: gap <= -MinTrendATR, Price: in.Close < in.SMAFast,
+		RSI: in.RSI < RSIMiddle && in.RSI > RSILow}, true
+}
+
 // SMARSIEntry follows a clear trend while momentum agrees and is not stretched.
 func SMARSIEntry(in Inputs) (Signal, string) {
 	if !in.usable() {
@@ -51,10 +75,12 @@ func SMARSIEntry(in Inputs) (Signal, string) {
 	}
 	gap := (in.SMAFast - in.SMASlow) / in.ATR
 	facts := fmt.Sprintf("sma_gap=%.2fATR rsi=%.1f close=%.2f fast=%.2f", gap, in.RSI, in.Close, in.SMAFast)
+	long, _ := SMARSIChecks(true, in)
+	short, _ := SMARSIChecks(false, in)
 	switch {
-	case gap >= MinTrendATR && in.Close > in.SMAFast && in.RSI > RSIMiddle && in.RSI < RSIHigh:
+	case long.All():
 		return Long, "uptrend with momentum: " + facts
-	case gap <= -MinTrendATR && in.Close < in.SMAFast && in.RSI < RSIMiddle && in.RSI > RSILow:
+	case short.All():
 		return Short, "downtrend with momentum: " + facts
 	}
 	return NoTrade, "no aligned trend and momentum: " + facts

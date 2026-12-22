@@ -406,6 +406,9 @@ type Health struct {
 	AIAvailable       bool
 	DatabaseAvailable bool
 	FeedUsable        bool
+	// FeedLive is the feed alone, without the age of the last closed candle.
+	// It is reported, never used to admit an entry.
+	FeedLive bool
 	// ControlState is STARTED or STOPPED.
 	ControlState string
 	// SessionExpired is true when the session exceeded its configured bound.

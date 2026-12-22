@@ -289,7 +289,7 @@ func (r *InteractionReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request
 		r.Replays++
 		r.LastRefusal = ErrInteractionReplay.Error()
 		r.mu.Unlock()
-		r.reply(w, ephemeral("this command was already handled; nothing was done again"))
+		r.reply(w, ephemeral("คำสั่งนี้ทำไปแล้ว ไม่ได้ทำซ้ำ"))
 		return
 	}
 
@@ -302,7 +302,7 @@ func (r *InteractionReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request
 		r.OutOfScope++
 		r.LastRefusal = ErrInteractionScope.Error()
 		r.mu.Unlock()
-		r.reply(w, ephemeral("this command is not authorized here"))
+		r.reply(w, ephemeral("ใช้คำสั่งนี้ที่นี่ไม่ได้"))
 		return
 	}
 
@@ -336,7 +336,7 @@ func (r *InteractionReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request
 	}
 	r.mu.Unlock()
 
-	r.reply(w, ephemeral(summarize(res)))
+	r.reply(w, ephemeralCard(replyCard(r.cfg, res)))
 }
 
 // verify checks the Ed25519 signature over timestamp+body.
@@ -393,11 +393,11 @@ func (r *InteractionReceiver) remember(id string) bool {
 //
 // Under the channel-scoped policy the authorized identity is any signed HUMAN
 // user of the approved channel (EXT-R7-01), which is why the channel, guild and
-// application comparisons below are the whole of the trust boundary and are
-// never relaxed.
+// application comparisons below are the whole of the trust boundary. Only
+// guild_members accepts every channel; guild and application stay exact.
 func (r *InteractionReceiver) inScope(env *interactionEnvelope) bool {
 	d := r.cfg.Discord
-	if !d.authorizedControlUser(env.userID()) || !env.human() || env.ChannelID != d.ChannelID {
+	if !d.authorizedControlUser(env.userID()) || !env.human() || !d.controlChannel(env.ChannelID) {
 		return false
 	}
 	if d.channelScopedControl() {
@@ -476,42 +476,4 @@ func ephemeral(content string) map[string]any {
 		"type": responseChannelMessageWithSource,
 		"data": map[string]any{"content": content, "flags": responseEphemeralMessageFlagsOnly},
 	}
-}
-
-// summarize turns a command result into the one line the Owner sees. It carries
-// no identifier and no credential.
-func summarize(res CommandResult) string {
-	var b strings.Builder
-	b.WriteString(res.Command)
-	if res.Accepted {
-		b.WriteString(": accepted")
-	} else {
-		b.WriteString(": refused")
-	}
-	if res.Refusal != "" {
-		b.WriteString(" — " + res.Refusal)
-	} else if res.Message != "" {
-		b.WriteString(" — " + res.Message)
-	}
-	if res.Status != nil {
-		s := res.Status
-		fmt.Fprintf(&b, "\nstate=%s slot=%s side=%s filled=%.8f protected=%t new_entry=%t",
-			orUnknown(s.ControlState), orUnknown(s.SlotState), orUnknown(s.Side), s.FilledBaseQty,
-			s.Protected, s.NewEntryAllowed)
-		fmt.Fprintf(&b, "\nfeed=%t age=%s ai=%t db=%t management=%s orders=%d/%d(session/day) calls=%d tokens=%d cost_bound_usd=%.5f unknown_usage=%d audit_gaps=%d", s.FeedUsable, s.DataAge, s.AIAvailable, s.DatabaseAvailable, s.ExposureManagementState, s.OrdersSession, s.OrdersToday, s.AICallsToday, s.AITokensToday, s.AICostUSDToday, s.AIUsageUnknownCalls, len(s.AuditIncomplete))
-		if s.LastError != "" {
-			fmt.Fprint(&b, "\nlast_error=true")
-		}
-		if len(s.EntryBlockers) > 0 {
-			fmt.Fprintf(&b, "\nblocked: %s", strings.Join(s.EntryBlockers, "; "))
-		}
-		if s.EmergencyExitRequired {
-			fmt.Fprintf(&b, "\nEMERGENCY: %s", orUnknown(s.EmergencyReason))
-		}
-	}
-	out := b.String()
-	if len(out) > 1800 {
-		out = out[:1800] + "…"
-	}
-	return out
 }

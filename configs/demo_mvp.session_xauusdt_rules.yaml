@@ -1,9 +1,8 @@
 # QTRS Demo MVP - RULE-BASED session policy (XAUUSDT, SMA + RSI, no AI).
 # CONTINUOUS: one /start keeps trading until /stop (internal/mvp/continuous.go).
-# start.sh refreshes capital.fx_rate_* at every start; the values here are only
-# the fallback.
+# Every amount is in USD (USDT); no exchange rate is used.
 
-config_version: "demo-mvp-r1-session-xauusdt-rules-20261223"
+config_version: "demo-mvp-r1-session-xauusdt-rules-20261223-usd30-guild"
 
 trading_enabled: true
 
@@ -18,14 +17,14 @@ risk:
   max_concurrent_positions: 1
   max_position_notional_quote: 60.0
   risk_per_trade_quote: 0.55
-  # Owner, 2026-12-23: 150 THB per UTC day (about 34.17 THB/USD). Entries pause
+  # Owner, 2026-12-23: 5 USD per UTC day, counted in USDT. Entries pause
   # and resume by themselves at 00:00 UTC, 07:00 Thai time. A session never
   # outlives its UTC day by more than one position, so its limit is the same.
-  max_daily_loss_quote: 4.39
-  max_session_loss_quote: 4.39
-  # Owner, 2026-12-23: 350 THB in total since this instant. Trading then stops
+  max_daily_loss_quote: 5.00
+  max_session_loss_quote: 5.00
+  # Owner, 2026-12-23: 10 USD in total since this instant. Trading then stops
   # until the Owner has reviewed it and moves the instant forward.
-  max_total_loss_quote: 10.24
+  max_total_loss_quote: 10.00
   total_loss_since_utc: 2026-12-22T17:00:00Z
   continuous: true
   max_orders_per_session: 60
@@ -40,7 +39,8 @@ risk:
   min_notional_buffer_quote: 2.0
 
   capital:
-    capital_thb: 1000.0
+    # Owner, 2026-12-23: 30 USD, counted 1:1 in USDT. No exchange rate is used.
+    capital_usd: 30.0
     capital_reserve_quote: 6.25
     all_in_per_trade_budget_quote: 1.60
     assumed_fee_bps_per_side: 5.0
@@ -49,13 +49,6 @@ risk:
     max_funding_settlements_per_position: 1
     max_holding_duration: 4h
     closeout_lead: 15m
-    fx_rate_validity: 24h
-    # Real Owner-supplied rate, fetched by Chief 2026-12-22. Source reports
-    # its own data as of the source_update time below; it was read
-    # (observed) at observed_at. Both are inside the 24h fx_rate_validity.
-    fx_rate_thb_per_usd: 34.170915
-    fx_rate_observed_at_utc: 2026-12-22T12:18:22Z
-    fx_rate_source: "https://open.er-api.com/v6/latest/USD (source data as of 2026-12-22T00:02:31Z)"
 
   flatten_policy:
     on_unprotected: "HOLD_AND_ALERT"
@@ -87,21 +80,18 @@ ai:
   providers_enabled: false
 
 discord:
-  # Owner's explicit instruction (2026-12-21, "ไม่ต้องใครพิมก็ได้"): any human
-  # member of the approved guild/channel may issue /start /stop /status, so
-  # no single owner_user_id is pinned. channel_members narrows control to
-  # EXACTLY this application + guild + channel (not "any channel"); every
-  # Discord signature/freshness/binding/replay check and every trading-risk
-  # gate is unchanged by this switch.
-  control_authorization: "channel_members"
-  # Not required under channel_members (see internal/mvp/config.go
-  # validateDiscord) and intentionally left empty.
+  # Owner, 2026-12-23: /start /stop /status work in every channel of this
+  # server, for any human member. Signature, freshness, application, guild,
+  # replay and every trading-risk check are unchanged.
+  control_authorization: "guild_members"
+  # Not required under guild_members; intentionally empty.
   owner_user_id: ""
-  # Verified live by Chief's read-only webhook GET 2026-12-21: this channel
-  # DIFFERS from the historical channel id 1581398751715655750 seen in older
-  # artifacts. Using the live-verified value, not the historical one.
-  channel_id: "1577248390109077554"
+  # Owner, 2026-12-23: notifications go to this channel, posted by the QTRS bot
+  # (only the application may send buttons). The webhook of the same channel is
+  # the fallback when the bot token is missing or refused.
+  channel_id: "1581398751715655750"
   webhook_url_env: "DISCORD_WEBHOOK_URL"
+  bot_token_env: "DISCORD_BOT_TOKEN"
   command_timeout: 2s
   # guild_id verified live by Chief 2026-12-21 (webhook GET).
   guild_id: "830547334122307604"

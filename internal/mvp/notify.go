@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -40,6 +41,11 @@ type Notifier interface {
 	Close(ctx context.Context) error
 }
 
+// cardNotifier is a Notifier that can also show an event as a compact card.
+type cardNotifier interface {
+	NotifyCard(kind string, c Card)
+}
+
 // noopNotifier is the default: it posts nothing. A disabled configuration
 // (discord.notifications_enabled: false, the shipped default) gets exactly
 // this, so "disabled" means no outbound call is ever attempted, not merely
@@ -59,14 +65,28 @@ func NewNotifier(cfg *Config) Notifier {
 		return noopNotifier{}
 	}
 	name := strings.TrimSpace(cfg.Discord.WebhookEnvVar)
-	url := strings.TrimSpace(os.Getenv(name))
-	if name == "" || url == "" {
+	hook := strings.TrimSpace(os.Getenv(name))
+	if name == "" {
+		hook = ""
+	}
+	token := ""
+	if v := strings.TrimSpace(cfg.Discord.BotTokenEnvVar); v != "" {
+		token = strings.TrimSpace(os.Getenv(v))
+	}
+	if hook == "" && token == "" {
 		// Enabled but the secret is not present: fail closed to no-op rather
 		// than ever constructing a request to an empty or unverified target.
 		return noopNotifier{}
 	}
-	return newWebhookNotifier(url)
+	n := newWebhookNotifier(hook)
+	if token != "" {
+		n.useBot(discordAPI, cfg.Discord.ChannelID, token)
+	}
+	return n
 }
+
+// discordAPI is the only host the bot token is ever sent to.
+const discordAPI = "https://discord.com/api/v10"
 
 // webhookQueueDepth bounds how many pending notices a slow or unreachable
 // webhook may accumulate before new ones are dropped. A full queue drops the
@@ -103,6 +123,15 @@ type WebhookNotifier struct {
 	sent     int
 	failed   int
 	lastSent time.Time
+	// noButtons is set once Discord refuses the buttons of this webhook. Only
+	// the worker touches it.
+	noButtons bool
+	// botURL and botToken, when set, make the application's own bot the first
+	// sender: only a message of the application may carry buttons. The webhook
+	// is then the fallback. They are set before the first notice.
+	botURL, botToken string
+	// botSeq numbers the notices sent by the bot. Only the worker touches it.
+	botSeq int
 
 	once sync.Once
 	done chan struct{}
@@ -122,15 +151,15 @@ type WebhookNotifier struct {
 }
 
 type notifyItem struct {
-	kind    string
-	message string
-	atUTC   time.Time
+	kind  string
+	card  Card
+	atUTC time.Time
 }
 
-func newWebhookNotifier(url string) *WebhookNotifier {
+func newWebhookNotifier(hook string) *WebhookNotifier {
 	workerCtx, cancel := context.WithCancel(context.Background())
 	n := &WebhookNotifier{
-		url:          url,
+		url:          hook,
 		client:       &http.Client{Timeout: webhookSendTimeout},
 		queue:        make(chan notifyItem, webhookQueueDepth),
 		done:         make(chan struct{}),
@@ -141,18 +170,30 @@ func newWebhookNotifier(url string) *WebhookNotifier {
 	return n
 }
 
+// useBot makes the application's bot post to channelID, with the webhook as the
+// fallback. It must be called before the first notice.
+func (n *WebhookNotifier) useBot(api, channelID, token string) {
+	n.botURL = api + "/channels/" + url.PathEscape(channelID) + "/messages"
+	n.botToken = token
+}
+
 // Notify enqueues a notice. It never blocks: a full queue drops the new
 // notice and counts it, rather than waiting for room or delivering it late
 // out of order with trading decisions it describes. After Close it is a
 // no-op: the worker is gone and the queue is closed, so there is nowhere
 // left to enqueue to.
 func (n *WebhookNotifier) Notify(kind, message string) {
+	n.NotifyCard(kind, Card{Title: kind, Text: message, Color: cardGrey})
+}
+
+// NotifyCard enqueues a card, with exactly the guarantees of Notify.
+func (n *WebhookNotifier) NotifyCard(kind string, c Card) {
 	n.sendMu.RLock()
 	defer n.sendMu.RUnlock()
 	if n.closed {
 		return
 	}
-	item := notifyItem{kind: kind, message: redact(message), atUTC: time.Now().UTC()}
+	item := notifyItem{kind: kind, card: c, atUTC: time.Now().UTC()}
 	select {
 	case n.queue <- item:
 	default:
@@ -254,8 +295,19 @@ func (n *WebhookNotifier) deliver(item notifyItem) {
 		n.mu.Unlock()
 		return
 	}
-	body, err := json.Marshal(map[string]any{"content": formatNotice(item)})
-	if err != nil {
+	if n.botURL != "" && n.deliverByBot(item) {
+		n.mu.Lock()
+		n.sent++
+		n.mu.Unlock()
+		return
+	}
+	buttons := item.card.TradeButtons && !n.noButtons
+	target := n.url
+	if buttons {
+		target = withComponents(n.url)
+	}
+	body, err := json.Marshal(item.card.message(item.atUTC, buttons))
+	if err != nil || n.url == "" {
 		n.mu.Lock()
 		n.failed++
 		n.mu.Unlock()
@@ -264,8 +316,22 @@ func (n *WebhookNotifier) deliver(item notifyItem) {
 	backoff := 500 * time.Millisecond
 	for attempt := 1; attempt <= webhookMaxAttempts; attempt++ {
 		ctx, cancel := context.WithTimeout(n.workerCtx, webhookSendTimeout)
-		ok, retryable := n.attempt(ctx, body)
+		ok, status := n.attempt(ctx, target, "", body)
 		cancel()
+		if !ok && buttons && status == http.StatusBadRequest {
+			// Discord may refuse buttons from a webhook that no application
+			// owns. The notice matters more than its buttons, so the same card
+			// is sent once more without them, and later cards skip them.
+			n.noButtons, buttons, target = true, false, n.url
+			if body, err = json.Marshal(item.card.message(item.atUTC, false)); err == nil {
+				ctx, cancel = context.WithTimeout(n.workerCtx, webhookSendTimeout)
+				ok, status = n.attempt(ctx, target, "", body)
+				cancel()
+			}
+		}
+		// A timeout, a connection error (status 0), a 5xx or a 429 is worth
+		// retrying; any other answer is a permanent rejection of this body.
+		retryable := status == 0 || status >= 500 || status == http.StatusTooManyRequests
 		n.mu.Lock()
 		n.lastSent = time.Now().UTC()
 		n.mu.Unlock()
@@ -295,36 +361,74 @@ func (n *WebhookNotifier) deliver(item notifyItem) {
 	}
 }
 
-// attempt makes one HTTP call. The second return value reports whether a
-// failure is worth retrying: a timeout, a connection error or a 5xx is; a 4xx
-// is a permanent rejection of this body and is not.
-func (n *WebhookNotifier) attempt(ctx context.Context, body []byte) (ok, retryable bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.url, bytes.NewReader(body))
+// deliverByBot posts the card as the application's bot and reports whether
+// Discord took it. A refusal (missing permission, wrong token) is not retried,
+// and is not remembered either, so a permission granted later takes effect. The
+// nonce keeps a retry after a lost answer from posting the card twice. It has a
+// sequence number because two notices can share one clock reading (observed on
+// Windows), and Discord silently drops the second message of a repeated nonce.
+func (n *WebhookNotifier) deliverByBot(item notifyItem) bool {
+	m := item.card.message(item.atUTC, true)
+	n.botSeq++
+	m["nonce"], m["enforce_nonce"] = fmt.Sprintf("%d-%d", item.atUTC.UnixNano(), n.botSeq%10000), true
+	body, err := json.Marshal(m)
 	if err != nil {
-		return false, false
+		return false
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := n.client.Do(req)
-	if err != nil {
-		return false, true
+	backoff := 500 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(n.workerCtx, webhookSendTimeout)
+		ok, status := n.attempt(ctx, n.botURL, n.botToken, body)
+		cancel()
+		n.mu.Lock()
+		n.lastSent = time.Now().UTC()
+		n.mu.Unlock()
+		retryable := status == 0 || status >= 500 || status == http.StatusTooManyRequests
+		if ok || !retryable || attempt == webhookMaxAttempts {
+			return ok
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-t.C:
+		case <-n.workerCtx.Done():
+			t.Stop()
+			return false
+		}
+		backoff *= 2
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return true, false
-	}
-	return false, resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
 }
 
-// formatNotice renders a compact, Thai-language operational line. It carries
-// only the fields the caller already decided were safe to summarize; it never
-// receives or echoes a request body, a header or an environment value.
-func formatNotice(item notifyItem) string {
-	out := fmt.Sprintf("[QTRS] %s — %s (%s UTC)", item.kind, item.message,
-		item.atUTC.Format("15:04:05"))
-	if len(out) > 1900 {
-		out = out[:1900] + "…"
+// withComponents adds the query flag without which Discord ignores the buttons
+// of a webhook that no application owns.
+func withComponents(hook string) string {
+	u, err := url.Parse(hook)
+	if err != nil {
+		return hook
 	}
-	return out
+	q := u.Query()
+	q.Set("with_components", "true")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// attempt makes one HTTP call and returns the HTTP status, or 0 when no answer
+// arrived. A non-empty token authenticates the request as the bot.
+func (n *WebhookNotifier) attempt(ctx context.Context, target, token string, body []byte) (ok bool, status int) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return false, http.StatusBadRequest
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bot "+token)
+		req.Header.Set("User-Agent", "DiscordBot (https://discord.com, 1.0)")
+	}
+	resp, err := n.client.Do(req)
+	if err != nil {
+		return false, 0
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 300, resp.StatusCode
 }
 
 // secretPatterns catches values that look like a credential or URL even

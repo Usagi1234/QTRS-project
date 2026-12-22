@@ -123,7 +123,7 @@ func TestExtR7ChannelScopeRefusesEverythingOutsideIt(t *testing.T) {
 		h.recv.mu.Lock()
 		last := h.recv.LastRefusal
 		h.recv.mu.Unlock()
-		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "not authorized here") {
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ใช้คำสั่งนี้ที่นี่ไม่ได้") {
 			t.Fatalf("%s answered %d %q, want the identical scope refusal", name, w.Code, w.Body.String())
 		}
 		if last != ErrInteractionScope.Error() {
@@ -165,7 +165,7 @@ func TestExtR7ChannelScopeRefusesEverythingOutsideIt(t *testing.T) {
 		t.Fatalf("the second user's /stop answered %d", w.Code)
 	}
 	replay := h.post(memberBody(h, "r7-start", "start", "member-a-901"), nil)
-	if !strings.Contains(replay.Body.String(), "already handled") {
+	if !strings.Contains(replay.Body.String(), "ทำไปแล้ว") {
 		t.Fatalf("a replayed /start answered %q", replay.Body.String())
 	}
 	if st := h.recv.ctl.Status(ctx); st.ControlState != ControlStopped {
@@ -249,7 +249,7 @@ func TestExtR7OwnerOnlyRemainsTheDefaultPolicy(t *testing.T) {
 	}
 	before := h.recv.ctl.Status(ctx).ControlState
 	w := h.post(memberBody(h, "r7-default", "start", "someone-else-404"), nil)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "not authorized here") {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ใช้คำสั่งนี้ที่นี่ไม่ได้") {
 		t.Fatalf("a non-Owner command answered %d %q", w.Code, w.Body.String())
 	}
 	if after := h.recv.ctl.Status(ctx).ControlState; after != before {

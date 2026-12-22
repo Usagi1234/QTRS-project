@@ -211,6 +211,8 @@ type StatusReport struct {
 	FeedUsable        bool   `json:"feed_usable"`
 	DataAge           string `json:"market_data_age,omitempty"`
 	SnapshotID        string `json:"snapshot_id,omitempty"`
+	// Signal is what the entry rules say about the last closed candle.
+	Signal *EntrySignal `json:"entry_signal,omitempty"`
 	RejectedBars      int    `json:"rejected_bars_in_snapshot"`
 	AIAvailable       bool   `json:"ai_available"`
 	DatabaseAvailable bool   `json:"database_available"`
@@ -412,7 +414,7 @@ const maxWaitingCommands = 4
 // that cannot take the lock in time is answered promptly: /status from the last
 // locked snapshot, everything else with "busy, not applied".
 func (c *Controller) Handle(ctx context.Context, cmd Command) CommandResult {
-	stop := strings.EqualFold(strings.TrimPrefix(cmd.Name, "/"), "stop") && c.cfg.Discord.authorizedControlUser(cmd.UserID) && cmd.ChannelID == c.cfg.Discord.ChannelID && (c.cfg.Discord.GuildID == "" || cmd.GuildID == c.cfg.Discord.GuildID)
+	stop := strings.EqualFold(strings.TrimPrefix(cmd.Name, "/"), "stop") && c.cfg.Discord.authorizedControlUser(cmd.UserID) && c.cfg.Discord.controlChannel(cmd.ChannelID) && (c.cfg.Discord.GuildID == "" || cmd.GuildID == c.cfg.Discord.GuildID)
 	if stop {
 		c.stopPending.Store(true)
 	}
@@ -553,7 +555,7 @@ func (c *Controller) handle(ctx context.Context, cmd Command) CommandResult {
 		}
 		return res
 	}
-	if cmd.ChannelID != c.cfg.Discord.ChannelID {
+	if !c.cfg.Discord.controlChannel(cmd.ChannelID) {
 		c.Refusals = append(c.Refusals, fmt.Sprintf("/%s refused: wrong channel", name))
 		res.Refusal = ErrWrongChannel.Error()
 		return res
@@ -804,6 +806,7 @@ func (c *Controller) Status(ctx context.Context) StatusReport {
 	}
 	if snap, ok := e.Snapshot(); ok {
 		st.SnapshotID = snap.SnapshotID
+		st.Signal = e.entrySignal(c.now().UTC())
 		st.RejectedBars = snap.RejectedBars
 		st.DataAge = c.now().Sub(snap.LastClosedCloseUTC).Round(time.Second).String()
 	}

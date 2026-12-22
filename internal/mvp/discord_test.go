@@ -271,7 +271,7 @@ func TestARedeliveredInteractionChangesNothing(t *testing.T) {
 	if second.Code != http.StatusOK {
 		t.Fatalf("the redelivery produced %d", second.Code)
 	}
-	if !strings.Contains(second.Body.String(), "already handled") {
+	if !strings.Contains(second.Body.String(), "ทำไปแล้ว") {
 		t.Fatalf("the redelivery was not recognised: %s", second.Body.String())
 	}
 	if h.recv.Replays != 1 {
@@ -346,31 +346,34 @@ func TestAnAuthorizedStatusCommandAnswersEphemerallyWithoutLeakingIdentifiers(t 
 	var reply struct {
 		Type int `json:"type"`
 		Data struct {
-			Content string `json:"content"`
-			Flags   int    `json:"flags"`
+			Embeds []json.RawMessage `json:"embeds"`
+			Flags  int               `json:"flags"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
 		t.Fatalf("the reply must be JSON: %v", err)
 	}
+	if len(reply.Data.Embeds) != 1 {
+		t.Fatalf("a status answer is one card: %s", w.Body.String())
+	}
+	card := string(reply.Data.Embeds[0])
 	if reply.Data.Flags != 64 {
 		t.Fatalf("a status answer naming blockers must be ephemeral, flags=%d", reply.Data.Flags)
 	}
-	if !strings.Contains(reply.Data.Content, "/status") ||
-		!strings.Contains(reply.Data.Content, "state=") {
-		t.Fatalf("the status answer is not usable: %q", reply.Data.Content)
+	if !strings.Contains(card, "กำลังเทรด") || !strings.Contains(card, "โพซิชัน") {
+		t.Fatalf("the status answer is not usable: %q", card)
 	}
 	for _, leak := range []string{h.cfg.Discord.OwnerUserID, h.cfg.Discord.ChannelID,
 		h.cfg.Discord.GuildID, h.cfg.Discord.ApplicationID} {
-		if leak != "" && strings.Contains(reply.Data.Content, leak) {
+		if leak != "" && strings.Contains(card, leak) {
 			t.Fatalf("the status answer leaked %q", leak)
 		}
 	}
 	if h.recv.Accepted != 2 {
 		t.Fatalf("accepted=%d", h.recv.Accepted)
 	}
-	if len(reply.Data.Content) > 1900 {
-		t.Fatalf("the answer is %d characters, beyond what Discord accepts", len(reply.Data.Content))
+	if len(card) > 1900 {
+		t.Fatalf("the answer is %d characters, beyond what Discord accepts", len(card))
 	}
 }
 

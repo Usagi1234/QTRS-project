@@ -159,7 +159,7 @@ func TestTheShippedRulesConfigIsContinuousWithTheOwnerLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := c.Risk
-	if !r.Continuous || *r.MaxDailyLossQuote != 4.39 || *r.MaxSessionLossQuote != 4.39 || *r.MaxTotalLossQuote != 10.24 {
+	if !r.Continuous || *r.MaxDailyLossQuote != 5 || *r.MaxSessionLossQuote != 5 || *r.MaxTotalLossQuote != 10 {
 		t.Fatalf("%+v", r)
 	}
 	r.MaxTotalLossQuote = nil

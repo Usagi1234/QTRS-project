@@ -128,7 +128,7 @@ func (r *Runtime) setRunIntent(want bool) {
 		state = RunStateRun
 	}
 	if err := writeRunState(r.cont.path, state); err != nil {
-		r.actNotify("ข้อผิดพลาด", "the run state %s could not be saved: %v", state, err)
+		r.actCard("ข้อผิดพลาด", errorCard("บอทมีปัญหา", "run state"), "the run state %s could not be saved: %v", state, err)
 	}
 }
 
@@ -137,7 +137,8 @@ func (r *Runtime) setRunIntent(want bool) {
 func (r *Runtime) giveUp(why string) {
 	r.eng.Stop()
 	r.setRunIntent(false)
-	r.actNotify("หยุดเทรด", "%s", why)
+	r.actCard("หยุดเทรด", Card{Title: "🛑 หยุดเทรด", Color: cardRed,
+		Text: thaiReason(why) + "\nเช็คผลก่อน แล้วค่อยส่ง /start"}, "%s", why)
 }
 
 // keepRunning runs after each cycle in continuous mode. It returns a reason
@@ -162,7 +163,9 @@ func (r *Runtime) keepRunning(ctx context.Context) string {
 	acc := e.Accounting()
 	if r.cont.want && acc.DailyLossQuote() >= *r.cfg.Risk.MaxDailyLossQuote && r.cont.dayNoticed != acc.UTCDay {
 		r.cont.dayNoticed = acc.UTCDay
-		r.actNotify("พักเทรดวันนี้", "the daily loss %.2f USDT reached the limit %.2f. New entries resume "+
+		r.actCard("พักเทรดวันนี้", Card{Title: "⏸️ พักเทรดวันนี้", Color: cardYellow, Text: fmt.Sprintf(
+			"ขาดทุนวันนี้ %.2f / %.2f USDT\nเริ่มใหม่เองหลัง 07:00", acc.DailyLossQuote(), *r.cfg.Risk.MaxDailyLossQuote)},
+			"the daily loss %.2f USDT reached the limit %.2f. New entries resume "+
 			"by themselves after 07:00 Thai time", acc.DailyLossQuote(), *r.cfg.Risk.MaxDailyLossQuote)
 	}
 	// Nothing below may interrupt a position: it keeps being managed here.
@@ -193,10 +196,10 @@ func (r *Runtime) keepRunning(ctx context.Context) string {
 	switch {
 	case res.Accepted:
 		r.cont.startRefusal = ""
-		r.actNotify("เทรดต่ออัตโนมัติ", "resumed after a restart: %s", res.Message)
+		r.actCard("เทรดต่ออัตโนมัติ", Card{Title: "🔄 เทรดต่ออัตโนมัติ", Color: cardGreen}, "resumed after a restart: %s", res.Message)
 	case res.Refusal != r.cont.startRefusal:
 		r.cont.startRefusal = res.Refusal
-		r.actNotify("ข้อผิดพลาด", "automatic resume refused, retrying every minute: %s", res.Refusal)
+		r.actCard("ข้อผิดพลาด", errorCard("เทรดต่อไม่ได้ กำลังลองใหม่", res.Refusal), "automatic resume refused, retrying every minute: %s", res.Refusal)
 	}
 	return ""
 }

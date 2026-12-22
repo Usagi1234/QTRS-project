@@ -667,6 +667,9 @@ type Engine struct {
 	// exitFilledUTC is when a full exit was last acknowledged (position_settle.go).
 	settle            positionSettle
 	exitFilledUTC     time.Time
+	// exitRealized is what the exits of the current position realized, from
+	// their acknowledgements and before fees. Only a notice reads it.
+	exitRealized float64
 	entryOrderID      int64
 	reductions        map[string]reductionRef
 	reductionConflict bool
@@ -1996,6 +1999,9 @@ func (e *Engine) exit(ctx context.Context, reason, auditKind string,
 			// The exchange's own realized result, fees and funding for this
 			// close reach both accounting bases.
 			e.accounting.ApplyRealized(ack.RealizedQuote, ack.FeeQuote, 0)
+			if !isNaNOrInf(ack.RealizedQuote) {
+				e.exitRealized += ack.RealizedQuote
+			}
 			// Best-effort audit: the exit already happened. It is recorded
 			// BEFORE the slot is cleared, so the intent identity is still
 			// available — r1 cleared the exposure first and recorded an empty

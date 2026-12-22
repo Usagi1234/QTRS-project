@@ -457,7 +457,7 @@ func composeDemo(cfg *Config, d demoDeps) (*DemoProcess, error) {
 // The FX rate is the ONE declared exception: this package adds no FX provider,
 // so the rate is Owner-supplied in the policy, carried as OWNER_SUPPLIED, and
 // validated against its validity window at every admission. A configuration
-// with no rate admits nothing and says so.
+// with no rate admits nothing and says so. Capital set in USD needs no rate.
 func (p *DemoProcess) capitalInputs(ctx context.Context) (AdmissionCapital, error) {
 	var out AdmissionCapital
 	cfg := p.Runtime.cfg
@@ -466,7 +466,9 @@ func (p *DemoProcess) capitalInputs(ctx context.Context) (AdmissionCapital, erro
 	}
 	pol := cfg.Risk.Capital
 	fx, ok := pol.OwnerFX()
-	if !ok {
+	if pol.CapitalUSD != nil {
+		fx = FXRate{Label: "NOT_USED"}
+	} else if !ok {
 		return out, errors.New(
 			"mvp: no Owner-supplied THB/USD rate is configured, and this package adds no FX provider, so " +
 				"no entry is admitted until a fresh rate with its timestamp and source is supplied")

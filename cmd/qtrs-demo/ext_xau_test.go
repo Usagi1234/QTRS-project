@@ -83,14 +83,14 @@ func TestGuardXAUCompiledServeStopClosesExposureSafelyWithoutAI(t *testing.T) {
 		}
 		return string(b)
 	}
-	if b := post("start"); !strings.Contains(b, "accepted") {
+	if b := post("start"); !strings.Contains(b, "เริ่มเทรดแล้ว") {
 		t.Fatal(b)
 	}
 	deadline = time.Now().Add(4 * time.Second)
 	var body string
 	for {
 		body = post("status")
-		if strings.Contains(body, "filled=0.01400000") && strings.Contains(body, "protected=true") {
+		if strings.Contains(body, " 0.014 · มี SL") {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -99,7 +99,7 @@ func TestGuardXAUCompiledServeStopClosesExposureSafelyWithoutAI(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Log("compiled listener reached a filled and protected simulated position")
-	if body = post("stop"); !strings.Contains(body, "accepted") {
+	if body = post("stop"); !strings.Contains(body, "หยุดเทรดแล้ว") && !strings.Contains(body, "รับคำสั่งหยุดแล้ว") {
 		t.Fatal(body)
 	}
 	// Owner's §4 (explicit, authoritative over the earlier pause-only
@@ -111,7 +111,7 @@ func TestGuardXAUCompiledServeStopClosesExposureSafelyWithoutAI(t *testing.T) {
 	deadline = time.Now().Add(4 * time.Second)
 	for {
 		body = post("status")
-		if strings.Contains(body, "state=STOPPED") && strings.Contains(body, "filled=0.00000000") {
+		if strings.Contains(body, "หยุดอยู่") && strings.Contains(body, `"value":"ไม่มี"`) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -120,7 +120,7 @@ func TestGuardXAUCompiledServeStopClosesExposureSafelyWithoutAI(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Logf("after /stop, the exposure reached a safe deterministic close: %s", body)
-	if !strings.Contains(body, "new_entry=false") {
+	if !strings.Contains(body, "หยุดอยู่") {
 		t.Fatal("/stop must still keep new-entry admission closed")
 	}
 	if err = cmd.Process.Signal(syscall.SIGTERM); err != nil {

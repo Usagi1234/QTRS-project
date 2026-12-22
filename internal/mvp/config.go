@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -128,6 +129,10 @@ type CapitalPolicy struct {
 	// units at the Owner-supplied FX rate, and is used ONLY to test whether
 	// the fixed quote amounts still fit.
 	CapitalTHB *float64 `yaml:"capital_thb"`
+	// CapitalUSD is the Owner's capital in USD, counted 1:1 in quote (USDT).
+	// Exactly one of CapitalTHB and CapitalUSD is set. With CapitalUSD no
+	// exchange rate is used, so every fx_rate_* field must be absent.
+	CapitalUSD *float64 `yaml:"capital_usd"`
 	// CapitalReserveQuote is fixed and untouchable: usable capital is
 	// min(capital, available margin) MINUS this reserve.
 	CapitalReserveQuote *float64 `yaml:"capital_reserve_quote"`
@@ -317,13 +322,16 @@ func AsyncSubscriptionEnabled(cfg *Config) bool {
 const (
 	ControlAuthorizationOwnerUser      = "owner_user"
 	ControlAuthorizationChannelMembers = "channel_members"
+	// ControlAuthorizationGuildMembers (Owner, 2026-12-23) is channel_members
+	// in EVERY channel of the pinned guild. Application and guild stay exact.
+	ControlAuthorizationGuildMembers = "guild_members"
 )
 
 // DiscordPolicy is the owner-scoped control surface.
 type DiscordPolicy struct {
 	// ControlAuthorization selects WHICH signed identities may issue control
 	// commands: "owner_user" (default, and what every shipped configuration
-	// keeps) or "channel_members". An empty value means "owner_user", so an
+	// keeps), "channel_members" or "guild_members". An empty value means "owner_user", so an
 	// existing configuration keeps the stricter policy without being edited.
 	//
 	// This is NOT a membership lookup: nothing here calls Discord to ask who
@@ -336,7 +344,9 @@ type DiscordPolicy struct {
 	// "owner_user" policy, and is required by it. Under "channel_members" it is
 	// optional and, when present, is still an authorized identity.
 	OwnerUserID string `yaml:"owner_user_id"`
-	// ChannelID is the only channel control is accepted from.
+	// ChannelID is the only channel control is accepted from, except under
+	// "guild_members". There it only labels the commands the process sends
+	// itself; notifications go wherever the webhook points.
 	ChannelID string `yaml:"channel_id"`
 	// GuildID is the only server control is accepted from. It is optional; when
 	// set, a command from any other server is refused even if the channel id
@@ -357,6 +367,10 @@ type DiscordPolicy struct {
 	// WebhookEnvVar names the environment variable holding the webhook URL.
 	// The URL itself is never written in configuration.
 	WebhookEnvVar string `yaml:"webhook_url_env"`
+	// BotTokenEnvVar optionally names the environment variable holding the
+	// application's bot token. When both are set, notices are posted by the bot
+	// to ChannelID and the webhook is the fallback. Never the token itself.
+	BotTokenEnvVar string `yaml:"bot_token_env"`
 	// NotificationsEnabled gates the OUTGOING webhook notifier. It defaults to
 	// false: no notification is ever posted, even when WebhookEnvVar names a
 	// real secret, until the Owner explicitly turns this on.
@@ -371,15 +385,26 @@ func (d *DiscordPolicy) controlMode() string {
 	switch strings.ToLower(strings.TrimSpace(d.ControlAuthorization)) {
 	case ControlAuthorizationChannelMembers:
 		return ControlAuthorizationChannelMembers
+	case ControlAuthorizationGuildMembers:
+		return ControlAuthorizationGuildMembers
 	default:
 		return ControlAuthorizationOwnerUser
 	}
 }
 
-// channelScopedControl reports whether control is authorized by channel scope
-// rather than by the single Owner user id.
+// channelScopedControl reports whether control is authorized by channel or
+// guild scope rather than by the single Owner user id.
 func (d *DiscordPolicy) channelScopedControl() bool {
-	return d.controlMode() == ControlAuthorizationChannelMembers
+	return d.controlMode() != ControlAuthorizationOwnerUser
+}
+
+// controlChannel is the ONE channel predicate of the control surface. The
+// caller still checks the guild and the application.
+func (d *DiscordPolicy) controlChannel(id string) bool {
+	if d.controlMode() == ControlAuthorizationGuildMembers {
+		return strings.TrimSpace(id) != ""
+	}
+	return id == d.ChannelID
 }
 
 // authorizedControlUser is the ONE identity predicate of the control surface.
@@ -678,12 +703,22 @@ func (c *Config) validateCapital() error {
 	if cp == nil {
 		return missing("risk.capital")
 	}
+	capitalName, capital := "risk.capital.capital_thb", cp.CapitalTHB
+	if cp.CapitalUSD != nil {
+		if cp.CapitalTHB != nil {
+			return bad("risk.capital.capital_usd", "cannot be combined with capital_thb: the capital has one currency")
+		}
+		if cp.FXRateValidity != nil || cp.FXRateTHBPerUSD != nil || cp.FXRateObservedAtUTC != nil || cp.FXRateSource != nil {
+			return bad("risk.capital.capital_usd", "uses no exchange rate, so remove every fx_rate_* field")
+		}
+		capitalName, capital = "risk.capital.capital_usd", cp.CapitalUSD
+	}
 	type pf struct {
 		name string
 		v    *float64
 	}
 	for _, f := range []pf{
-		{"risk.capital.capital_thb", cp.CapitalTHB},
+		{capitalName, capital},
 		{"risk.capital.capital_reserve_quote", cp.CapitalReserveQuote},
 		{"risk.capital.all_in_per_trade_budget_quote", cp.AllInPerTradeBudgetQuote},
 		{"risk.capital.assumed_fee_bps_per_side", cp.AssumedFeeBpsPerSide},
@@ -716,6 +751,9 @@ func (c *Config) validateCapital() error {
 		{"risk.capital.fx_rate_validity", cp.FXRateValidity},
 	} {
 		if f.v == nil {
+			if cp.CapitalUSD != nil && f.name == "risk.capital.fx_rate_validity" {
+				continue
+			}
 			return missing(f.name)
 		}
 		if *f.v <= 0 {
@@ -765,7 +803,10 @@ func (c *Config) validateCapital() error {
 			"must exceed risk.risk_per_trade_quote: the all-in estimate is the stop-only risk PLUS fees, "+
 				"slippage and funding, so a smaller budget admits nothing")
 	}
-	// No static reserve-versus-capital check is made here on purpose: the
+	if cp.CapitalUSD != nil && *cp.CapitalReserveQuote >= *cp.CapitalUSD {
+		return bad("risk.capital.capital_reserve_quote", "must be below risk.capital.capital_usd")
+	}
+	// No static reserve-versus-capital check is made for THB on purpose: the
 	// reserve is quote (USDT) and capital_thb is THB, so the two are only
 	// comparable after an FX rate that is supplied at admission, not in this
 	// file. Admission refuses when usable capital is not positive.
@@ -880,30 +921,34 @@ func (c *Config) validateDiscord() error {
 		if strings.TrimSpace(d.OwnerUserID) == "" {
 			return missing("discord.owner_user_id")
 		}
-	case ControlAuthorizationChannelMembers:
+	case ControlAuthorizationChannelMembers, ControlAuthorizationGuildMembers:
 		// Channel-scoped control is only as narrow as its bindings, so the
 		// application and the guild must BOTH be pinned exactly. Without them
 		// a channel id alone is not a scope: channel ids are not unique to an
 		// installation the Owner controls.
 		if strings.TrimSpace(d.ApplicationID) == "" {
 			return bad("discord.control_authorization",
-				"channel_members requires discord.application_id: channel-scoped control must be bound to "+
+				d.controlMode()+" requires discord.application_id: channel-scoped control must be bound to "+
 					"exactly one application")
 		}
 		if strings.TrimSpace(d.GuildID) == "" {
 			return bad("discord.control_authorization",
-				"channel_members requires discord.guild_id: channel-scoped control must be bound to exactly "+
+				d.controlMode()+" requires discord.guild_id: channel-scoped control must be bound to exactly "+
 					"one server")
 		}
 	default:
 		return bad("discord.control_authorization",
-			"must be \"owner_user\" or \"channel_members\"")
+			"must be \"owner_user\", \"channel_members\" or \"guild_members\"")
 	}
 	if strings.TrimSpace(d.ChannelID) == "" {
 		return missing("discord.channel_id")
 	}
 	if strings.TrimSpace(d.WebhookEnvVar) == "" {
 		return missing("discord.webhook_url_env")
+	}
+	if d.BotTokenEnvVar != "" && !envVarName.MatchString(d.BotTokenEnvVar) {
+		return bad("discord.bot_token_env",
+			"must be the NAME of an environment variable, never the token itself")
 	}
 	if strings.Contains(d.WebhookEnvVar, "://") {
 		return bad("discord.webhook_url_env",
@@ -955,6 +1000,10 @@ func (c *Config) validateDiscord() error {
 	}
 	return nil
 }
+
+// envVarName is the shape of an environment variable name. A bot token has dots
+// and lower-case letters, so it can never pass for one.
+var envVarName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 
 func (c *Config) validateFeed() error {
 	f := c.Feed
@@ -1065,6 +1114,7 @@ func (c *Config) Resolved() map[string]any {
 			"owner_user_id":         c.Discord.OwnerUserID,
 			"channel_id":            c.Discord.ChannelID,
 			"webhook_url_env":       c.Discord.WebhookEnvVar,
+			"bot_token_env":         c.Discord.BotTokenEnvVar,
 			"command_timeout":       c.Discord.CommandTimeout.String(),
 			"notifications_enabled": *c.Discord.NotificationsEnabled,
 			"secret_handling":       "the webhook URL is read from the environment at send time and never stored",
