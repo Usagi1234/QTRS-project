@@ -1,0 +1,53 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"qtrs/internal/demo"
+	"qtrs/internal/mvp"
+)
+
+func TestReadEnvAndMissingSettings(t *testing.T) {
+	p := filepath.Join(t.TempDir(), ".env")
+	_ = os.WriteFile(p, []byte("\ufeff# c\r\nBINANCE_DEMO_API_KEY=\"a=b\"\r\nexport DISCORD_PUBLIC_KEY='k'\r\n\r\n"), 0o600)
+	env, err := readEnv(p)
+	if err != nil || env["BINANCE_DEMO_API_KEY"] != "a=b" || env["DISCORD_PUBLIC_KEY"] != "k" {
+		t.Fatal(env, err)
+	}
+	if err := checkEnv(env); err == nil || !strings.Contains(err.Error(), "NEON_DATABASE_URL") || strings.Contains(err.Error(), "a=b") {
+		t.Fatal(err)
+	}
+	if required[5] != demo.ExecutionApprovalEnvVar {
+		t.Fatal("the approval variable was renamed")
+	}
+}
+
+func TestApplyFXKeepsTheShippedPolicyValid(t *testing.T) {
+	text, err := os.ReadFile("../../configs/demo_mvp.session_xauusdt_rules.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	out, err := applyFX(text, 34.5, now.Add(-time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "s.yaml")
+	_ = os.WriteFile(p, out, 0o600)
+	c, err := mvp.LoadConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fx, ok := c.Risk.Capital.OwnerFX(); !ok || fx.RateTHBPerUSD != 34.5 || !fx.ObservedAtUTC.Equal(now) {
+		t.Fatal(fx)
+	}
+	for _, bad := range []float64{0, 50} {
+		if _, err := applyFX(text, bad, now, now); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+}

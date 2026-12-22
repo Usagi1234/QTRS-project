@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -107,6 +108,13 @@ func runServe(ctx context.Context, args []string) error {
 		return err
 	}
 
+	// The port first: holding it proves no other bot runs on this machine.
+	ln, err := net.Listen("tcp", b.Listen)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+
 	// I/O begins here: the pinned recording target, verified (R2-F).
 	target := mvp.RecordingTarget{Host: b.Recording.Host, Database: b.Recording.Database,
 		Role: b.Recording.Role, Port: b.Recording.Port}
@@ -116,6 +124,10 @@ func runServe(ctx context.Context, args []string) error {
 		return err
 	}
 	defer conn.Close(context.WithoutCancel(ctx))
+	host, _ := os.Hostname()
+	if err := mvp.HoldSingleInstance(ctx, conn, fmt.Sprintf("%x", sha256.Sum256([]byte(host)))[:12]); err != nil {
+		return err
+	}
 	store, err := mvp.NewPGStore(conn, cfg.ConfigVersion)
 	if err != nil {
 		return err
@@ -151,10 +163,6 @@ func runServe(ctx context.Context, args []string) error {
 			}
 		}
 	}()
-	ln, err := net.Listen("tcp", b.Listen)
-	if err != nil {
-		return err
-	}
 	return mvp.RunService(ctx, mvp.ServiceOptions{
 		Handler: proc.Interactions, Listener: ln, OnReady: onReady, Logf: logf,
 		Loop: func(ctx context.Context) error { return proc.Run(ctx, cycle) },

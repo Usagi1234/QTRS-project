@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
+
+	"qtrs/internal/filelock"
 )
 
 // ErrSingletonHeld reports that another scheduler process holds the lock.
@@ -64,7 +65,7 @@ func AcquireSingleton(dir string, diag SingletonDiagnostics) (*Singleton, error)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := filelock.TryLock(f); err != nil {
 		holder := readSingletonDiagnostics(filepath.Join(dir, SingletonDiagName))
 		_ = f.Close()
 		return nil, fmt.Errorf("%w: lock=%s holder=%s: %v", ErrSingletonHeld, lockPath, holder, err)
@@ -117,7 +118,7 @@ func (s *Singleton) Release() error {
 	if s == nil || s.file == nil {
 		return nil
 	}
-	err := syscall.Flock(int(s.file.Fd()), syscall.LOCK_UN)
+	err := filelock.Unlock(s.file)
 	if cerr := s.file.Close(); err == nil {
 		err = cerr
 	}

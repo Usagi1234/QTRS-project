@@ -179,3 +179,17 @@ suites pass except the same 17 BTCUSDT tests. NOT run against Binance or Neon.
 - AI mode is parked. The 404 at second 41 and the old `UNKNOWN` cause remain
   unproven.
 - The Owner committed passes 1 to 3 (f247cbd). The fourth pass is uncommitted.
+
+## Fifth pass, 2026-12-23: moving to the Owner's Windows PC
+
+- `cmd/qtrs-run` is the portable form of `start.sh` (rules mode): it reads `.env`
+  beside it, refreshes the exchange rate, prevents idle sleep and restarts
+  `qtrs-demo` by the same run state.
+- The bot now builds for Windows: file locks moved to `internal/filelock`.
+  `schedule.LoadSecret` refuses on Windows, so AI mode does not run there.
+- `serve` takes a database advisory lock (`internal/mvp/single_instance.go`): a
+  second bot on another computer is refused. Binaries from before this pass do
+  not take the lock, so never start an old one beside a new one.
+- Package: `artifacts/qtrs-pc/qtrs-pc.zip` (git-ignored, no secrets).
+- Verified: suites, the lock on a throwaway PostgreSQL, the launcher with a fake
+  bot on macOS, and cross-compilation. NOT yet run on Windows.
