@@ -131,21 +131,51 @@ the two leftover orders are gone.
 - `internal/mvp`, `cmd/qtrs-demo`, `internal/demo` pass; the same 17 BTCUSDT
   tests still fail.
 
+## Fourth pass, 2026-12-23: continuous running and loss limits
+
+Session `20261222T162726Z` was stopped by the Owner. It made NO trade, so a
+close by the bot itself on Demo is still unproven. Account flat, no orders.
+
+16. `risk.continuous` (rules config): one /start trades until /stop
+    (`internal/mvp/continuous.go`). A session ends when the UTC day changes and
+    the account is flat; it never closes a position to do so. The process then
+    exits and `start.sh` starts it again.
+17. Self-repair: a failed exchange read, a dropped database connection or any
+    recording gap used to block entries until a manual restart. The process now
+    restarts itself, only when flat, and resumes.
+18. `runs/<time>/run_state`: RUN resumes, IDLE waits for /start, EXIT ends the
+    launcher. /stop, an emergency halt and the total limit set IDLE.
+19. Limits set by the Owner: 4.39 USDT (150 THB) per UTC day, resuming by itself
+    at 07:00 Thai time; 10.24 USDT (350 THB) in total since
+    `risk.total_loss_since_utc`. After the total limit, /start is refused until
+    that instant is moved forward, which is an Owner decision. Limits block new
+    entries; an open position keeps its own stop.
+20. `start.sh` (rules): refreshes the exchange rate at every start, prevents idle
+    sleep, refuses to start beside another `qtrs-demo serve`.
+21. Call budgets raised to 300 per day; they count rule checks and cost nothing.
+22. Strategy research: 3 ideas, 6 variants, none passes. See
+    `docs/STRATEGY_RESEARCH_2026-12-23.md`. The live rules are unchanged.
+
+Verified: `internal/mvp/continuous_test.go`; a dropped connection, resume and
+total limit on a throwaway PostgreSQL; the launcher loop with a fake server; all
+suites pass except the same 17 BTCUSDT tests. NOT run against Binance or Neon.
+
 ## Next, in order
-1. Start through `start.sh` (`QTRS_SESSION_MODE=rules`), Owner go-ahead needed.
-   Refresh `capital.fx_rate_*` if older than 24h (observed 2026-12-22T12:18Z).
-2. BEFORE `/start`, wait about a minute. The bot should cancel the two leftover
-   orders by itself and close session `demo-1797954712722642000`. Confirm with
-   `openAlgoOrders` = [] and that row = STOPPED. If not, stop and report.
-3. Then `/start`, and let the bot close the trade itself (`/stop` is enough).
-   Do not close by hand and do not kill the process with a position open.
-4. Check: position 0, `openAlgoOrders` [], session STOPPED, fills in Neon.
+1. End the OLD LAUNCHER first (bash PID 19401), then its server (PID 19455).
+   `start.sh` was edited while that launcher was still running it, so it must not
+   continue past its `wait`.
+2. Run `start.sh` with `QTRS_SESSION_MODE=rules`, wait a minute, then /start.
+   Owner go-ahead needed. Leave that terminal open.
+3. Watch the first complete trade: stop and target in `openAlgoOrders`, a close
+   by the bot, then position 0, `openAlgoOrders` [] and fills in Neon.
+4. Watch the first day change (07:00 Thai time): it should resume by itself.
 
 ## Open, not fixed
-- AI mode is parked. Dropping an answer when a new candle closes is deliberate
-  and pinned by a test; do not "fix" it. The 404 at second 41 is unexplained.
-- The `UNKNOWN` cause stays likely, not proven.
-- The strategy has no edge (see the backtest above).
-- The free Discord tunnel URL can still change. Needs a fixed domain.
-- One database connection, no reconnect.
-- Nothing is committed.
+- No strategy has an edge. Real money stays out of scope until one does.
+- While the process restarts (seconds, up to a minute after failures) Discord
+  commands fail; send them again.
+- Closing the laptop lid still sleeps the Mac.
+- The ngrok URL must stay the one registered in Discord.
+- AI mode is parked. The 404 at second 41 and the old `UNKNOWN` cause remain
+  unproven.
+- The Owner committed passes 1 to 3 (f247cbd). The fourth pass is uncommitted.

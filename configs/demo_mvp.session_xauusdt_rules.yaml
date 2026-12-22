@@ -1,9 +1,9 @@
 # QTRS Demo MVP - RULE-BASED session policy (XAUUSDT, SMA + RSI, no AI).
-# Risk, account, capital, feed and Discord values are copied unchanged from
-# demo_mvp.session_xauusdt_async.yaml. Only config_version and ai differ.
-# REFRESH capital.fx_rate_* before a session: it expires after 24h.
+# CONTINUOUS: one /start keeps trading until /stop (internal/mvp/continuous.go).
+# start.sh refreshes capital.fx_rate_* at every start; the values here are only
+# the fallback.
 
-config_version: "demo-mvp-r1-session-xauusdt-rules-20261222"
+config_version: "demo-mvp-r1-session-xauusdt-rules-20261223"
 
 trading_enabled: true
 
@@ -18,15 +18,19 @@ risk:
   max_concurrent_positions: 1
   max_position_notional_quote: 60.0
   risk_per_trade_quote: 0.55
-  max_daily_loss_quote: 3.80
-  max_session_loss_quote: 2.54
-  max_orders_per_session: 24
+  # Owner, 2026-12-23: 150 THB per UTC day (about 34.17 THB/USD). Entries pause
+  # and resume by themselves at 00:00 UTC, 07:00 Thai time. A session never
+  # outlives its UTC day by more than one position, so its limit is the same.
+  max_daily_loss_quote: 4.39
+  max_session_loss_quote: 4.39
+  # Owner, 2026-12-23: 350 THB in total since this instant. Trading then stops
+  # until the Owner has reviewed it and moves the instant forward.
+  max_total_loss_quote: 10.24
+  total_loss_since_utc: 2026-12-22T17:00:00Z
+  continuous: true
+  max_orders_per_session: 60
   max_orders_per_day: 60
-  # Anchored to the actual authorized session length (120 minutes), not the
-  # example's 4h: the backend's own deterministic close+persist must be what
-  # ends this session, never an external hard kill racing an internal bound
-  # that was still longer than what was authorized.
-  max_session_duration: 2h
+  max_session_duration: 24h
   stop_distance_bps: 100.0
   take_profit_bps: 150.0
   max_slippage_bps: 10.0
@@ -75,8 +79,8 @@ ai:
   max_proposal_staleness: 5m
   max_retries_per_decision: 0
   # These budgets also count rule evaluations. No model is called: cost is 0.
-  max_calls_per_session: 48
-  max_calls_per_day: 144
+  max_calls_per_session: 300
+  max_calls_per_day: 300
   max_tokens_per_call: 3200
   max_tokens_per_day: 150000
   max_cost_per_day_usd: 2.0

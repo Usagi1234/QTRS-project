@@ -84,6 +84,12 @@ type RiskPolicy struct {
 	MaxOrdersPerDay     *int `yaml:"max_orders_per_day"`
 	// MaxSessionDuration bounds one control session.
 	MaxSessionDuration *time.Duration `yaml:"max_session_duration"`
+	// Continuous keeps trading across sessions until /stop (continuous.go).
+	Continuous bool `yaml:"continuous"`
+	// MaxTotalLossQuote stops trading once the net result since
+	// TotalLossSinceUTC is this far down. Optional; both or neither.
+	MaxTotalLossQuote *float64   `yaml:"max_total_loss_quote"`
+	TotalLossSinceUTC *time.Time `yaml:"total_loss_since_utc"`
 	// StopDistanceBps is the protective stop distance in basis points.
 	StopDistanceBps *float64 `yaml:"stop_distance_bps"`
 	// TakeProfitBps is the protective take-profit distance in basis points.
@@ -503,6 +509,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateAI(); err != nil {
+		return err
+	}
+	if err := c.validateContinuous(); err != nil {
 		return err
 	}
 	if err := c.validateDiscord(); err != nil {

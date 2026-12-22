@@ -239,9 +239,11 @@ type StatusReport struct {
 // Controller applies Owner commands to one engine.
 type Controller struct {
 	startInventory func(context.Context) error
-	trial          *trialBook
-	serial         serialLock
-	stopPending    atomic.Bool
+	// onRunIntent records what the Owner last asked for, in continuous mode.
+	onRunIntent func(run bool)
+	trial       *trialBook
+	serial      serialLock
+	stopPending atomic.Bool
 	// shuttingDown is set once, the instant the runtime's context ends. It
 	// blocks new entries exactly like a pending /stop, but unlike stopPending
 	// no command handler ever resets it (R3-01).
@@ -508,6 +510,16 @@ func (c *Controller) handleLocked(ctx context.Context, cmd Command) CommandResul
 		}
 	}
 	res := c.handle(ctx, cmd)
+	if c.onRunIntent != nil && res.Accepted {
+		// A replayed /start is answered "accepted" but starts nothing, so the
+		// control state decides, not the answer.
+		switch {
+		case res.Command == "/stop":
+			c.onRunIntent(false)
+		case res.Command == "/start" && c.engine.health.ControlState == ControlStarted:
+			c.onRunIntent(true)
+		}
+	}
 	if db != nil && cmd.InteractionID != "" && !res.recorded {
 		// The command already took effect, so its record is not dropped because
 		// the reply deadline ran out while it was being applied.
@@ -590,6 +602,10 @@ func (c *Controller) handle(ctx context.Context, cmd Command) CommandResult {
 		// Refuse before opening a session or clearing an emergency halt.
 		if len(c.engine.AuditIncomplete) != 0 {
 			res.Refusal = "recording incomplete; new entry blocked"
+			return res
+		}
+		if why := c.engine.totalLossBlocker(); c.engine.totalKnown && why != "" {
+			res.Refusal = why
 			return res
 		}
 		// Idempotent: a second /start does not open a second session.
@@ -850,7 +866,15 @@ func (c *Controller) ExpireSessionIfDue() bool {
 	if acc.SessionStartUTC.IsZero() {
 		return false
 	}
-	if c.now().UTC().Sub(acc.SessionStartUTC) < *c.cfg.Risk.MaxSessionDuration {
+	due := c.now().UTC().Sub(acc.SessionStartUTC) >= *c.cfg.Risk.MaxSessionDuration
+	if c.cfg.continuous() {
+		// A session ends with its UTC day, but never by closing a position.
+		due = due || acc.SessionStartUTC.UTC().Format("2006-01-02") != c.now().UTC().Format("2006-01-02")
+		if exp := c.engine.exposure; exp.State.HoldsCapacity() || exp.FilledBaseQty > 0 {
+			due = false
+		}
+	}
+	if !due {
 		return false
 	}
 	h := c.engine.Health()
@@ -906,6 +930,9 @@ func (c *Controller) RollUTCDayIfDue() bool {
 func (c *Controller) RunMaintenance(ctx context.Context) (*Reconciliation, error) {
 	c.RollUTCDayIfDue()
 	c.ExpireSessionIfDue()
+	// Again after the exchange read below: a position it finds closed may have
+	// been the only thing keeping yesterday's session open.
+	defer c.ExpireSessionIfDue()
 	// Reconciliation is due on the configured interval, and always while the
 	// slot is ambiguous or an emergency is unresolved.
 	p := c.engine.Prerequisites()

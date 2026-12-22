@@ -14,6 +14,7 @@ import (
 	"qtrs/internal/backtest"
 	"qtrs/internal/market"
 	"qtrs/internal/mvp"
+	"qtrs/internal/strategy"
 )
 
 func main() {
@@ -28,6 +29,7 @@ func run() error {
 	days := flag.Int("days", 400, "days of history to request")
 	fee := flag.Float64("fee-bps", 4, "fee per side")
 	slip := flag.Float64("slippage-bps", 1, "assumed slippage per side")
+	research := flag.Bool("research", false, "run the candidates of docs/STRATEGY_RESEARCH_2026-12-23.md")
 	flag.Parse()
 	cfg, err := mvp.LoadConfig(*path)
 	if err != nil {
@@ -50,6 +52,10 @@ func run() error {
 	fmt.Printf("stop %.0f  target %.0f  fee %.1f  slippage %.1f (bps)  max hold %s\n\n",
 		p.StopBps, p.TakeProfitBps, p.FeeBps, p.SlippageBps, p.MaxHold)
 
+	if *research {
+		runResearch(bars, funding, p)
+		return nil
+	}
 	all := backtest.Run(bars, funding, p)
 	cut := bars[len(bars)*7/10].Open
 	var early, late, long, short []backtest.Trade
@@ -79,6 +85,40 @@ func run() error {
 	fmt.Printf("gross and net are bps per trade; USDT assumes a fixed %.0f USDT position.\n", notional)
 	fmt.Println("Not modelled: session limits, order caps, rejected orders, Demo-versus-public price basis.")
 	return nil
+}
+
+// runResearch prints every variant against criteria fixed in advance.
+func runResearch(bars []backtest.Bar, funding []backtest.Funding, p backtest.Params) {
+	fmt.Println("variant                  trades  win%   gross  t(gross)     net  t(net)    PF  net@2x slip  periods+  maxDD bps  pass")
+	from, span := bars[0].Open, bars[len(bars)-1].Open.Sub(bars[0].Open)+p.Timeframe
+	for _, rules := range []strategy.Rules{strategy.RSIReversal, strategy.DayBreakout, strategy.USMomentum} {
+		for _, pause := range []bool{false, true} {
+			q := p
+			q.Rules, q.PauseAfterStop = &rules, pause
+			ts := backtest.Run(bars, funding, q)
+			s := backtest.Summarize(ts)
+			var per [6]float64
+			for _, t := range ts {
+				per[int(6*t.Entry.Sub(from)/span)] += t.NetBps
+			}
+			good := 0
+			for _, v := range per {
+				if v > 0 {
+					good++
+				}
+			}
+			q.SlippageBps *= 2
+			d := backtest.Summarize(backtest.Run(bars, funding, q))
+			name := rules.Name
+			if pause {
+				name += " +pause"
+			}
+			fmt.Printf("%-24s %6d %5.1f %7.2f %9.2f %7.2f %7.2f %5.2f %12.2f %7d/6 %10.0f  %v\n", name, s.Trades, s.WinRate*100,
+				s.GrossMean, s.GrossTStat, s.NetMean, s.NetTStat, s.ProfitFactor, d.NetMean, good, s.MaxDrawdown,
+				s.Trades >= 100 && s.NetMean > 0 && s.NetTStat > 2 && good >= 4 && d.NetMean > 0)
+			fmt.Printf("    net bps by period %.0f  exits %v\n", per, s.Reasons)
+		}
+	}
 }
 
 func load(ctx context.Context, cfg *mvp.Config, days int) ([]backtest.Bar, []backtest.Funding, error) {

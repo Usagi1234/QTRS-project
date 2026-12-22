@@ -42,6 +42,7 @@ func runServe(ctx context.Context, args []string) error {
 	at := fs.String("at", "", "fixed UTC instant for the loopback clock (RFC3339; loopback-deps mode)")
 	ready := fs.String("ready-file", "", "write the bound address here once serving (0600, refuses to overwrite)")
 	gapJournal := fs.String("gap-journal", "", "append recording failures to this JSONL file (production)")
+	runState := fs.String("run-state", "", "state file for risk.continuous (production)")
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
 		return errors.New("invalid serve invocation")
@@ -139,6 +140,17 @@ func runServe(ctx context.Context, args []string) error {
 	if err := proc.OnRecordingGap(*gapJournal, logf); err != nil {
 		return err
 	}
+	if err := proc.OnContinuous(*runState); err != nil {
+		return err
+	}
+	defer func() {
+		// A signal means "end", so the launcher must not start it again.
+		if ctx.Err() != nil {
+			if err := proc.MarkExit(); err != nil {
+				logf("run state not saved: %v", err)
+			}
+		}
+	}()
 	ln, err := net.Listen("tcp", b.Listen)
 	if err != nil {
 		return err

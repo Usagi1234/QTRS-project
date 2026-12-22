@@ -32,7 +32,11 @@ type Params struct {
 	StopBps, TakeProfitBps float64
 	FeeBps, SlippageBps    float64 // per side
 	MaxHold                time.Duration
-	Timeframe              time.Duration
+	// Rules replaces the SMA + RSI rules when set.
+	Rules *strategy.Rules
+	// PauseAfterStop refuses entries until the next UTC day after a stop-loss.
+	PauseAfterStop bool
+	Timeframe      time.Duration
 }
 
 // Trade is one closed position. Every result is in bps of the entry notional.
@@ -55,6 +59,17 @@ func Run(bars []Bar, funding []Funding, p Params) []Trade {
 	var t Trade
 	var px float64
 	fi := 0
+	var paused time.Time
+	entry := func(i int) strategy.Signal { s, _ := strategy.SMARSIEntry(bars[i].inputs()); return s }
+	exit := func(i int) strategy.Signal { s, _ := strategy.SMARSIExit(t.Long, bars[i].inputs()); return s }
+	if p.Rules != nil {
+		cs := make([]strategy.Candle, len(bars))
+		for i, b := range bars {
+			cs[i] = strategy.Candle{Open: b.Open, High: b.H, Low: b.L, Close: b.C, RSI: b.RSI}
+		}
+		entry = func(i int) strategy.Signal { return p.Rules.Entry(cs[:i+1]) }
+		exit = func(i int) strategy.Signal { return p.Rules.Exit(t.Long, cs[:i+1]) }
+	}
 	closeAt := func(at time.Time, exit float64, why string) {
 		sign := 1.0
 		if !t.Long {
@@ -71,18 +86,21 @@ func Run(bars []Bar, funding []Funding, p Params) []Trade {
 		}
 		out = append(out, t)
 		open = false
+		if p.PauseAfterStop && (why == "stop" || why == "stop_gap") {
+			paused = at.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+		}
 	}
 	for i := 1; i < len(bars); i++ {
 		prev, b := bars[i-1], bars[i]
 		contiguous := b.Open.Sub(prev.Open) == p.Timeframe
 		if open {
-			if s, _ := strategy.SMARSIExit(t.Long, prev.inputs()); prev.Ready && s == strategy.Close {
-				closeAt(b.Open, b.O, "trend_cross")
+			if prev.Ready && exit(i-1) == strategy.Close {
+				closeAt(b.Open, b.O, "rule_exit")
 			} else if b.Open.Sub(t.Entry) >= p.MaxHold {
 				closeAt(b.Open, b.O, "max_hold")
 			}
-		} else if prev.Ready && contiguous {
-			if s, _ := strategy.SMARSIEntry(prev.inputs()); s == strategy.Long || s == strategy.Short {
+		} else if prev.Ready && contiguous && !b.Open.Before(paused) {
+			if s := entry(i - 1); s == strategy.Long || s == strategy.Short {
 				open, px = true, b.O
 				t = Trade{Long: s == strategy.Long, Entry: b.Open}
 			}

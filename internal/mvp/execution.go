@@ -705,6 +705,9 @@ type Engine struct {
 	gaps gapLedger
 	// leftoverSince is when own protection was first seen on a flat account.
 	leftoverSince time.Time
+	// totalNet is the result since risk.total_loss_since_utc, when known.
+	totalNet   float64
+	totalKnown bool
 	// entryGoneSince is when an ambiguous entry was first seen finished at the
 	// venue while the position read flat.
 	entryGoneSince time.Time
@@ -887,6 +890,10 @@ func (e *Engine) CurrentGate() Gate {
 	if e.identityBlocked {
 		g.NewEntryAllowed = false
 		g.EntryBlockers = append(g.EntryBlockers, "unresolved recovery identity: handover required")
+	}
+	if why := e.totalLossBlocker(); why != "" {
+		g.NewEntryAllowed = false
+		g.EntryBlockers = append(g.EntryBlockers, why)
 	}
 	if e.orphanCount > 0 || e.incomeUnknown {
 		g.NewEntryAllowed = false
@@ -1094,6 +1101,8 @@ func (e *Engine) Reconcile(ctx context.Context) (Reconciliation, error) {
 					"figure may be incomplete")
 		}
 	}
+
+	e.readTotalLoss(ctx)
 
 	// Rebuild the slot from the exchange, which is the authority.
 	prev := e.exposure

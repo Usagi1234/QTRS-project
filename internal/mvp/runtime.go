@@ -97,6 +97,7 @@ type Runtime struct {
 	entryUnavailableNotified bool
 	// held is true while a position exists whose close was not yet reported.
 	held bool
+	cont continuousState
 }
 
 // DefaultShutdownSafetyBound bounds the protective work that continues after
@@ -1213,6 +1214,10 @@ func (r *Runtime) Run(ctx context.Context, dial StreamDialer, interval time.Dura
 				r.act("session expired with an EXPLICIT HANDOVER still in effect, exposure " +
 					"NOT flat: ending the service run without claiming a flat close")
 			}
+			return r.shutdownSafety(ctx)
+		}
+		if why := r.keepRunning(ctx); why != "" {
+			r.act("continuous: %s", why)
 			return r.shutdownSafety(ctx)
 		}
 		if ctx.Err() != nil || r.sleep(ctx, interval) != nil {

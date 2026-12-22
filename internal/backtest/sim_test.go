@@ -58,7 +58,7 @@ func TestShortFundingAndTrendExit(t *testing.T) {
 	flat.Open = at(3)
 	x := one(t, []Bar{down(0, 1000), down(1, 1000), turn, flat}, []Funding{{at(0), .01}, {at(2), .0001}})
 	// A short RECEIVES a positive rate; the settlement before entry is ignored.
-	if x.Long || x.Reason != "trend_cross" || !near(x.GrossBps, 50) || !near(x.NetBps, 41) {
+	if x.Long || x.Reason != "rule_exit" || !near(x.GrossBps, 50) || !near(x.NetBps, 41) {
 		t.Fatalf("%+v", x)
 	}
 }
