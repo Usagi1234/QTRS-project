@@ -13,12 +13,14 @@ import (
 type EntrySignal struct {
 	CandleCloseUTC time.Time `json:"candle_close_utc"`
 	// Side is the direction the averages point to; the checks are for it.
-	Side     string  `json:"side"`
-	TrendOK  bool    `json:"trend_ok"`
-	PriceOK  bool    `json:"price_ok"`
-	RSIOK    bool    `json:"rsi_ok"`
-	RSI      float64 `json:"rsi"`
-	Complete bool    `json:"complete"`
+	Side    string  `json:"side"`
+	TrendOK bool    `json:"trend_ok"`
+	PriceOK bool    `json:"price_ok"`
+	RSIOK   bool    `json:"rsi_ok"`
+	RSI     float64 `json:"rsi"`
+	// Line names the average the price is compared with.
+	Line     string `json:"line"`
+	Complete bool   `json:"complete"`
 	// NextCheckUTC is the next candle close; the rules run just after it.
 	NextCheckUTC time.Time `json:"next_check_utc"`
 	// WaitingForCandle is true while the ONLY thing wrong with the market data
@@ -38,13 +40,14 @@ func (e *Engine) entrySignal(now time.Time) *EntrySignal {
 	if err != nil || s.LastClosedCloseUTC.IsZero() {
 		return nil
 	}
-	in := strategy.Inputs{Close: s.LastClose, SMAFast: s.SMAFast, SMASlow: s.SMASlow, ATR: s.ATR, RSI: s.RSI}
+	in := strategy.Inputs{Close: s.LastClose, SMAFast: s.SMAFast, SMASlow: s.SMASlow, Base: s.Base, ATR: s.ATR, RSI: s.RSI}
 	long := s.SMAFast >= s.SMASlow
 	c, ok := strategy.SMARSIChecks(long, in)
 	if !ok {
 		return nil
 	}
 	out := &EntrySignal{CandleCloseUTC: s.LastClosedCloseUTC.UTC(), Side: string(SideLong), RSI: s.RSI,
+		Line:    e.cfg.Feed.averageNames()[0],
 		TrendOK: c.Trend, PriceOK: c.Price, RSIOK: c.RSI, Complete: c.All()}
 	if !long {
 		out.Side = string(SideShort)
@@ -70,7 +73,7 @@ func (e *Engine) entrySignal(now time.Time) *EntrySignal {
 var thaiZone = time.FixedZone("ICT", 7*60*60)
 
 // line renders the signal, for example
-// "สัญญาณ SHORT (แท่ง 02:15): ✅ เทรนด์ · ❌ ราคาไม่ต่ำกว่าเส้น 9 · ✅ RSI 35".
+// "สัญญาณ SHORT (แท่ง 02:15): ✅ เทรนด์ · ❌ ราคาไม่ต่ำกว่าเส้น SMA9 · ✅ RSI 35".
 func (s EntrySignal) line() string {
 	mark := func(ok bool, pass, fail string) string {
 		if ok {
@@ -78,9 +81,9 @@ func (s EntrySignal) line() string {
 		}
 		return "❌ " + fail
 	}
-	price, rsi := "ราคาไม่สูงกว่าเส้น 9", "50–70"
+	price, rsi := "ราคาไม่สูงกว่าเส้น "+s.Line, "50–70"
 	if s.Side == string(SideShort) {
-		price, rsi = "ราคาไม่ต่ำกว่าเส้น 9", "30–50"
+		price, rsi = "ราคาไม่ต่ำกว่าเส้น "+s.Line, "30–50"
 	}
 	return fmt.Sprintf("**สัญญาณ %s** (แท่ง %s)\n%s · %s · %s", s.Side,
 		s.CandleCloseUTC.In(thaiZone).Format("15:04"),

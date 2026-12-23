@@ -48,10 +48,10 @@ func botHarness(t *testing.T, botStatus ...int) (*WebhookNotifier, func() []botC
 
 func TestTheBotPostsTheCardWithItsButtons(t *testing.T) {
 	n, done := botHarness(t, http.StatusOK)
-	n.NotifyCard("a", Card{Title: "one", TradeButtons: true})
+	n.NotifyCard("a", Card{Title: "one", Buttons: closeButton(SideLong, "x")})
 	got := done()
 	if len(got) != 1 || got[0].path != "/channels/42/messages" || got[0].auth != "Bot secret-token" ||
-		!strings.Contains(got[0].body, `"disabled":true`) || strings.Contains(got[0].body, "secret-token") {
+		!strings.Contains(got[0].body, `"custom_id":"qtrs-close:x"`) || strings.Contains(got[0].body, "secret-token") {
 		t.Fatalf("%+v", got)
 	}
 }

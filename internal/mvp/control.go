@@ -136,6 +136,8 @@ type StatusReport struct {
 	SlotState         string  `json:"position_slot_state"`
 	Side              string  `json:"side"`
 	FilledBaseQty     float64 `json:"filled_base_qty"`
+	// PositionRef is the entry order id of the held position.
+	PositionRef string `json:"position_ref,omitempty"`
 	PendingBaseQty    float64 `json:"pending_base_qty"`
 	Protected         bool    `json:"protection_covers_filled_qty"`
 	Unprotected       bool    `json:"emergency_unprotected"`
@@ -265,6 +267,8 @@ type Controller struct {
 	// command that cannot take the lock in time answers from it, labelled as a
 	// snapshot, instead of reading engine state without the lock.
 	lastStatus atomic.Pointer[StatusReport]
+	// presses are button presses waiting for the runtime's next cycle.
+	presses pressBox
 	cfg        *Config
 	engine     *Engine
 	now        func() time.Time
@@ -803,6 +807,9 @@ func (c *Controller) Status(ctx context.Context) StatusReport {
 		Latches:                 e.Latches(),
 		ReadIncomplete:          e.readIncomplete,
 		RecoveredUnresolved:     e.RecoveredOperations(),
+	}
+	if exp.FilledBaseQty > 0 {
+		st.PositionRef = exp.ClientID
 	}
 	if snap, ok := e.Snapshot(); ok {
 		st.SnapshotID = snap.SnapshotID

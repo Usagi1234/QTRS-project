@@ -30,7 +30,7 @@ func cardText(c Card) string {
 	return string(b)
 }
 
-func TestATradeIsShownAsShortCardsWithDisabledButtons(t *testing.T) {
+func TestATradeIsShownAsShortCards(t *testing.T) {
 	h := newSynthHarness(t, ScenarioNominal, nil)
 	ruleConfig(t, h.rt.cfg)
 	a := &signalAdapter{in: Brief{LastClose: 3620, SMAFast: 3615, SMASlow: 3605, ATR: 10, RSI: 60}}
@@ -40,7 +40,7 @@ func TestATradeIsShownAsShortCardsWithDisabledButtons(t *testing.T) {
 	h.command("/start")
 	h.stepUntil(5, "rule entry", filledAndProtected)
 	open := rn.cards[len(rn.cards)-1]
-	for _, want := range []string{"เปิด LONG", "TP", "SL", "RSI", `"disabled":true`, "ซื้อ", "ขาย"} {
+	for _, want := range []string{"เปิด LONG", "TP", "SL", "RSI", "ขายปิดไม้"} {
 		if !strings.Contains(cardText(open), want) {
 			t.Errorf("the opening card lacks %q: %s", want, cardText(open))
 		}
@@ -54,7 +54,7 @@ func TestATradeIsShownAsShortCardsWithDisabledButtons(t *testing.T) {
 			closed = &rn.cards[i]
 		}
 	}
-	if h.svc.Venue.Position() != 0 || closed == nil || closed.Text != "เทรนด์กลับทิศ" || !closed.TradeButtons {
+	if h.svc.Venue.Position() != 0 || closed == nil || closed.Text != "เทรนด์กลับทิศ" || len(closed.Buttons) != 0 {
 		t.Fatalf("the close was not reported: %+v", rn.cards)
 	}
 	if dir := os.Getenv("QTRS_CARD_DUMP"); dir != "" {
@@ -69,7 +69,7 @@ func TestAFailedCloseIsNotShownAsClosed(t *testing.T) {
 	h.rt.trade = tradeMark{side: SideShort, entry: 3600}
 	h.rt.eng.exposure.FilledBaseQty = 0.014
 	c := h.rt.closedCard("เทรนด์กลับทิศ", errors.New("mvp: the venue definitively refused the exit"))
-	if !strings.Contains(c.Title, "ปิดไม่สำเร็จ") || !strings.Contains(c.Text, "ยังมีโพซิชันเปิดอยู่") || c.TradeButtons {
+	if !strings.Contains(c.Title, "ปิดไม่สำเร็จ") || !strings.Contains(c.Text, "ยังมีโพซิชันเปิดอยู่") {
 		t.Fatalf("%+v", c)
 	}
 }
@@ -112,8 +112,8 @@ func TestRefusedButtonsNeverLoseTheNotice(t *testing.T) {
 	}))
 	defer srv.Close()
 	n := newWebhookNotifier(srv.URL + "/hook?thread_id=7")
-	n.NotifyCard("a", Card{Title: "one", TradeButtons: true})
-	n.NotifyCard("b", Card{Title: "two", TradeButtons: true})
+	n.NotifyCard("a", Card{Title: "one", Buttons: closeButton(SideLong, "x")})
+	n.NotifyCard("b", Card{Title: "two", Buttons: closeButton(SideLong, "x")})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := n.Close(ctx); err != nil {

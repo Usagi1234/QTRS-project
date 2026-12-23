@@ -26,7 +26,7 @@ var _ Adapter = RuleAdapter{}
 func (RuleAdapter) Name() string { return AdapterRule }
 
 func ruleInputs(b Brief) strategy.Inputs {
-	return strategy.Inputs{Close: b.LastClose, SMAFast: b.SMAFast, SMASlow: b.SMASlow, ATR: b.ATR, RSI: b.RSI}
+	return strategy.Inputs{Close: b.LastClose, SMAFast: b.SMAFast, SMASlow: b.SMASlow, Base: b.Base, ATR: b.ATR, RSI: b.RSI}
 }
 
 // ruleAnswer reports zero usage as a FACT: no model was called.

@@ -99,7 +99,9 @@ func run() error {
 		}
 		began := time.Now()
 		cmd := exec.Command(bot, "serve", "-config", cfg, "-bindings", filepath.Join(dir, "bindings.json"),
-			"-gap-journal", filepath.Join(rundir, "recording_gaps.jsonl"), "-run-state", state, "-activate-demo")
+			"-gap-journal", filepath.Join(rundir, "recording_gaps.jsonl"), "-run-state", state,
+			// Kept across runs: it holds the daily AI call count and the score.
+			"-advisor-journal", filepath.Join(dir, "ai_proposals.jsonl"), "-activate-demo")
 		cmd.Stdout, cmd.Stderr, cmd.Env = os.Stdout, os.Stderr, merge(os.Environ(), env)
 		if err := cmd.Start(); err != nil {
 			return err

@@ -170,6 +170,7 @@ type Brief struct {
 	LastClose float64 `json:"last_close"`
 	SMAFast   float64 `json:"sma_fast"`
 	SMASlow   float64 `json:"sma_slow"`
+	Base      float64 `json:"base_average,omitempty"`
 	ATR       float64 `json:"atr"`
 	RSI       float64 `json:"rsi"`
 	RangeBps  float64 `json:"last_bar_range_bps"`
@@ -223,7 +224,7 @@ const ResponseContractManage = `{"action":"HOLD|CLOSE","confidence":0.0-1.0,"rat
 func BriefFor(cfg *Config, s Snapshot) Brief {
 	b := Brief{
 		Symbol: s.Symbol, Timeframe: s.Timeframe, AsOfUTC: s.AsOfUTC.Format(time.RFC3339),
-		LastClose: s.LastClose, SMAFast: s.SMAFast, SMASlow: s.SMASlow, ATR: s.ATR, RSI: s.RSI,
+		LastClose: s.LastClose, SMAFast: s.SMAFast, SMASlow: s.SMASlow, Base: s.Base, ATR: s.ATR, RSI: s.RSI,
 		RangeBps: s.RangeBps, TrendSign: s.TrendSign, DataAgeMS: s.DataAge.Milliseconds(),
 		FundingPresent: s.FundingPresent, OpenInterestPresent: s.OpenInterestPresent,
 		RejectedBars: s.RejectedBars, MissingWarmupBars: s.MissingBars,

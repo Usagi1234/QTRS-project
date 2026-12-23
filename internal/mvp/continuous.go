@@ -238,13 +238,21 @@ func (e *Engine) totalLossBlocker() string {
 	return ""
 }
 
+// netSinceSQL is the net result since $1, in the venue's sign. The realized
+// result and the commission come from demo_fills, not demo_income_events: for a
+// closing fill the venue reports both under ONE transaction id, and that table
+// is keyed by it, so only the first of the two is kept. Income rows newer than
+// the last recorded fill are added, so a close counts before its fill is stored.
+const netSinceSQL = `
+	SELECT ((SELECT coalesce(sum(realized_quote - commission), 0) FROM demo_fills WHERE filled_at_utc >= $1)
+	      + (SELECT coalesce(sum(amount), 0) FROM demo_income_events
+	          WHERE at_utc >= $1 AND (income_kind = 'FUNDING_FEE' OR income_kind IN ('REALIZED_PNL', 'COMMISSION')
+	            AND at_utc > (SELECT coalesce(max(filled_at_utc), '-infinity') FROM demo_fills))))::float8`
+
 // NetIncomeSince sums realized result, fees and funding, in the venue's sign.
 func (s *PGStore) NetIncomeSince(ctx context.Context, since time.Time) (float64, error) {
 	var net float64
-	err := s.db.QueryRow(ctx, `
-		SELECT coalesce(sum(amount), 0)::float8 FROM demo_income_events
-		 WHERE at_utc >= $1 AND income_kind IN ('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE')`,
-		since.UTC()).Scan(&net)
+	err := s.db.QueryRow(ctx, netSinceSQL, since.UTC()).Scan(&net)
 	if err != nil {
 		return 0, translateReadError(err)
 	}

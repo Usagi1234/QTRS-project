@@ -33,10 +33,13 @@ const (
 // Inputs are indicator values computed from CLOSED candles only.
 type Inputs struct {
 	Close, SMAFast, SMASlow, ATR, RSI float64
+	// Base is the long average behind the other two (EMA200). 0 means it is not
+	// used; when set, the trend is the order of the three averages.
+	Base float64
 }
 
 func (in Inputs) usable() bool {
-	for _, v := range []float64{in.Close, in.SMAFast, in.SMASlow, in.ATR, in.RSI} {
+	for _, v := range []float64{in.Close, in.SMAFast, in.SMASlow, in.ATR, in.RSI, in.Base} {
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 			return false
 		}
@@ -60,11 +63,15 @@ func SMARSIChecks(long bool, in Inputs) (c Checks, ok bool) {
 		return Checks{}, false
 	}
 	gap := (in.SMAFast - in.SMASlow) / in.ATR
+	up, down := gap >= MinTrendATR, gap <= -MinTrendATR
+	if in.Base > 0 {
+		up, down = gap > 0 && in.SMASlow > in.Base, gap < 0 && in.SMASlow < in.Base
+	}
 	if long {
-		return Checks{Trend: gap >= MinTrendATR, Price: in.Close > in.SMAFast,
+		return Checks{Trend: up, Price: in.Close > in.SMAFast,
 			RSI: in.RSI > RSIMiddle && in.RSI < RSIHigh}, true
 	}
-	return Checks{Trend: gap <= -MinTrendATR, Price: in.Close < in.SMAFast,
+	return Checks{Trend: down, Price: in.Close < in.SMAFast,
 		RSI: in.RSI < RSIMiddle && in.RSI > RSILow}, true
 }
 
@@ -75,6 +82,9 @@ func SMARSIEntry(in Inputs) (Signal, string) {
 	}
 	gap := (in.SMAFast - in.SMASlow) / in.ATR
 	facts := fmt.Sprintf("sma_gap=%.2fATR rsi=%.1f close=%.2f fast=%.2f", gap, in.RSI, in.Close, in.SMAFast)
+	if in.Base > 0 {
+		facts += fmt.Sprintf(" slow=%.2f base=%.2f", in.SMASlow, in.Base)
+	}
 	long, _ := SMARSIChecks(true, in)
 	short, _ := SMARSIChecks(false, in)
 	switch {

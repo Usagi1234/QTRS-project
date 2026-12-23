@@ -49,12 +49,14 @@ var (
 const (
 	interactionPing               = 1
 	interactionApplicationCommand = 2
+	interactionComponent          = 3
 )
 
 // Discord interaction response types.
 const (
 	responsePong                      = 1
 	responseChannelMessageWithSource  = 4
+	responseUpdateMessage             = 7
 	responseEphemeralMessageFlagsOnly = 64
 )
 
@@ -73,6 +75,8 @@ type InteractionReceiver struct {
 	now func() time.Time
 
 	publicKey ed25519.PublicKey
+	// cleaner serves /del; nil without a bot token.
+	cleaner *channelCleaner
 
 	mu sync.Mutex
 	// seen remembers handled interaction ids, so a redelivery is recognised
@@ -128,7 +132,7 @@ func NewInteractionReceiver(cfg *Config, ctl *Controller, now func() time.Time) 
 		now = func() time.Time { return time.Now().UTC() }
 	}
 	return &InteractionReceiver{cfg: cfg, ctl: ctl, now: now, publicKey: ed25519.PublicKey(key),
-		seen: map[string]time.Time{}}, nil
+		cleaner: newChannelCleaner(cfg), seen: map[string]time.Time{}}, nil
 }
 
 // interactionEnvelope is the part of a Discord interaction this code reads.
@@ -144,14 +148,20 @@ type interactionEnvelope struct {
 			ID  string `json:"id"`
 			Bot bool   `json:"bot"`
 		} `json:"user"`
+		Permissions string `json:"permissions"`
 	} `json:"member"`
+	// Message is the message a pressed button belongs to.
+	Message *struct {
+		ID string `json:"id"`
+	} `json:"message"`
 	User *struct {
 		ID  string `json:"id"`
 		Bot bool   `json:"bot"`
 	} `json:"user"`
 	Data *struct {
-		Name    string `json:"name"`
-		Options []struct {
+		Name     string `json:"name"`
+		CustomID string `json:"custom_id"`
+		Options  []struct {
 			Name  string          `json:"name"`
 			Value json.RawMessage `json:"value"`
 		} `json:"options"`
@@ -274,7 +284,13 @@ func (r *InteractionReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request
 		r.reply(w, map[string]any{"type": responsePong})
 		return
 	}
-	if env.Type != interactionApplicationCommand || env.Data == nil {
+	var pressed press
+	button := false
+	if env.Type == interactionComponent && env.Data != nil && r.ctl.trial == nil {
+		pressed, button = parsePress(env.Data.CustomID)
+		button = button || isDelPress(env.Data.CustomID)
+	}
+	if env.Type != interactionApplicationCommand && !button || env.Data == nil {
 		r.refuseBilled(w, http.StatusBadRequest, "unsupported interaction type")
 		return
 	}
@@ -312,6 +328,22 @@ func (r *InteractionReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request
 		Name: "/" + strings.ToLower(strings.TrimSpace(env.Data.Name)), UserID: env.userID(),
 		ChannelID: env.ChannelID, GuildID: env.GuildID, InteractionID: env.ID, AtUTC: r.now().UTC(),
 	}
+	if button || cmd.Name == "/del" && r.ctl.trial == nil {
+		var out map[string]any
+		switch {
+		case !button:
+			out = r.handleDel(&env)
+		case isDelPress(env.Data.CustomID):
+			cmd.Name, out = "button:del", r.handleDelPress(&env)
+		default:
+			cmd.Name = "button:" + strings.ToLower(string(pressed.side))
+			pressed.cmd = cmd
+			out = cardReply(r.ctl.Press(pressed))
+		}
+		r.handled(cmd.Name)
+		r.reply(w, out)
+		return
+	}
 	for _, o := range env.Data.Options {
 		if strings.EqualFold(o.Name, "handover") {
 			var b bool
@@ -328,15 +360,18 @@ func (r *InteractionReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request
 	defer cancel()
 	res := r.ctl.Handle(ctx, cmd)
 
-	r.mu.Lock()
-	r.Accepted++
-	r.LastHandled = cmd.Name
-	if len(r.HandledNames) < 64 {
-		r.HandledNames = append(r.HandledNames, cmd.Name)
-	}
-	r.mu.Unlock()
+	r.handled(cmd.Name)
+	r.reply(w, cardReply(replyCard(r.cfg, res)))
+}
 
-	r.reply(w, ephemeralCard(replyCard(r.cfg, res)))
+func (r *InteractionReceiver) handled(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Accepted++
+	r.LastHandled = name
+	if len(r.HandledNames) < 64 {
+		r.HandledNames = append(r.HandledNames, name)
+	}
 }
 
 // verify checks the Ed25519 signature over timestamp+body.

@@ -100,6 +100,8 @@ type Runtime struct {
 	// held is true while a position exists whose close was not yet reported.
 	held bool
 	cont continuousState
+	// advisor is nil unless the policy enables it. It only observes.
+	advisor *Advisor
 }
 
 // DefaultShutdownSafetyBound bounds the protective work that continues after
@@ -506,11 +508,13 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	defer cancelSafe()
 
 	r.Cycles++
-	if r.refresh != nil && r.eng.health.ControlState == ControlStarted && r.eng.exposure.State == SlotFree && r.run.Due() {
+	if r.refresh != nil && r.eng.health.ControlState == ControlStarted && r.eng.exposure.State == SlotFree &&
+		(r.run.Due() || r.entryPressDue()) {
 		r.eng.SetPrerequisites(r.refresh(ctx))
 	}
 	at := r.now().UTC()
 	rep := StepReport{AtUTC: at}
+	r.dropExpiredPresses(safe, at)
 
 	// 1. Periodic maintenance that r1 shipped and never invoked.
 	if _, err := r.ctl.RunMaintenance(safe); err != nil {
@@ -586,6 +590,16 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		return rep, nil
 	}
 
+	// 6b. A pressed button. It comes before the market data and the rules, so
+	//     neither can keep the Owner in a position.
+	if r.closeByPress(safe, exp, &rep) {
+		rep.Status = r.ctl.Status(ctx)
+		return rep, nil
+	}
+	if exp.State != SlotFree {
+		r.refuseEntryPress(safe, "มีไม้หรือคำสั่งค้างอยู่แล้ว เปิดได้ทีละไม้")
+	}
+
 	// 7. Management of existing exposure, through the same budgeted runner as
 	//    the entry path.
 	db := r.run.db
@@ -635,6 +649,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		h.DatabaseAvailable = false
 	}
 	r.eng.SetHealth(h)
+	r.advise(snap, exp, h, at)
 	if !usable {
 		r.act("feed not usable: %s", strings.Join(why, "; "))
 	}
@@ -693,6 +708,11 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 			}
 			r.actCard("ปิดโพซิชัน", r.closedCard(thaiReason(reason), xerr), "expiry/stop close: %s", rep.Detail)
 			r.closeReported()
+			rep.Status = r.ctl.Status(ctx)
+			return rep, nil
+		}
+		if RuleBasedEnabled(r.cfg) && openedByOwner(exp) {
+			rep.Detail = "holding a position the Owner opened: its stop, target, holding limit and the buttons close it"
 			rep.Status = r.ctl.Status(ctx)
 			return rep, nil
 		}
@@ -889,6 +909,9 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		return rep, nil
 	}
 	if !gate.NewEntryAllowed {
+		if !onlyWaitingForCandle(gate.EntryBlockers) {
+			r.refuseEntryPress(safe, thaiReasonList(gate.EntryBlockers))
+		}
 		rep.Action = "NO_ENTRY"
 		rep.Detail = strings.Join(gate.EntryBlockers, "; ")
 		rep.Status = r.ctl.Status(ctx)
@@ -908,8 +931,15 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	brief.Context = NewAIRequest(PurposeEntryProposal, snap, r.eng.Accounting().SessionID, "", at,
 		*r.cfg.AI.MaxStaleness)
 	acc := r.eng.Accounting()
-	dec := r.run.EntryDecisionNow(ctx, &acc, brief)
-	r.eng.SetAccounting(acc)
+	var dec EntryDecision
+	pressed := r.decideByPress(safe, snap, brief.Context)
+	if pressed != nil {
+		dec = *pressed
+		defer func() { r.reportPressedEntry(&rep) }()
+	} else {
+		dec = r.run.EntryDecisionNow(ctx, &acc, brief)
+		r.eng.SetAccounting(acc)
+	}
 	if db != nil && (r.run.auditFailed || db.RecordEntryDecision(ctx, acc.SessionID, snap, dec) != nil) {
 		r.eng.auditFailure("entry decision")
 		dec.Blocked, dec.NotDue = true, false
@@ -980,7 +1010,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 		return rep, nil
 	}
 	now = r.now().UTC()
-	plan, perr := PlanSubmission(r.cfg, dec.Action, q, capital, now)
+	plan, perr := PlanSubmission(entryPolicy(r.cfg, snap, dec.Action), dec.Action, q, capital, now)
 	if perr != nil {
 		rep.Action = "NO_ENTRY"
 		rep.Detail = perr.Error()
@@ -998,7 +1028,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	}
 	in := Intent{ValidUntil: deadline,
 		IntentID:      fmt.Sprintf("intent-%s-%d", orUnknown(sessionID), at.UnixNano()),
-		ClientOrderID: fmt.Sprintf("qtrs-%s-%d", strings.ToLower(string(plan.Side)), at.UnixNano()),
+		ClientOrderID: entryClientID(plan.Side, pressed != nil, at),
 		SessionID:     sessionID, Symbol: r.cfg.Account.Symbol,
 		DecisionNote: fmt.Sprintf("%s by %s, checked by %s, snapshot %s", dec.Action,
 			orUnknown(adapterOf(dec.Proposer)), orUnknown(adapterOf(dec.Checker)), snap.SnapshotID),
@@ -1044,8 +1074,12 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	rep.Detail = fmt.Sprintf("%s %s filled and protected", plan.Side, plan.QtyExact)
 	r.markHeld(Exposure{Side: plan.Side, EntryPrice: plan.ReferencePx})
 	r.markHeld(r.eng.Exposure())
-	r.actCard("เปิดโพซิชัน", openedCard(r.cfg, plan, r.eng.Exposure(), snap,
-		r.eng.Prerequisites().LeverageVerified), "entry: %s", rep.Detail)
+	card := openedCard(r.cfg, plan, r.eng.Exposure(), snap, r.eng.Prerequisites().LeverageVerified)
+	card.Chart = r.openedChart(r.eng.Exposure())
+	if pressed != nil {
+		card.Text = "เปิดจากปุ่ม"
+	}
+	r.actCard("เปิดโพซิชัน", card, "entry: %s", rep.Detail)
 	r.held = true
 	rep.Status = r.ctl.Status(ctx)
 	return rep, nil
@@ -1269,7 +1303,7 @@ func (r *Runtime) Run(ctx context.Context, dial StreamDialer, interval time.Dura
 			r.act("continuous: %s", why)
 			return r.shutdownSafety(ctx)
 		}
-		if ctx.Err() != nil || r.sleep(ctx, interval) != nil {
+		if ctx.Err() != nil || r.pause(ctx, interval) != nil {
 			return r.shutdownSafety(ctx)
 		}
 	}

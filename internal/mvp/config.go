@@ -95,6 +95,8 @@ type RiskPolicy struct {
 	StopDistanceBps *float64 `yaml:"stop_distance_bps"`
 	// TakeProfitBps is the protective take-profit distance in basis points.
 	TakeProfitBps *float64 `yaml:"take_profit_bps"`
+	// LineStop, when set, puts the stop beyond the slow average (line_stop.go).
+	LineStop *LineStop `yaml:"line_stop"`
 	// MaxSlippageBps rejects a submission whose price moved too far.
 	MaxSlippageBps *float64 `yaml:"max_slippage_bps"`
 	// MaxSpreadBps rejects a submission into a too-wide book.
@@ -458,6 +460,8 @@ type FeedPolicy struct {
 	// WarmupBars is the bounded recent history a snapshot needs. There is NO
 	// 90-day requirement for the MVP.
 	WarmupBars *int `yaml:"warmup_bars"`
+	// Averages selects the trend lines: empty is SMA9/21 (averages.go).
+	Averages string `yaml:"averages"`
 	// ReconcileInterval is how often the WebSocket stream is reconciled
 	// against REST.
 	ReconcileInterval *time.Duration `yaml:"reconcile_interval"`
@@ -484,6 +488,8 @@ type Config struct {
 	AI             *AIPolicy      `yaml:"ai"`
 	Discord        *DiscordPolicy `yaml:"discord"`
 	Feed           *FeedPolicy    `yaml:"feed"`
+	// Advisor is the optional advice-only model (advisor.go).
+	Advisor *AdvisorPolicy `yaml:"advisor"`
 }
 
 // LoadConfig reads and validates a runtime policy file. The bytes that are
@@ -540,6 +546,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateDiscord(); err != nil {
+		return err
+	}
+	if err := c.validateAdvisor(); err != nil {
 		return err
 	}
 	return c.validateFeed()
@@ -657,6 +666,9 @@ func (c *Config) validateRisk() error {
 		if *f.v <= 0 {
 			return bad(f.name, "must be greater than zero")
 		}
+	}
+	if err := c.validateLineStop(); err != nil {
+		return err
 	}
 	if *r.RiskPerTradeQuote > *r.MaxDailyLossQuote {
 		return bad("risk.risk_per_trade_quote", "cannot exceed risk.max_daily_loss_quote")
@@ -1030,6 +1042,9 @@ func (c *Config) validateFeed() error {
 	if *f.WarmupBars < 2 {
 		return bad("feed.warmup_bars", "must be at least 2 bars")
 	}
+	if err := f.validateAverages(); err != nil {
+		return err
+	}
 	if f.MaxMissingBars == nil {
 		return missing("feed.max_missing_bars")
 	}
@@ -1082,6 +1097,7 @@ func (c *Config) Resolved() map[string]any {
 			"max_session_duration":        c.Risk.MaxSessionDuration.String(),
 			"stop_distance_bps":           *c.Risk.StopDistanceBps,
 			"take_profit_bps":             *c.Risk.TakeProfitBps,
+			"line_stop":                   c.Risk.LineStop,
 			"max_slippage_bps":            *c.Risk.MaxSlippageBps,
 			"max_spread_bps":              *c.Risk.MaxSpreadBps,
 			"max_public_demo_basis_bps":   *c.Risk.MaxPublicDemoBasisBps,
@@ -1123,6 +1139,7 @@ func (c *Config) Resolved() map[string]any {
 			"closed_candles_only":   *c.Feed.ClosedCandlesOnly,
 			"timeframe":             c.Feed.Timeframe,
 			"warmup_bars":           *c.Feed.WarmupBars,
+			"averages":              c.Feed.Averages,
 			"reconcile_interval":    c.Feed.ReconcileInterval.String(),
 			"max_reconnect_backoff": c.Feed.MaxReconnectBackoff.String(),
 			"max_missing_bars":      *c.Feed.MaxMissingBars,

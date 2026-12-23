@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"regexp"
@@ -301,12 +303,13 @@ func (n *WebhookNotifier) deliver(item notifyItem) {
 		n.mu.Unlock()
 		return
 	}
-	buttons := item.card.TradeButtons && !n.noButtons
+	buttons := len(item.card.Buttons) > 0 && !n.noButtons
 	target := n.url
 	if buttons {
 		target = withComponents(n.url)
 	}
-	body, err := json.Marshal(item.card.message(item.atUTC, buttons))
+	chart := item.chart()
+	body, err := encodeMessage(item.card.message(item.atUTC, buttons), chart)
 	if err != nil || n.url == "" {
 		n.mu.Lock()
 		n.failed++
@@ -318,12 +321,22 @@ func (n *WebhookNotifier) deliver(item notifyItem) {
 		ctx, cancel := context.WithTimeout(n.workerCtx, webhookSendTimeout)
 		ok, status := n.attempt(ctx, target, "", body)
 		cancel()
+		if !ok && len(chart) > 0 && status != http.StatusTooManyRequests {
+			// The notice matters more than its picture: every further try is
+			// the plain card.
+			chart = nil
+			if body, err = encodeMessage(item.card.message(item.atUTC, buttons), nil); err == nil {
+				ctx, cancel = context.WithTimeout(n.workerCtx, webhookSendTimeout)
+				ok, status = n.attempt(ctx, target, "", body)
+				cancel()
+			}
+		}
 		if !ok && buttons && status == http.StatusBadRequest {
 			// Discord may refuse buttons from a webhook that no application
 			// owns. The notice matters more than its buttons, so the same card
 			// is sent once more without them, and later cards skip them.
 			n.noButtons, buttons, target = true, false, n.url
-			if body, err = json.Marshal(item.card.message(item.atUTC, false)); err == nil {
+			if body, err = encodeMessage(item.card.message(item.atUTC, false), nil); err == nil {
 				ctx, cancel = context.WithTimeout(n.workerCtx, webhookSendTimeout)
 				ok, status = n.attempt(ctx, target, "", body)
 				cancel()
@@ -371,7 +384,8 @@ func (n *WebhookNotifier) deliverByBot(item notifyItem) bool {
 	m := item.card.message(item.atUTC, true)
 	n.botSeq++
 	m["nonce"], m["enforce_nonce"] = fmt.Sprintf("%d-%d", item.atUTC.UnixNano(), n.botSeq%10000), true
-	body, err := json.Marshal(m)
+	chart := item.chart()
+	body, err := encodeMessage(m, chart)
 	if err != nil {
 		return false
 	}
@@ -384,6 +398,14 @@ func (n *WebhookNotifier) deliverByBot(item notifyItem) bool {
 		n.lastSent = time.Now().UTC()
 		n.mu.Unlock()
 		retryable := status == 0 || status >= 500 || status == http.StatusTooManyRequests
+		if !ok && len(chart) > 0 && status != http.StatusTooManyRequests {
+			// The notice matters more than its picture: every further try is the
+			// plain card, with the same nonce, so it still arrives only once.
+			chart, retryable = nil, true
+			if body, err = encodeMessage(m, nil); err != nil {
+				return false
+			}
+		}
 		if ok || !retryable || attempt == webhookMaxAttempts {
 			return ok
 		}
@@ -396,6 +418,59 @@ func (n *WebhookNotifier) deliverByBot(item notifyItem) bool {
 		}
 		backoff *= 2
 	}
+}
+
+// chart draws the card's picture, or returns nil when there is none to show.
+func (i notifyItem) chart() []byte {
+	if i.card.Chart == nil {
+		return nil
+	}
+	b, err := i.card.Chart.PNG()
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// webhookBody is one encoded request body with its content type.
+type webhookBody struct {
+	contentType string
+	data        []byte
+}
+
+const chartFileName = "chart.png"
+
+// encodeMessage encodes a message, with the picture inside its embed if given.
+func encodeMessage(m map[string]any, chart []byte) (webhookBody, error) {
+	embed, _ := m["embeds"].([]any)[0].(map[string]any)
+	delete(embed, "image")
+	if len(chart) == 0 {
+		b, err := json.Marshal(m)
+		return webhookBody{"application/json", b}, err
+	}
+	embed["image"] = map[string]any{"url": "attachment://" + chartFileName}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return webhookBody{}, err
+	}
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	part, err := w.CreatePart(textproto.MIMEHeader{"Content-Disposition": {`form-data; name="payload_json"`},
+		"Content-Type": {"application/json"}})
+	if err == nil {
+		_, err = part.Write(b)
+	}
+	if err == nil {
+		part, err = w.CreatePart(textproto.MIMEHeader{"Content-Type": {"image/png"},
+			"Content-Disposition": {`form-data; name="files[0]"; filename="` + chartFileName + `"`}})
+	}
+	if err == nil {
+		_, err = part.Write(chart)
+	}
+	if err == nil {
+		err = w.Close()
+	}
+	return webhookBody{w.FormDataContentType(), buf.Bytes()}, err
 }
 
 // withComponents adds the query flag without which Discord ignores the buttons
@@ -413,12 +488,12 @@ func withComponents(hook string) string {
 
 // attempt makes one HTTP call and returns the HTTP status, or 0 when no answer
 // arrived. A non-empty token authenticates the request as the bot.
-func (n *WebhookNotifier) attempt(ctx context.Context, target, token string, body []byte) (ok bool, status int) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+func (n *WebhookNotifier) attempt(ctx context.Context, target, token string, body webhookBody) (ok bool, status int) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body.data))
 	if err != nil {
 		return false, http.StatusBadRequest
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", body.contentType)
 	if token != "" {
 		req.Header.Set("Authorization", "Bot "+token)
 		req.Header.Set("User-Agent", "DiscordBot (https://discord.com, 1.0)")

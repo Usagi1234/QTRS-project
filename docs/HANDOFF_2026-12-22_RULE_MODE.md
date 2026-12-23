@@ -212,3 +212,48 @@ suites pass except the same 17 BTCUSDT tests. NOT run against Binance or Neon.
   check time (`internal/mvp/entry_signal.go`, report only). The ordinary wait
   between candles is no longer shown as a data problem; the gate is unchanged.
 - Run folder on the PC: `C:\Users\noino\QTRS-bot` (outside OneDrive).
+- Total loss limit: the net is now summed from `demo_fills` plus funding. For a
+  closing fill Binance reports result and commission under one transaction id and
+  `demo_income_events` is keyed by it, so one of the two was lost. No migration.
+- AI suggestions (`internal/mvp/advisor.go`, `advisor_claude.go`, block `advisor:` in
+  the policy, OFF by default): on the hour, while /start is active, Claude Haiku 5.5
+  gets closed 15m/1h/4h/1d candles and answers LONG/SHORT/WAIT, or HOLD/CLOSE while a
+  position is held. New LONG, SHORT and CLOSE answers become Discord cards. It runs on
+  its own goroutine and has no access to the engine or venue: it sends no order and no
+  gate reads it. No API key: it starts the Claude Code program signed in on this PC
+  (Owner's Claude plan) with no tools, no settings, no saved session and an
+  environment stripped of every bot secret. A call the plan does not cover stops it for
+  the day. `ai_proposals.jsonl` in the run folder is its only state (no migration):
+  calls, proposals, results; the daily cap of 24 calls survives a restart. Entries are
+  scored on later candles with the backtest's rules, less 10 bps, without funding;
+  CLOSE is compared with the price one hour later. One real call was made on
+  2026-12-23 (WAIT, 7 s, plan allowance, not billed); no real advice card has been
+  posted. To enable: `advisor.enabled: true` in `session.yaml` and both new binaries
+  together (the launcher passes `-advisor-journal`, which an older one refuses).
+- Discord controls (Owner, 2026-12-23): command replies are ordinary channel messages,
+  no longer visible to the caller only. Buttons act (`internal/mvp/buttons.go`): a press
+  leaves one expiring request that the runtime's next cycle serves, so it never races the
+  bot. Close buttons (opening card, `/status`, AI CLOSE card) name one entry order and
+  work in any control state. Buy/Sell on AI entry cards pass every ordinary gate, limit
+  and size and use the bot's own stop and target; pressed mid-candle they wait for the
+  next close, because the gate admits entries only while the candle is fresh. Such a
+  position (`qtrs-ml-`/`qtrs-ms-` order ids) is not closed by the trend-cross rule.
+  Presses are stored in `demo_control_commands` as `button:*`. No migration.
+- `/del [count]` (`internal/mvp/discord_del.go`): deletes messages of its channel, never
+  pinned ones; without a number it asks for confirmation. The caller and the bot both
+  need Manage Messages. It touches Discord only. The command must be registered once.
+  NOT yet run against real Discord, Neon or Binance Demo (offline tests only).
+- Charts in Discord cards (Owner, 2026-12-23): AI proposals, opened and closed trades carry
+  a PNG of the last 48 closed candles with SMA9/21, entry, exit, stop and target
+  (`internal/mvp/chart.go`, standard library only, own stroke font, so labels are English).
+  The notifier's worker draws and uploads it, never the trading loop; if drawing or the
+  upload fails, the plain card is sent. The exit price is derived from the realized result
+  and quantity. The bot needs Attach Files. NOT yet uploaded to real Discord.
+- 5m experiment (Owner, 2026-12-23): `configs/demo_mvp.session_xauusdt_rules_5m.yaml`, 20x,
+  same 60 USDT size cap and 5/10 USD loss limits. `feed.averages: ema_20_100_200`
+  (`internal/mvp/averages.go`) replaces SMA9/21: enter when EMA20, 100 and 200 are in order,
+  the close is beyond EMA20 and RSI agrees; leave when EMA20 crosses EMA100. Stored rows keep
+  the names sma_fast (EMA20) and sma_slow (EMA100). `risk.line_stop` puts the stop half an ATR
+  beyond EMA100, 10 to 100 bps away, target 1.5 times that. A 360-day script backtest lost about
+  9 bps per trade after 10 bps costs, 8 trades a day: a Demo trial, not an edge. The order limit
+  (60 a day) also counts protective orders. The 15m SMA policy is unchanged.

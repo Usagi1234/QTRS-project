@@ -43,6 +43,7 @@ func runServe(ctx context.Context, args []string) error {
 	at := fs.String("at", "", "fixed UTC instant for the loopback clock (RFC3339; loopback-deps mode)")
 	ready := fs.String("ready-file", "", "write the bound address here once serving (0600, refuses to overwrite)")
 	gapJournal := fs.String("gap-journal", "", "append recording failures to this JSONL file (production)")
+	advisorJournal := fs.String("advisor-journal", "", "JSONL file for the AI suggestions (production, advisor.enabled)")
 	runState := fs.String("run-state", "", "state file for risk.continuous (production)")
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
@@ -153,6 +154,9 @@ func runServe(ctx context.Context, args []string) error {
 		return err
 	}
 	if err := proc.OnContinuous(*runState); err != nil {
+		return err
+	}
+	if err := proc.OnAdvisor(ctx, *advisorJournal, logf); err != nil {
 		return err
 	}
 	defer func() {

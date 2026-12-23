@@ -3,6 +3,7 @@ package mvp
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -390,6 +391,26 @@ func TestTheWholeRecordingSurfaceWritesAndReadsBackInsideARolledBackTransaction(
 		}
 		if day.FundingQuote != 0.02 {
 			t.Fatalf("funding=%v, want 0.02 as a positive cost", day.FundingQuote)
+		}
+		// A CLOSING fill reports its result and its commission under one
+		// transaction id. The running total must contain both.
+		closeAt := at.Add(time.Minute)
+		if err := store.RecordFill(ctx, "sess-1", VenueFill{TradeID: 9002, OrderID: 502, Symbol: "XAUUSDT",
+			Side: "SELL", Price: 100000, BaseQty: 0.002, RealizedQuote: -1, Commission: 0.08,
+			CommissionAsset: "USDT", AtUTC: closeAt.Add(300 * time.Millisecond)}); err != nil {
+			t.Fatalf("RecordFill (close): %v", err)
+		}
+		for _, r := range []IncomeRecord{
+			{TransactionID: 5, Kind: "REALIZED_PNL", Amount: -1, Asset: "USDT", AtUTC: closeAt},
+			{TransactionID: 5, Kind: "COMMISSION", Amount: -0.08, Asset: "USDT", AtUTC: closeAt},
+		} {
+			if err := store.RecordIncome(ctx, "sess-1", r); err != nil {
+				t.Fatalf("RecordIncome (close): %v", err)
+			}
+		}
+		// -0.08 entry fee, -1 result, -0.08 exit fee, -0.02 funding.
+		if net, err := store.NetIncomeSince(ctx, at); err != nil || math.Abs(net+1.18) > 1e-9 {
+			t.Fatalf("net=%v err=%v, want -1.18", net, err)
 		}
 		// The transfer must NOT have been counted as a trading result.
 		var other int

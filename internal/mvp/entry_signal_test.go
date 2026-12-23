@@ -32,7 +32,7 @@ func TestStatusSaysWhichEntryConditionIsMissing(t *testing.T) {
 	if s == nil || s.Side != "SHORT" || !s.TrendOK || s.PriceOK || !s.RSIOK || s.Complete || !s.WaitingForCandle {
 		t.Fatalf("%+v", s)
 	}
-	for _, want := range []string{"สัญญาณ SHORT", "✅ เทรนด์", "❌ ราคาไม่ต่ำกว่าเส้น 9", "✅ RSI 34.6", "เช็คครั้งต่อไป",
+	for _, want := range []string{"สัญญาณ SHORT", "✅ เทรนด์", "❌ ราคาไม่ต่ำกว่าเส้น SMA9", "✅ RSI 34.6", "เช็คครั้งต่อไป",
 		s.CandleCloseUTC.Add(h.tf).In(thaiZone).Format("15:04")} {
 		if !strings.Contains(card, want) {
 			t.Errorf("missing %q: %s", want, card)

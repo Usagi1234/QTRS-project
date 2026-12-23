@@ -1,0 +1,139 @@
+# QTRS Demo MVP - RULE-BASED session policy (XAUUSDT 5m, EMA 20/100/200 + RSI, no AI).
+# Owner experiment, 2026-12-23: 5m candles, stop just beyond EMA100, 20x on Demo.
+# It LOST in a 360-day backtest (about -0.09% per trade after costs).
+# CONTINUOUS: one /start keeps trading until /stop (internal/mvp/continuous.go).
+# Every amount is in USD (USDT); no exchange rate is used.
+
+config_version: "demo-mvp-r1-session-xauusdt-rules-5m-ema-20261223-usd30-guild"
+
+trading_enabled: true
+
+account:
+  symbol: "XAUUSDT"
+  expected_leverage: 20
+  expected_margin_type: "CROSSED"
+  expected_hedge_mode: false
+  require_can_trade_flag: true
+
+risk:
+  max_concurrent_positions: 1
+  max_position_notional_quote: 60.0
+  risk_per_trade_quote: 0.55
+  # Owner, 2026-12-23: 5 USD per UTC day, counted in USDT. Entries pause
+  # and resume by themselves at 00:00 UTC, 07:00 Thai time. A session never
+  # outlives its UTC day by more than one position, so its limit is the same.
+  max_daily_loss_quote: 5.00
+  max_session_loss_quote: 5.00
+  # Owner, 2026-12-23: 10 USD in total since this instant. Trading then stops
+  # until the Owner has reviewed it and moves the instant forward.
+  max_total_loss_quote: 10.00
+  total_loss_since_utc: 2026-12-22T17:00:00Z
+  continuous: true
+  max_orders_per_session: 60
+  max_orders_per_day: 60
+  max_session_duration: 24h
+  # With line_stop these two are the widest stop and its target.
+  stop_distance_bps: 100.0
+  take_profit_bps: 150.0
+  line_stop:
+    atr_beyond: 0.5
+    min_stop_bps: 10.0
+    reward_ratio: 1.5
+  max_slippage_bps: 10.0
+  max_spread_bps: 5.0
+  max_public_demo_basis_bps: 25.0
+  max_data_age: 3m
+  min_notional_buffer_quote: 2.0
+
+  capital:
+    # Owner, 2026-12-23: 30 USD, counted 1:1 in USDT. No exchange rate is used.
+    capital_usd: 30.0
+    capital_reserve_quote: 6.25
+    all_in_per_trade_budget_quote: 1.60
+    assumed_fee_bps_per_side: 5.0
+    assumed_slippage_bps_per_side: 10.0
+    funding_cap_rate_bps: 112.5
+    max_funding_settlements_per_position: 1
+    max_holding_duration: 4h
+    closeout_lead: 15m
+
+  flatten_policy:
+    on_unprotected: "HOLD_AND_ALERT"
+    max_unprotected_duration: 2m
+    max_flatten_attempts: 3
+    flatten_retry_backoff: 5s
+
+ai:
+  # Deterministic rules decide alone (internal/strategy/smarsi.go). The checker
+  # name is required by the schema but is never called in this mode.
+  entry_policy:
+    proposer: "rule_sma_rsi"
+    checker: "claude"
+    require_agreement: false
+
+  # 4m, not 5m: entries are only admitted while the last closed 5m candle is
+  # fresh (risk.max_data_age), so this evaluates each candle once and does not
+  # drift past that window.
+  proposal_interval: 4m
+  proposal_timeout: 20s
+  max_proposal_staleness: 5m
+  max_retries_per_decision: 0
+  # These budgets also count rule evaluations. No model is called: cost is 0.
+  max_calls_per_session: 600
+  max_calls_per_day: 600
+  max_tokens_per_call: 3200
+  max_tokens_per_day: 150000
+  max_cost_per_day_usd: 2.0
+  providers_enabled: false
+
+# AI suggestions as Discord cards (internal/mvp/advisor.go). Advice only: it never
+# sends or changes an order. It uses the Claude Code program signed in on this
+# computer, so it draws on the Owner's Claude plan and needs no API key.
+advisor:
+  enabled: false
+  model: "claude-haiku-5-5"
+  interval: 1h
+  timeout: 2m
+  max_calls_per_day: 24
+  # Same assumption as the backtest: 4 bps fee and 1 bps slippage per side.
+  round_trip_cost_bps: 10.0
+
+discord:
+  # Owner, 2026-12-23: /start /stop /status work in every channel of this
+  # server, for any human member. Signature, freshness, application, guild,
+  # replay and every trading-risk check are unchanged.
+  control_authorization: "guild_members"
+  # Not required under guild_members; intentionally empty.
+  owner_user_id: ""
+  # Owner, 2026-12-23: notifications go to this channel, posted by the QTRS bot
+  # (only the application may send buttons). The webhook of the same channel is
+  # the fallback when the bot token is missing or refused.
+  channel_id: "1581398751715655750"
+  webhook_url_env: "DISCORD_WEBHOOK_URL"
+  bot_token_env: "DISCORD_BOT_TOKEN"
+  command_timeout: 2s
+  # guild_id verified live by Chief 2026-12-21 (webhook GET).
+  guild_id: "830547334122307604"
+  # application_id confirmed by Chief via Discord's own public
+  # /api/v10/applications/{id}/rpc lookup (returns this id with name "QTRS"),
+  # not a guess from the historical-candidate note. This still does NOT by
+  # itself prove the interactions endpoint is registered to reach this
+  # service, or that DISCORD_PUBLIC_KEY in the environment matches this
+  # app's CURRENT public key -- see preflight.sh's discord ingress/key check,
+  # which must pass before start.sh is run.
+  application_id: "1581404590522245352"
+  public_key_env: "DISCORD_PUBLIC_KEY"
+  interactions_enabled: true
+  notifications_enabled: true
+
+feed:
+  closed_candles_only: true
+  timeframe: "5m"
+  # The three averages need a long run-in; EMA200 is within 1% of settled.
+  warmup_bars: 480
+  averages: "ema_20_100_200"
+  reconcile_interval: 5m
+  max_reconnect_backoff: 1m
+  max_missing_bars: 2
+  require_funding: false
+  require_open_interest: false

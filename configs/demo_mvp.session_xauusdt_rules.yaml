@@ -79,6 +79,18 @@ ai:
   max_cost_per_day_usd: 2.0
   providers_enabled: false
 
+# AI suggestions as Discord cards (internal/mvp/advisor.go). Advice only: it never
+# sends or changes an order. It uses the Claude Code program signed in on this
+# computer, so it draws on the Owner's Claude plan and needs no API key.
+advisor:
+  enabled: false
+  model: "claude-haiku-5-5"
+  interval: 1h
+  timeout: 2m
+  max_calls_per_day: 24
+  # Same assumption as the backtest: 4 bps fee and 1 bps slippage per side.
+  round_trip_cost_bps: 10.0
+
 discord:
   # Owner, 2026-12-23: /start /stop /status work in every channel of this
   # server, for any human member. Signature, freshness, application, guild,

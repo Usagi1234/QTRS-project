@@ -334,7 +334,7 @@ func TestTheTransportRefusesEverythingItCannotUnderstand(t *testing.T) {
 	}
 }
 
-func TestAnAuthorizedStatusCommandAnswersEphemerallyWithoutLeakingIdentifiers(t *testing.T) {
+func TestAnAuthorizedStatusCommandAnswersInTheChannelWithoutLeakingIdentifiers(t *testing.T) {
 	h := newDiscordHarness(t)
 	if w := h.post(h.ownerBody("a-1", "start"), nil); w.Code != http.StatusOK {
 		t.Fatalf("/start produced %d", w.Code)
@@ -357,8 +357,8 @@ func TestAnAuthorizedStatusCommandAnswersEphemerallyWithoutLeakingIdentifiers(t 
 		t.Fatalf("a status answer is one card: %s", w.Body.String())
 	}
 	card := string(reply.Data.Embeds[0])
-	if reply.Data.Flags != 64 {
-		t.Fatalf("a status answer naming blockers must be ephemeral, flags=%d", reply.Data.Flags)
+	if reply.Data.Flags != 0 {
+		t.Fatalf("a status answer must be an ordinary message, flags=%d", reply.Data.Flags)
 	}
 	if !strings.Contains(card, "กำลังเทรด") || !strings.Contains(card, "โพซิชัน") {
 		t.Fatalf("the status answer is not usable: %q", card)

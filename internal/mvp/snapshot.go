@@ -55,9 +55,12 @@ type Snapshot struct {
 	LastClosedCloseUTC time.Time `json:"last_closed_bar_close_exclusive_utc"`
 	LastClose          float64   `json:"last_close"`
 
-	BarsUsed  int     `json:"bars_used"`
-	SMAFast   float64 `json:"sma_fast"`
-	SMASlow   float64 `json:"sma_slow"`
+	BarsUsed int     `json:"bars_used"`
+	SMAFast  float64 `json:"sma_fast"`
+	SMASlow  float64 `json:"sma_slow"`
+	// Base is EMA200 under ema_20_100_200, where the two above hold EMA20 and
+	// EMA100; 0 otherwise.
+	Base      float64 `json:"base_average,omitempty"`
 	ATR       float64 `json:"atr"`
 	RSI       float64 `json:"rsi"`
 	RangeBps  float64 `json:"last_bar_range_bps"`
@@ -205,8 +208,12 @@ func BuildSnapshotWithObservations(cfg *Config, symbol string, tf time.Duration,
 	for _, b := range clean {
 		closes = append(closes, b.Close)
 	}
-	s.SMAFast = sma(closes, smaFastWindow)
-	s.SMASlow = sma(closes, smaSlowWindow)
+	if cfg.Feed.ema() {
+		s.SMAFast, s.SMASlow, s.Base = ema(closes, emaFast), ema(closes, emaSlow), ema(closes, emaBase)
+	} else {
+		s.SMAFast = sma(closes, smaFastWindow)
+		s.SMASlow = sma(closes, smaSlowWindow)
+	}
 	s.ATR = atr(clean, atrWindow)
 	s.RSI = rsi(closes, rsiWindow)
 	if last.Close > 0 {
@@ -227,7 +234,7 @@ func BuildSnapshotWithObservations(cfg *Config, symbol string, tf time.Duration,
 		name string
 		v    float64
 	}{
-		{"sma_fast", s.SMAFast}, {"sma_slow", s.SMASlow}, {"atr", s.ATR},
+		{"sma_fast", s.SMAFast}, {"sma_slow", s.SMASlow}, {"base_average", s.Base}, {"atr", s.ATR},
 		{"rsi", s.RSI}, {"last_bar_range_bps", s.RangeBps}, {"last_close", s.LastClose},
 	} {
 		if err := requireFiniteIndicator(ind.name, ind.v); err != nil {

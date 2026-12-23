@@ -35,9 +35,10 @@ type Card struct {
 	Text   string
 	Color  int
 	Fields []cardField
-	// TradeButtons adds the Buy and Sell buttons. They are always disabled:
-	// they are a placeholder and no code handles a press.
-	TradeButtons bool
+	// Buttons are shown in one row under the card; see buttons.go.
+	Buttons []cardButton
+	// Chart, when set, is drawn and attached by the notifier's worker.
+	Chart *tradeChart
 }
 
 func (c *Card) field(name, value string) {
@@ -75,20 +76,20 @@ func (c Card) embed(at time.Time) map[string]any {
 	return e
 }
 
-// tradeButtons is one row with a disabled Buy and a disabled Sell button.
-func tradeButtons() []map[string]any {
-	button := func(style int, label, id string) map[string]any {
-		return map[string]any{"type": 2, "style": style, "label": label, "custom_id": id, "disabled": true}
+// buttonRow renders the buttons as Discord components.
+func buttonRow(in []cardButton) []map[string]any {
+	row := make([]map[string]any, 0, len(in))
+	for _, b := range in {
+		row = append(row, map[string]any{"type": 2, "style": b.Style, "label": b.Label, "custom_id": b.ID})
 	}
-	return []map[string]any{{"type": 1, "components": []map[string]any{
-		button(3, "ซื้อ", "qtrs-buy-placeholder"), button(4, "ขาย", "qtrs-sell-placeholder")}}}
+	return []map[string]any{{"type": 1, "components": row}}
 }
 
 // message is the webhook body. Nothing in a card may ping anyone.
 func (c Card) message(at time.Time, buttons bool) map[string]any {
 	m := map[string]any{"embeds": []any{c.embed(at)}, "allowed_mentions": map[string]any{"parse": []string{}}}
-	if buttons && c.TradeButtons {
-		m["components"] = tradeButtons()
+	if buttons && len(c.Buttons) > 0 {
+		m["components"] = buttonRow(c.Buttons)
 	}
 	return m
 }
@@ -132,6 +133,10 @@ func shortDuration(d time.Duration) string {
 	return fmt.Sprintf("%d ชม. %d นาที", m/60, m%60)
 }
 
+// accountUnread covers both "not read yet", normal for some seconds after a
+// start, and "could not be read".
+const accountUnread = "ยังเช็คบัญชี Binance ไม่เสร็จ"
+
 // thaiReasons maps the runtime's technical wording to a short Thai one. The
 // first match wins, so the specific phrases come before the general ones.
 var thaiReasons = []struct{ part, thai string }{
@@ -164,7 +169,23 @@ var thaiReasons = []struct{ part, thai string }{
 	{"snapshot not ready", "กำลังรอข้อมูลกราฟ"},
 	{"previous session is still being settled", "กำลังเคลียร์เซสชันก่อน รอ 1 นาทีแล้วลองใหม่"},
 	{"mid-cycle", "บอทกำลังทำงานอยู่ ลองส่งใหม่อีกครั้ง"},
-	{"have not been reconciled", "กำลังเช็คบัญชีกับ Binance"},
+	{"have not been reconciled", accountUnread},
+	{"verified leverage 0 outside", accountUnread},
+	{"verified margin type UNKNOWN", accountUnread},
+	{"did not state the position-mode flag", accountUnread},
+	{"did not state the margin-mode flag", accountUnread},
+	{"did not contain the trading-capability flag", accountUnread},
+	{"report the symbol as tradable", "Binance ยังไม่เปิดให้เทรดเหรียญนี้"},
+	{"verified leverage", "Leverage ในบัญชีไม่ตรงกับที่ตั้งไว้"},
+	{"verified margin type", "Margin type ในบัญชีไม่ตรงกับที่ตั้งไว้"},
+	{"verified hedge mode", "Position mode ในบัญชีไม่ตรงกับที่ตั้งไว้"},
+	{"multi-assets margin mode", "บัญชีเปิด Multi-Assets Mode อยู่"},
+	{"not trade-capable", "บัญชีนี้เทรดไม่ได้"},
+	{"exceeds max_spread_bps", "ส่วนต่างราคาซื้อขายกว้างเกินไป"},
+	{"above max_slippage_bps", "ราคาขยับไปไกลเกินไป"},
+	{"exceeds max_public_demo_basis_bps", "ราคา Demo ต่างจากตลาดจริงมากไป"},
+	{"decision expired", "หมดเวลาก่อนส่งคำสั่ง"},
+	{"submission reconciliation blocked", "เช็คบัญชีก่อนส่งคำสั่งไม่ผ่าน"},
 	{"reconciliation is incomplete", "อ่านคำสั่งจาก Binance ไม่ครบ"},
 	{"reconciliation failed", "เช็คบัญชีกับ Binance ไม่สำเร็จ"},
 	{"reconciliation is older", "ข้อมูลบัญชีเก่าเกินไป"},
@@ -224,7 +245,7 @@ func openedCard(cfg *Config, plan SubmissionPlan, exp Exposure, snap Snapshot, l
 		entry = exp.EntryPrice
 	}
 	c := Card{Title: fmt.Sprintf("%s เปิด %s · %s", sideIcon(plan.Side), plan.Side, cfg.Account.Symbol),
-		Color: cardGreen, TradeButtons: true}
+		Color: cardGreen, Buttons: closeButton(plan.Side, exp.ClientID)}
 	if plan.Side == SideShort {
 		c.Color = cardRed
 	}
@@ -255,6 +276,9 @@ type tradeMark struct {
 	realized  float64
 	net       float64
 	baseKnown bool
+	// qty, tp, sl and opened are only used to draw the closing chart.
+	qty, tp, sl float64
+	opened      time.Time
 }
 
 func settledNet(a Accounting) float64 { return a.RealizedQuote - a.FeesQuote - a.FundingQuote }
@@ -272,6 +296,50 @@ func (r *Runtime) markHeld(exp Exposure) {
 	if exp.EntryPrice > 0 {
 		r.trade.entry = exp.EntryPrice
 	}
+	r.trade.qty = math.Max(r.trade.qty, exp.FilledBaseQty)
+	if exp.PlannedStopPrice > 0 || exp.PlannedTakeProfit > 0 {
+		r.trade.sl, r.trade.tp = exp.PlannedStopPrice, exp.PlannedTakeProfit
+	}
+	if !exp.OpenedUTC.IsZero() {
+		r.trade.opened = exp.OpenedUTC
+	}
+}
+
+// chart starts a picture of the current candles, or nil without a feed.
+func (r *Runtime) chart() *tradeChart {
+	if r.feed == nil {
+		return nil
+	}
+	return &tradeChart{symbol: r.cfg.Account.Symbol, timeframe: r.cfg.Feed.Timeframe, ema: r.cfg.Feed.ema(), bars: r.feed.Bars()}
+}
+
+func (r *Runtime) openedChart(exp Exposure) *tradeChart {
+	t := r.chart()
+	if t != nil {
+		t.side, t.entry, t.tp, t.sl, t.openedUTC = exp.Side, exp.EntryPrice, exp.PlannedTakeProfit, exp.PlannedStopPrice, exp.OpenedUTC
+		if t.openedUTC.IsZero() {
+			t.openedUTC = r.now().UTC()
+		}
+	}
+	return t
+}
+
+// closedChart shows the whole trade. The exit price follows from the realized
+// result the card itself reports; without one the exit is not drawn.
+func (r *Runtime) closedChart(gross float64) *tradeChart {
+	t, m := r.chart(), r.trade
+	if t == nil || m.entry <= 0 {
+		return nil
+	}
+	t.side, t.entry, t.tp, t.sl, t.openedUTC = m.side, m.entry, m.tp, m.sl, m.opened
+	if gross != 0 && m.qty > 0 {
+		move := gross / m.qty
+		if m.side == SideShort {
+			move = -move
+		}
+		t.exit, t.exitUTC = m.entry+move, r.now().UTC()
+	}
+	return t
 }
 
 // closedCard describes the end of a position. A result is shown only when the
@@ -282,14 +350,15 @@ func (r *Runtime) closedCard(reason string, xerr error) Card {
 		name = fmt.Sprintf("%s · %s", t.side, name)
 	}
 	if r.eng.exposure.FilledBaseQty > 0 {
-		c := Card{Title: "⚠️ ปิดไม่สำเร็จ " + name, Text: reason, Color: cardYellow}
+		c := Card{Title: "⚠️ ปิดไม่สำเร็จ " + name, Text: reason, Color: cardYellow,
+			Buttons: closeButton(t.side, r.eng.exposure.ClientID)}
 		if xerr != nil {
 			c.Text += "\n" + thaiReason(xerr.Error())
 		}
 		c.Text += "\n**ยังมีโพซิชันเปิดอยู่ เช็คบัญชี Demo**"
 		return c
 	}
-	c := Card{Title: "✅ ปิด " + name, Text: reason, Color: cardGrey, TradeButtons: true}
+	c := Card{Title: "✅ ปิด " + name, Text: reason, Color: cardGrey}
 	if xerr != nil {
 		c.Title, c.Color = "⚠️ ปิด "+name, cardYellow
 		c.Text += "\n" + thaiReason(xerr.Error())
@@ -299,6 +368,11 @@ func (r *Runtime) closedCard(reason string, xerr error) Card {
 	}
 	acc := r.eng.Accounting()
 	fresh := t.baseKnown && !r.eng.incomeUnknown && t.session == acc.SessionID
+	gross := r.eng.exitRealized
+	if gross == 0 && fresh {
+		gross = acc.RealizedQuote - t.realized
+	}
+	c.Chart = r.closedChart(gross)
 	switch {
 	case fresh && acc.RealizedQuote != t.realized:
 		net := settledNet(acc) - t.net
@@ -362,6 +436,9 @@ func replyCard(cfg *Config, res CommandResult) Card {
 	}
 	if s != nil {
 		statusFields(&c, cfg, s)
+		if s.FilledBaseQty > 0 && (res.Command == "/status" || res.Command == "/start") {
+			c.Buttons = closeButton(Side(s.Side), s.PositionRef)
+		}
 	}
 	return c
 }
@@ -410,9 +487,11 @@ func statusFields(c *Card, cfg *Config, s *StatusReport) {
 	}
 	// Being stopped, already holding the one position, and waiting for the next
 	// candle are visible above.
+	unread := strings.Contains(strings.Join(s.EntryBlockers, "|"), "verified leverage 0 outside")
 	var why []string
 	for _, b := range s.EntryBlockers {
-		if s.ControlState == ControlStopped && strings.Contains(b, "only /start admits") ||
+		if unread && strings.Contains(b, "report the symbol as tradable") ||
+			s.ControlState == ControlStopped && strings.Contains(b, "only /start admits") ||
 			s.FilledBaseQty > 0 && strings.Contains(b, "single position slot") ||
 			s.Signal != nil && s.Signal.WaitingForCandle &&
 				(strings.Contains(b, "feed is not usable") || strings.Contains(b, "stale snapshot")) {
@@ -431,11 +510,14 @@ func statusFields(c *Card, cfg *Config, s *StatusReport) {
 	}
 }
 
-// ephemeralCard answers a command with a card only the caller sees.
-func ephemeralCard(c Card) map[string]any {
-	return map[string]any{
-		"type": responseChannelMessageWithSource,
-		"data": map[string]any{"embeds": []any{c.embed(time.Time{})}, "flags": responseEphemeralMessageFlagsOnly,
-			"allowed_mentions": map[string]any{"parse": []string{}}},
-	}
+// cardReply answers an interaction with an ordinary message in the channel.
+func cardReply(c Card) map[string]any {
+	return map[string]any{"type": responseChannelMessageWithSource, "data": c.message(time.Time{}, true)}
+}
+
+// cardUpdate replaces the message whose button was pressed and removes its buttons.
+func cardUpdate(c Card) map[string]any {
+	m := c.message(time.Time{}, false)
+	m["components"] = []any{}
+	return map[string]any{"type": responseUpdateMessage, "data": m}
 }
