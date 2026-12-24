@@ -396,3 +396,12 @@ suites pass except the same 17 BTCUSDT tests. NOT run against Binance or Neon.
 - `Recover` refused every recording of another asset, so SOL could not have started. Ended sessions of the
   other approved asset are now history; an open one, an unlabelled row or any other pair still blocks. Checked
   read-only against Neon; the database tests are skipped on this machine.
+
+## Opens by itself at Windows login (2026-12-25)
+
+- `qtrs-run -resume` trades on if the newest run was trading under the same policy when it ended. After `/stop`,
+  an emergency halt, the total loss limit or a policy change it waits for `/start`. Without the flag: as before.
+- The bot writes `run_intent` (RUN or IDLE) beside `run_state`, because a Windows shutdown sets the state to EXIT.
+- `QTRS-bot\start-qtrs.cmd` opens ngrok and the launcher unless they run. The Startup shortcut `QTRS bot` calls it.
+  Remove that shortcut to turn this off. Rollback set: `backup-20261225-before-autostart`.
+- Checked live: both processes killed, reopened through the file, trading resumed. Not yet checked: a real reboot.

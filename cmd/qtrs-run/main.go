@@ -3,13 +3,19 @@
 //
 // It reads settings from .env beside it, refreshes the exchange rate if the
 // policy uses one, starts qtrs-demo and starts it again until the run state says EXIT. Ctrl-C ends both.
+//
+// With -resume (used at Windows login) the bot trades on by itself if it was
+// trading when it last ended. Without it, or after /stop or a limit, it waits
+// for /start.
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -42,6 +48,8 @@ func main() {
 }
 
 func run() error {
+	resume := flag.Bool("resume", false, "trade on if the bot was trading when it last ended")
+	flag.Parse()
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -70,16 +78,20 @@ func run() error {
 	}
 	_ = ln.Close()
 
+	policy, err := os.ReadFile(filepath.Join(dir, "session.yaml"))
+	if err != nil {
+		return err
+	}
+	first := "IDLE"
+	if *resume && wasTrading(filepath.Join(dir, "runs"), policy) {
+		first = "RUN"
+	}
 	rundir := filepath.Join(dir, "runs", time.Now().UTC().Format("20060102T150405Z"))
 	if err := os.MkdirAll(rundir, 0o700); err != nil {
 		return err
 	}
 	cfg, state := filepath.Join(rundir, "session.yaml"), filepath.Join(rundir, "run_state")
-	policy, err := os.ReadFile(filepath.Join(dir, "session.yaml"))
-	if err != nil {
-		return err
-	}
-	if err := errors.Join(os.WriteFile(cfg, policy, 0o600), os.WriteFile(state, []byte("IDLE\n"), 0o600)); err != nil {
+	if err := errors.Join(os.WriteFile(cfg, policy, 0o600), os.WriteFile(state, []byte(first+"\n"), 0o600)); err != nil {
 		return err
 	}
 	bot := filepath.Join(dir, "qtrs-demo")
@@ -151,6 +163,31 @@ var console io.Writer = os.Stdout
 
 func say(f string, a ...any) {
 	fmt.Fprintf(console, "%s qtrs-run: %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(f, a...))
+}
+
+// wasTrading reports whether the newest run was trading, under this same
+// policy, when it ended. A new policy waits for the Owner's /start.
+func wasTrading(runs string, policy []byte) bool {
+	all, err := os.ReadDir(runs) // sorted by name, which is the start time
+	if err != nil {
+		return false
+	}
+	for i := len(all) - 1; i >= 0; i-- {
+		if !all[i].IsDir() {
+			continue
+		}
+		last := filepath.Join(runs, all[i].Name())
+		used, err := os.ReadFile(filepath.Join(last, "session.yaml"))
+		if err != nil || !bytes.Equal(fxLine.ReplaceAll(used, nil), fxLine.ReplaceAll(policy, nil)) {
+			return false
+		}
+		intent := readState(filepath.Join(last, "run_intent"))
+		if intent == "" { // the bot was cut off before it wrote one
+			intent = readState(filepath.Join(last, "run_state"))
+		}
+		return intent == "RUN"
+	}
+	return false
 }
 
 func readState(path string) string {

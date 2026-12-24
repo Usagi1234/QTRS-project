@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -29,6 +30,11 @@ const (
 	RunStateRun  = "RUN"
 	RunStateIdle = "IDLE"
 	RunStateExit = "EXIT"
+
+	// RunIntentFile sits beside the state file and holds the last RUN or IDLE.
+	// EXIT replaces the state when Windows shuts down, so this is what tells
+	// the launcher whether the bot was trading before.
+	RunIntentFile = "run_intent"
 
 	autoStartEvery = time.Minute
 	// fxRestartLead restarts before the exchange rate expires. fxRestartMinUptime
@@ -109,6 +115,15 @@ func (p *DemoProcess) MarkExit() error {
 }
 
 func writeRunState(path, state string) error {
+	if state != RunStateExit {
+		if err := writeStateFile(filepath.Join(filepath.Dir(path), RunIntentFile), state); err != nil {
+			return err
+		}
+	}
+	return writeStateFile(path, state)
+}
+
+func writeStateFile(path, state string) error {
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(state+"\n"), 0o600); err != nil {
 		return err

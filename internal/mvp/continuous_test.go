@@ -167,3 +167,21 @@ func TestTheShippedRulesConfigIsContinuousWithTheOwnerLimits(t *testing.T) {
 		t.Fatal("continuous mode without a total loss limit was accepted")
 	}
 }
+
+// EXIT is also written when Windows shuts down, so it must not hide whether the
+// bot was trading.
+func TestExitKeepsTheLastIntent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "run_state")
+	intent := filepath.Join(filepath.Dir(path), RunIntentFile)
+	h, _ := continuousHarness(t, nil, path, nil)
+	p := &DemoProcess{Runtime: h.rt}
+	for _, c := range []struct{ command, want string }{{"/start", RunStateRun}, {"/stop", RunStateIdle}} {
+		h.command(c.command)
+		if err := p.MarkExit(); err != nil {
+			t.Fatal(err)
+		}
+		if runState(t, path) != RunStateExit || runState(t, intent) != c.want {
+			t.Fatalf("%s: state %s, intent %s", c.command, runState(t, path), runState(t, intent))
+		}
+	}
+}

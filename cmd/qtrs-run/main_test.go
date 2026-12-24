@@ -61,3 +61,42 @@ func TestApplyFXKeepsATHBPolicyValid(t *testing.T) {
 		}
 	}
 }
+
+func TestResumeOnlyWhenItWasTrading(t *testing.T) {
+	for _, c := range []struct {
+		name, intent, state, used string
+		want                      bool
+	}{
+		{"shut down while trading", "RUN", "EXIT", "p", true},
+		{"power cut while trading", "RUN", "RUN", "p", true},
+		{"cut off before the first write", "", "RUN", "p", true},
+		{"stopped by the Owner or a limit", "IDLE", "IDLE", "p", false},
+		{"stopped, then shut down", "IDLE", "EXIT", "p", false},
+		{"ended by an older version", "", "EXIT", "p", false},
+		{"the policy was changed", "RUN", "RUN", "other", false},
+	} {
+		runs := t.TempDir()
+		for _, name := range []string{"20260101T000000Z", "20260102T000000Z"} {
+			d := filepath.Join(runs, name)
+			_ = os.Mkdir(d, 0o700)
+			files := map[string]string{"session.yaml": c.used, "run_intent": c.intent, "run_state": c.state}
+			if name == "20260101T000000Z" { // an older run must not decide
+				files = map[string]string{"session.yaml": "p", "run_state": "RUN"}
+				if c.want {
+					files["run_state"] = "IDLE"
+				}
+			}
+			for f, text := range files {
+				if text != "" {
+					_ = os.WriteFile(filepath.Join(d, f), []byte(text+"\n"), 0o600)
+				}
+			}
+		}
+		if got := wasTrading(runs, []byte("p\n")); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+	if wasTrading(filepath.Join(t.TempDir(), "none"), nil) {
+		t.Error("no run yet, but it resumes")
+	}
+}
