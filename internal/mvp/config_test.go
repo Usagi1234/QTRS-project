@@ -194,6 +194,19 @@ func TestWholeSectionMissingFailsClosed(t *testing.T) {
 	}
 }
 
+func TestApprovedLeverageDependsOnTheMarginType(t *testing.T) {
+	for _, c := range []struct {
+		leverage int
+		margin   string
+		want     bool
+	}{{2, "CROSSED", false}, {3, "CROSSED", true}, {50, "CROSSED", true}, {51, "CROSSED", false},
+		{20, "ISOLATED", true}, {21, "ISOLATED", false}, {50, "ISOLATED", false}, {50, "", false}} {
+		if got := approvedLeverage(c.leverage, c.margin); got != c.want {
+			t.Errorf("%dx %q: approved = %v, want %v", c.leverage, c.margin, got, c.want)
+		}
+	}
+}
+
 func TestRefusedValues(t *testing.T) {
 	body := exampleYAML(t)
 	cases := []struct{ name, from, to, want string }{
@@ -205,7 +218,7 @@ func TestRefusedValues(t *testing.T) {
 		{"leverage below the approved experimental range is refused", "expected_leverage: 3",
 			"expected_leverage: 2", "account.expected_leverage"},
 		{"leverage above the approved experimental range is refused", "expected_leverage: 3",
-			"expected_leverage: 21", "account.expected_leverage"},
+			"expected_leverage: 51", "account.expected_leverage"},
 		{"two positions are not approved", "max_concurrent_positions: 1",
 			"max_concurrent_positions: 2", "risk.max_concurrent_positions"},
 		{"hedge mode is not approved", "expected_hedge_mode: false",

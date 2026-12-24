@@ -75,6 +75,11 @@ type ProtectionState struct {
 	StopOrderIDs []string
 	// UnprotectedSince is when a filled quantity first lacked protection.
 	UnprotectedSince time.Time
+	// UnreadSince is when the exchange became unreadable while a verified stop
+	// covered the whole position. That stop rests at the exchange and works
+	// without this process, so the position is held and watched, not closed. The
+	// next complete read clears it and judges the coverage afresh.
+	UnreadSince time.Time
 	// LastVerifiedUTC is when coverage was last established from an actual
 	// exchange read rather than from an acknowledgement.
 	LastVerifiedUTC time.Time
@@ -482,7 +487,7 @@ func EvaluateGate(cfg *Config, s Snapshot, e Exposure, a Accounting, p Prerequis
 	if !p.SymbolTradable {
 		block("the venue does not report the symbol as tradable")
 	}
-	if p.LeverageVerified < MinApprovedLeverage || p.LeverageVerified > MaxApprovedLeverage {
+	if !approvedLeverage(p.LeverageVerified, cfg.Account.ExpectedMarginType) {
 		block("verified leverage %d outside the approved range, not a setting this process may change", p.LeverageVerified)
 	}
 	if p.MarginTypeVerified != cfg.Account.ExpectedMarginType {
@@ -583,7 +588,7 @@ func EvaluateGate(cfg *Config, s Snapshot, e Exposure, a Accounting, p Prerequis
 	}
 
 	// The deterministic emergency exit, independent of every model.
-	if e.FilledBaseQty > 0 && !e.Protection.Covers(e.FilledBaseQty) {
+	if e.FilledBaseQty > 0 && !e.Protection.Covers(e.FilledBaseQty) && e.Protection.UnreadSince.IsZero() {
 		since := e.Protection.UnprotectedSince
 		if since.IsZero() {
 			since = e.OpenedUTC
@@ -740,7 +745,7 @@ func PlanSubmission(cfg *Config, action EntryAction, q Quote, capital AdmissionC
 			"mvp: the account's effective leverage was not verified at this admission, so the carrying " +
 				"capacity of the usable capital is unknown")
 	}
-	if capital.LeverageVerified < MinApprovedLeverage || capital.LeverageVerified > MaxApprovedLeverage {
+	if !approvedLeverage(capital.LeverageVerified, cfg.Account.ExpectedMarginType) {
 		return SubmissionPlan{}, fmt.Errorf(
 			"mvp: verified leverage %d outside the approved range, not a setting this process may change", capital.LeverageVerified)
 	}

@@ -20,8 +20,8 @@ import (
 // FINGERPRINT the refusal was given for. The identical operation is not sent
 // again while the fingerprint is unchanged. It is released only by an
 // exchange-observed change (the position size or side moved, or the order the
-// operation targeted is gone), never by a timer and never by the decision
-// loop. Each latch is persisted, so a restart does not forget it.
+// operation targeted is gone) or, for an exit, by the Owner pressing close;
+// never by a timer and never by the decision loop. Each latch is persisted, so a restart does not forget it.
 
 // Latch operations.
 const (
@@ -141,6 +141,23 @@ func (e *Engine) pruneLatches(ctx context.Context, r Reconciliation) {
 			if err := rec.RecordLatch(ctx, e.exposure.IntentID, op, "CLEARED|"+fp, e.now().UTC()); err != nil {
 				e.auditFailure("latch")
 			}
+		}
+	}
+}
+
+// releaseExitLatch allows ONE new exit after the Owner explicitly pressed the
+// close button. The decision loop never calls it. A new definitive refusal
+// latches again.
+func (e *Engine) releaseExitLatch(ctx context.Context) {
+	l, ok := e.latched(LatchExit)
+	if !ok {
+		return
+	}
+	delete(e.latch, LatchExit)
+	e.logf("latch for %s at %s released: the Owner pressed close (%s)", LatchExit, l.Fingerprint, l.Reason)
+	if rec, ok := e.recorder.(LatchRecorder); ok {
+		if err := rec.RecordLatch(ctx, e.exposure.IntentID, LatchExit, "CLEARED|"+l.Fingerprint, e.now().UTC()); err != nil {
+			e.auditFailure("latch")
 		}
 	}
 }

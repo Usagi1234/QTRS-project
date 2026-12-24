@@ -36,6 +36,9 @@ func (c *Config) validateLineStop() error {
 // the protective side (an entry pressed against the trend) or is too far away,
 // the widest stop applies. The loaded policy is never modified.
 func entryPolicy(cfg *Config, s Snapshot, action EntryAction) *Config {
+	if cfg.pullback() {
+		return pullbackPolicy(cfg, s, action)
+	}
 	l := cfg.Risk.LineStop
 	if l == nil {
 		return cfg
@@ -54,9 +57,5 @@ func entryPolicy(cfg *Config, s Snapshot, action EntryAction) *Config {
 			}
 		}
 	}
-	target := stop * l.RewardRatio
-	c, risk := *cfg, *cfg.Risk
-	risk.StopDistanceBps, risk.TakeProfitBps = &stop, &target
-	c.Risk = &risk
-	return &c
+	return withExits(cfg, stop, stop*l.RewardRatio)
 }

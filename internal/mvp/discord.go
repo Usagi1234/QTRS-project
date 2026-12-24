@@ -77,6 +77,9 @@ type InteractionReceiver struct {
 	publicKey ed25519.PublicKey
 	// cleaner serves /del; nil without a bot token.
 	cleaner *channelCleaner
+	// late posts the result of a /start that outlasted the reply window; nil
+	// without a card notifier, and then /start keeps the reply deadline.
+	late func(Card)
 
 	mu sync.Mutex
 	// seen remembers handled interaction ids, so a redelivery is recognised
@@ -356,12 +359,42 @@ func (r *InteractionReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request
 	if d.CommandTimeout != nil && *d.CommandTimeout > 0 {
 		timeout = *d.CommandTimeout
 	}
+	if cmd.Name == "/start" && r.late != nil {
+		r.handled(cmd.Name)
+		r.reply(w, cardReply(r.startWithin(req.Context(), cmd, timeout)))
+		return
+	}
 	ctx, cancel := context.WithTimeout(req.Context(), timeout)
 	defer cancel()
 	res := r.ctl.Handle(ctx, cmd)
 
 	r.handled(cmd.Name)
 	r.reply(w, cardReply(replyCard(r.cfg, res)))
+}
+
+// startBudget bounds a /start. It reads the whole account before it records a
+// session, which with an open position takes longer than Discord waits; cutting
+// it off midway also broke the recording connection.
+const startBudget = 20 * time.Second
+
+// startWithin answers with the result of /start when it is ready in time, and
+// otherwise says it is working and posts the result when it is known.
+func (r *InteractionReceiver) startWithin(ctx context.Context, cmd Command, reply time.Duration) Card {
+	done := make(chan Card, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startBudget)
+		defer cancel()
+		done <- replyCard(r.cfg, r.ctl.Handle(ctx, cmd))
+	}()
+	t := time.NewTimer(reply)
+	defer t.Stop()
+	select {
+	case c := <-done:
+		return c
+	case <-t.C:
+		go func() { r.late(<-done) }()
+		return Card{Title: "⏳ กำลังเริ่ม", Text: "กำลังเช็คบัญชี เดี๋ยวแจ้งผลในห้องนี้", Color: cardGrey}
+	}
 }
 
 func (r *InteractionReceiver) handled(name string) {

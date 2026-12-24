@@ -857,6 +857,8 @@ func (e *Engine) ExposureManagementState() string {
 		return "AWAITING_RECONCILIATION"
 	case e.exposure.FilledBaseQty <= 0:
 		return "NO_EXPOSURE"
+	case !e.exposure.Protection.UnreadSince.IsZero():
+		return "STOP_UNREADABLE"
 	case !e.exposure.Protection.Covers(e.exposure.FilledBaseQty):
 		return "EMERGENCY_UNPROTECTED"
 	case e.exposure.State == SlotClosing:
@@ -1175,6 +1177,7 @@ func (e *Engine) Reconcile(ctx context.Context) (Reconciliation, error) {
 	e.exposure.Protection.TakeProfitBaseQty = r.TakeProfitBaseQty
 	e.exposure.Protection.StopPrice = r.StopPrice
 	e.exposure.Protection.LastVerifiedUTC = r.AtUTC
+	e.exposure.Protection.UnreadSince = time.Time{}
 	e.exposure.UnrealizedQuote = e.accounting.UnrealizedQuote
 	if len(r.RejectedProtective) > 0 {
 		r.Notes = append(r.Notes, fmt.Sprintf(
@@ -1260,12 +1263,20 @@ func (e *Engine) invalidateIncompleteRead(pos *VenuePosition, at time.Time) {
 			e.exposure.OpenedUTC = at
 		}
 	}
+	stopKept := prev.State == SlotFilled && prev.FilledBaseQty > 0 && prev.PendingBaseQty <= 0 &&
+		(prev.Protection.Covers(prev.FilledBaseQty) || !prev.Protection.UnreadSince.IsZero()) &&
+		e.exposure.Side == prev.Side && e.exposure.FilledBaseQty <= prev.FilledBaseQty+1e-12
 	e.exposure.Protection.StopConfirmed = false
 	e.exposure.Protection.TakeProfitConfirmed = false
 	e.exposure.Protection.StopOrderIDs = nil
 	e.exposure.Protection.CoveredBaseQty = 0
 	e.exposure.Protection.TakeProfitBaseQty = 0
-	if e.exposure.FilledBaseQty > 0 && e.exposure.Protection.UnprotectedSince.IsZero() {
+	if !stopKept {
+		e.exposure.Protection.UnreadSince = time.Time{}
+	} else if e.exposure.Protection.UnreadSince.IsZero() {
+		e.exposure.Protection.UnreadSince = at
+	}
+	if !stopKept && e.exposure.FilledBaseQty > 0 && e.exposure.Protection.UnprotectedSince.IsZero() {
 		e.exposure.Protection.UnprotectedSince = unprotectedOrigin(prev, e.exposure.FilledBaseQty, at)
 	}
 	e.prereq.StandardOrdersSeen = false
@@ -1592,7 +1603,8 @@ func (e *Engine) EnsureProtection(ctx context.Context, in Intent) error {
 	// rests would be duplicated, and coverage could not be confirmed anyway.
 	if e.readIncomplete {
 		if _, err := e.Reconcile(ctx); err != nil {
-			if e.exposure.FilledBaseQty > 0 && e.exposure.Protection.UnprotectedSince.IsZero() {
+			if e.exposure.FilledBaseQty > 0 && e.exposure.Protection.UnreadSince.IsZero() &&
+				e.exposure.Protection.UnprotectedSince.IsZero() {
 				e.exposure.Protection.UnprotectedSince = e.now().UTC()
 			}
 			return e.fail(fmt.Errorf("%w: the exchange could not be read completely before protecting: %v",
@@ -1791,6 +1803,9 @@ func (e *Engine) Unprotected() (bool, time.Duration) {
 		return false, 0
 	}
 	since := e.exposure.Protection.UnprotectedSince
+	if since.IsZero() {
+		since = e.exposure.Protection.UnreadSince
+	}
 	if since.IsZero() {
 		since = e.exposure.OpenedUTC
 	}

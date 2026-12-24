@@ -257,3 +257,142 @@ suites pass except the same 17 BTCUSDT tests. NOT run against Binance or Neon.
   beyond EMA100, 10 to 100 bps away, target 1.5 times that. A 360-day script backtest lost about
   9 bps per trade after 10 bps costs, 8 trades a day: a Demo trial, not an edge. The order limit
   (60 a day) also counts protective orders. The 15m SMA policy is unchanged.
+- Volume profile (Owner, 2026-12-23): `internal/mvp/volume_profile.go`, estimated from the kept
+  candles (about 40 h at 5m). Drawn at the right of the chart with a POC line, and given to the
+  advisor as POC and value area. It is NOT an entry rule: three filters fixed in advance (right
+  side of POC, outside the value area, POC not before the target) were tried on 358 days and all
+  still lost after costs (-8.7, -7.6, -8.7 bps per trade against -8.8 without).
+- Pullback trial (Owner, on a trader's advice, 2026-12-23):
+  `configs/demo_mvp.session_xauusdt_rules_5m_pullback.yaml`, `internal/mvp/pullback.go`. Enter on
+  a dip to EMA100 inside an EMA20/100/200 trend once a candle turns back, stop behind the 2h
+  base, target at the 4h extreme, no exit on an EMA cross. Once a candle closes beyond the
+  first resistance before the target, that level is the new stop (the bot closes at market
+  when the venue price returns to it, judged each 30 s cycle; stateless, so it survives a
+  restart; the original stop and target stay on the exchange). 358-day script backtest: 2.9
+  trades a day, 43% wins, -9.0 bps each after 10 bps costs, against 7.3 a day, 35%, -8.8
+  before. It loses less only because it trades less. The bot's signals
+  matched the script on 238 of 243 recent candles.
+- Frequent trial (Owner wants many small trades to measure the win rate, on a trader's advice,
+  2026-12-23): `configs/demo_mvp.session_xauusdt_rules_5m_frequent.yaml`,
+  `internal/mvp/frequent.go`. Enter on any ONE of: a dip to EMA20/EMA100 that turned back, an
+  RSI divergence, a turn on 1.5x volume at a level that turned the price twice in 24 h; never
+  against the trend. Stop behind the nearest old wick, target twice the stop, same profit lock.
+  Size cut to 15 USDT, order limit raised to 120 a day (each trade uses 3 or 4), loss limits
+  unchanged. 358-day script backtest: 12.2 trades a day, 42% wins, +1.2 bps before and -8.8 bps
+  after 10 bps costs, about -0.16 USD a day. The bot matched the script on 3,564 of about 3,600
+  signals. Charts now also show volume, RSI and the latest divergences. NOT yet run on Demo.
+- Limits for the frequent trial (Owner, 2026-12-24): 50x (CROSSED only; ISOLATED stays at 20x),
+  capital 100 USD, about 50 USD notional per position (nearest 0.001 oz), at most 5 USD per trade and 25 USD per day.
+  The 10 USD total limit was not changed, so it is reached before the daily one.
+
+## 15m and 1h confirmation (Owner, 2026-12-24)
+
+- Entries still come from 5m only. Any one of 15m or 1h with EMA20/100/200 in the
+  trade's direction confirms an entry; a rule position is closed once neither points
+  its way. Missing data blocks entries and never closes (`strategy.confirm`,
+  `internal/mvp/confirm.go`).
+- One-year backtest (real prices, 10 bps cost, about 50 USD per trade): 3,670 trades,
+  41.0% wins, -9.24 bps per trade, -170 USD. Without confirmation: 4,437 trades, 41.3%,
+  -8.87 bps, -197 USD. It loses less only because it trades less; six definitions of
+  confirmation gave no better result per trade. Not run on Demo yet.
+
+## Targets and moved stops above the fees (Owner, 2026-12-24)
+
+- A round trip costs about 10 bps. `strategy.min_target_bps: 30` widens a nearer target
+  to 30 bps; `profit_lock.min_bps: 20` is the nearest level a stop may move to. Both are
+  refused by the config when they do not exceed the fees.
+- One-year backtest on top of the 15m/1h confirmation: 3,423 trades, 36.6% wins, -9.07 bps
+  per trade, -155 USD (before: 3,670, 41.0%, -9.24, -170). No target closed at a loss; 6 of
+  733 moved stops did, when the price jumped past them. Skipping near targets instead of
+  widening them: 2,409 trades, -105 USD. Not run on Demo yet.
+
+## No holding limit (Owner, 2026-12-24)
+
+- `risk.capital.unlimited_holding: true`: neither the 4h clock nor a funding settlement
+  closes a position. Stop, target, moved stop, lost confirmation, the buttons and /stop
+  still do. The session end already waited for a flat account. `max_holding_duration`
+  only bounds the funding part of the entry estimate now.
+- The moved stop is remembered in memory once the entry has left the 40h candle window; a
+  restart during such a long position falls back to the original stop and target.
+- One-year backtest (same rules, with and without the limit): see the numbers reported to
+  the Owner; fewer trades, higher win rate, no clear change per trade. Not run on Demo yet.
+
+## All conditions together (Owner, 2026-12-24)
+
+- `strategy.entry: "intersect"` (`internal/mvp/intersect.go`), config
+  `demo_mvp.session_xauusdt_rules_15m_intersect.yaml`: RSI divergence on 15m and 1h, an
+  EMA20/100/200 cross and a retest on volume must all appear for one side within 24h.
+  500 USD capital, 20x, about 100 USD per position, at most 20 USD loss per trade. The
+  daily (25 USD) and total (10 USD) limits are unchanged.
+- It runs on closed 15m candles only; 1h candles are built from them. The bot's own code
+  gave 55 of the 56 signals of an independent Python version, and none of its own.
+- One-year backtest of the bot's signals (100 USD, 10 bps cost): 52 trades, 50.0% wins,
+  about +9 USD, worst trade -2.96, deepest fall -4.3. Without the best three
+  trades the year is -0.38. The bot's code on PAXG, another gold price, LOST in each of
+  six years, the same last year included: 301 trades, 39.2% wins, -46 USD in total.
+- Not run on Demo. Before a swap the Demo account must be set to 20x (it is at 50x).
+
+## Follow the 4h trend (Owner, 2026-12-24)
+
+- `strategy.entry: "trend"` (`internal/mvp/trend.go`), config
+  `demo_mvp.session_xauusdt_rules_4h_trend.yaml`: enter when EMA20 crosses EMA60 on 4h
+  candles, stop 3 ATR, target twice that, close when they cross back. 50 USD per position,
+  20x, 500 USD capital; loss limits unchanged. The "all conditions" set is kept as it was
+  (config, code, and a built copy in `artifacts/saved_sets/intersect_20261224`).
+- One-year backtest of the bot's signals (50 USD, 10 bps cost, real funding): 38 trades,
+  34% wins, +7.98 USD, deepest fall -5.47, 8 losses in a row; +0.46 without the best three.
+  Five older years on PAXG, no funding: 156 trades, 37% wins, +30.2, every year positive.
+- The advisor must be off with this entry: its prompt needs candles below 4h.
+- Demo funding averages 6 bps every 4h, so a LONG held for days does worse there.
+- Not run on Demo. The Demo account must be set to 20x before a swap (it is at 50x).
+
+## 2026-12-25: SOL can be the traded asset (prepared, not swapped)
+
+- Owner decision: keep the current 5m "frequent" rules and limits, trade SOLUSDT instead of gold, tune later.
+- `account.symbol` in the policy file selects the single active asset (`market.SelectActiveAsset`, XAUUSDT or SOLUSDT only; gold is the default).
+- Policy: `configs/demo_mvp.session_solusdt_rules_5m_frequent.yaml`. Limits are unchanged except the size cap, 50.3 (0.01 SOL steps).
+- Database: `migrations/drafts/0007_sol_asset_draft.sql` was applied to the bot's Neon database on 2026-12-25 with the Owner's approval. All five CHECKs verified; every existing row unchanged. Only its header line was edited afterwards.
+- One year of real SOL prices, 10 bps cost, about 50 USD per trade: 6,199 trades, 48% wins, -282 USD.
+- Demo SOL spread, 150 samples on 2026-12-25: median 6.5 bps, maximum 46 (real market 1.6). 49% of samples were within `max_spread_bps: 5`; wider books are refused.
+
+### SOL 4h trend policy (prepared 2026-12-25, not swapped)
+
+- Policy: `configs/demo_mvp.session_solusdt_rules_4h_trend.yaml`, rule `internal/mvp/trend.go`: enter on an EMA20/EMA60 cross on 4h candles, stop 3 ATR but at most 8.5%, target twice the stop, close on a cross back.
+- Limits: capital 100, about 50 USD per position, at most 5 per trade costs included, 25 per day, 10 in total (still counted from 2026-12-22T17:00Z), 20x, spread 5 bps, advisor off, no holding limit.
+- The 8.5% cap on the stop keeps the full 50 USD size inside the 5 USD limit. Signals are judged once a minute for the 8 minutes after a candle closes, so a wide Demo book is tried again; one that stays wide for all 8 loses the trade.
+- Backtest with the bot's own signal code, five years of real prices, 10 bps cost and funding: 174 trades, 36% wins, +108.0 USD, deepest fall -22.7, worst trade -4.35; by year, oldest first: +6.6, +34.1, +17.9, +37.3, +12.1.
+- With the 10 USD total limit, 13 of 48 monthly starting points reached it within a year.
+- Before a swap: the leftover gold position must be closed and recorded, Demo SOL leverage is 20x already, and the Owner must say so.
+
+### Unreadable exchange (2026-12-25, in the SOL build only, not swapped)
+
+- Seen on 2026-12-24 at 23:35 Thai time: the bot could not read Binance for more than 2 minutes, treated a gold position whose stop was resting as unprotected, tried to close it and halted. The cause of the outage is not known.
+- Now: if the last complete read verified a stop for the whole position and the position has not grown, an unreadable exchange blocks new entries and is reported once after 2 minutes; the position is kept (`Protection.UnreadSince`). The next complete read judges it again: a missing stop is replaced, or the emergency exit runs as before.
+- Accepted risk: during an outage the position relies on the stop resting at Binance. Positions that are still filling, closing, or were never verified keep the old rule.
+- `qtrs-run` also writes its window to `runs/<start>/bot.log`, now with the bot's action lines. URL queries are removed.
+
+## Refused close, /start and database reconnect (2026-12-25)
+
+- Cause of the close that never worked: on 2026-12-24 23:38 the venue refused an exit with -1021
+  (timestamp). `VenueError` -1021 also matches `ErrClockSkew`, which `ClassifyOrderError` treated as
+  terminal, so the exit was latched and the latch was restored after every restart. The likely reason
+  the exchange was unreadable that night is the same: the clock offset was measured only at startup.
+- Now -1021 (HTTP 400) is retryable and the venue clock is re-read after it. A read is repeated once; an
+  order is never resent inside the client.
+- The Owner's close button releases an exit latch for one new attempt and runs before the emergency exit.
+- `/start` has 20 s of its own (`startBudget`). If it outlasts the reply window it answers "working" and
+  posts the result as a card. Before, the 2.5 s deadline cut it off and closed the database connection.
+- `ReconnectingConn` reopens the recording connection (target checks and single-instance lock repeated).
+  A lost write is still a recording gap: new entries stay blocked until the process restarts.
+- Tests: `clock_refused_test.go`, `close_start_repair_test.go`, `pgreconnect_test.go`. The reconnect is
+  proven against a fake server only, not against Neon.
+
+## SOL is live on Demo (2026-12-25 01:47 Thai time)
+
+- The gold position was closed with the repaired button at 01:42 (-0.09 USD after fees). The recorded net since
+  2026-12-22 17:00Z equals Binance income: -2.85 USD of the 10 USD total limit.
+- `QTRS-bot` now runs the SOL 4h trend policy (sections above marked "not swapped" are swapped). Rollback set:
+  `backup-20261225-before-sol` (gold policy, build WITHOUT the repairs above).
+- `Recover` refused every recording of another asset, so SOL could not have started. Ended sessions of the
+  other approved asset are now history; an open one, an unlabelled row or any other pair still blocks. Checked
+  read-only against Neon; the database tests are skipped on this machine.

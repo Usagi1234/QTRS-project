@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -88,6 +89,14 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	keepAwake()
+	// The window's text is also kept in a file, so a problem can be looked into
+	// after the window is closed. The bot prints no secrets.
+	logFile, err := os.OpenFile(filepath.Join(rundir, "bot.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	console = io.MultiWriter(os.Stdout, logFile)
 
 	delay := 5 * time.Second
 	for {
@@ -102,7 +111,7 @@ func run() error {
 			"-gap-journal", filepath.Join(rundir, "recording_gaps.jsonl"), "-run-state", state,
 			// Kept across runs: it holds the daily AI call count and the score.
 			"-advisor-journal", filepath.Join(dir, "ai_proposals.jsonl"), "-activate-demo")
-		cmd.Stdout, cmd.Stderr, cmd.Env = os.Stdout, os.Stderr, merge(os.Environ(), env)
+		cmd.Stdout, cmd.Stderr, cmd.Env = console, console, merge(os.Environ(), env)
 		if err := cmd.Start(); err != nil {
 			return err
 		}
@@ -138,8 +147,10 @@ func run() error {
 	return nil
 }
 
+var console io.Writer = os.Stdout
+
 func say(f string, a ...any) {
-	fmt.Printf("%s qtrs-run: %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(f, a...))
+	fmt.Fprintf(console, "%s qtrs-run: %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(f, a...))
 }
 
 func readState(path string) string {

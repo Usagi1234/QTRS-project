@@ -30,7 +30,7 @@ type tradeChart struct {
 }
 
 const (
-	chartW, chartH = 800, 600
+	chartW, chartH = 800, 770
 	chartBars      = 48
 	chartMinBars   = 10
 	// chartSlots leaves room right of the last closed candle for the marks of
@@ -39,6 +39,9 @@ const (
 	plotLeft, plotRight, plotTop, plotBottom = 16.0, 604.0, 64.0, 552.0
 	chartLabelGap                            = 26.0
 	chartTextSize                            = 17.0
+	chartProfileW                            = 170.0 // the busiest row
+	volumeTop, volumeBottom                  = 562.0, 612.0
+	rsiTop, rsiBottom                        = 630.0, 722.0
 )
 
 var (
@@ -53,6 +56,7 @@ var (
 	chartFast   = color.RGBA{0xf2, 0xa6, 0x00, 0xff}
 	chartSlow   = color.RGBA{0x6f, 0xb1, 0xf5, 0xff}
 	chartBase   = color.RGBA{0xc9, 0x8b, 0xf0, 0xff}
+	chartVolume = color.RGBA{0x8f, 0xa3, 0xc4, 0xff}
 )
 
 var errChart = errors.New("mvp: the chart cannot be drawn from this data")
@@ -111,6 +115,26 @@ func (t *tradeChart) PNG() (out []byte, err error) {
 		}
 	}
 
+	// The volume profile sits behind the candles, growing left from the edge.
+	profile, poc := newVolumeProfile(t.bars), 0.0
+	if profile != nil {
+		for i, v := range profile.rows {
+			top := math.Max(plotTop, y(profile.lo+float64(i+1)*profile.step)+1)
+			bottom := math.Min(plotBottom, y(profile.lo+float64(i)*profile.step))
+			if v <= 0 || bottom <= top {
+				continue
+			}
+			alpha := 0.18
+			if i >= profile.from && i < profile.end {
+				alpha = 0.36
+			}
+			c.rect(plotRight-chartProfileW*v/profile.rows[profile.poc], top, plotRight, bottom, chartVolume, alpha)
+		}
+		if at := y(profile.POC()); at >= plotTop && at <= plotBottom {
+			poc = profile.POC()
+		}
+	}
+
 	for i, b := range view {
 		col := chartUp
 		if b.Close < b.Open {
@@ -125,6 +149,9 @@ func (t *tradeChart) PNG() (out []byte, err error) {
 		c.average(averageSeries(t.bars, l.n, t.ema), first, l.col, x, y)
 	}
 
+	c.volumePanel(view, x, w)
+	c.rsiPanel(t.bars, first, x, y)
+
 	type level struct {
 		name  string
 		price float64
@@ -133,7 +160,8 @@ func (t *tradeChart) PNG() (out []byte, err error) {
 	}
 	var levels []level
 	for _, l := range []level{{"TP", t.tp, chartProfit, 0}, {"SL", t.sl, chartLoss, 0},
-		{"IN", t.entry, chartInk, 0}, {"OUT", t.exit, chartFast, 0}, {"NOW", t.now, chartInk, 0}} {
+		{"IN", t.entry, chartInk, 0}, {"OUT", t.exit, chartFast, 0}, {"NOW", t.now, chartInk, 0},
+		{"POC", poc, chartVolume, 0}} {
 		if usablePrice(l.price) {
 			l.at = y(l.price)
 			c.dashed(plotLeft, plotRight, l.at, l.col)
@@ -183,13 +211,71 @@ func (t *tradeChart) PNG() (out []byte, err error) {
 	}
 	for i := 3; i < len(view); i += 14 {
 		s := view[i].OpenTimeUTC.In(thaiZone).Format("15:04")
-		c.text(math.Max(plotLeft, x(i)-textWidth(s, 15)/2), 570, s, 15, chartMuted)
+		c.text(math.Max(plotLeft, x(i)-textWidth(s, 15)/2), 740, s, 15, chartMuted)
 	}
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, c.img); err != nil {
 		return nil, errChart
 	}
 	return buf.Bytes(), nil
+}
+
+// volumePanel draws the volume of each candle in the candle's color.
+func (c *canvas) volumePanel(view []Bar, x func(int) float64, w float64) {
+	most := 0.0
+	for _, b := range view {
+		if !(b.Volume >= 0) || math.IsInf(b.Volume, 0) {
+			return
+		}
+		most = math.Max(most, b.Volume)
+	}
+	if most == 0 {
+		return
+	}
+	for i, b := range view {
+		col := chartUp
+		if b.Close < b.Open {
+			col = chartDown
+		}
+		c.rect(x(i)-w*0.34, volumeBottom-(volumeBottom-volumeTop)*b.Volume/most, x(i)+w*0.34, volumeBottom, col, 0.7)
+	}
+	c.text(plotRight+10, (volumeTop+volumeBottom-chartTextSize)/2, "VOL", chartTextSize, chartMuted)
+}
+
+// rsiPanel draws RSI14 with its 30 and 70 lines, and the latest divergences as
+// a line between their two turning points on the price and on RSI.
+func (c *canvas) rsiPanel(bars []Bar, first int, x func(int) float64, y func(float64) float64) {
+	at := func(v float64) float64 { return rsiBottom - (rsiBottom-rsiTop)*v/100 }
+	c.line(plotLeft, rsiTop, plotRight, rsiTop, 1, chartGrid)
+	c.line(plotLeft, rsiBottom, plotRight, rsiBottom, 1, chartGrid)
+	for _, v := range []float64{30, 70} {
+		c.line(plotLeft, at(v), plotRight, at(v), 1, chartMuted)
+		c.text(plotRight+10, at(v)-6, fmt.Sprintf("%.0f", v), 12, chartMuted)
+	}
+	last := len(bars) - 1
+	for i := max(first, rsiWindow) + 1; i <= last; i++ {
+		c.line(x(i-1-first), at(rsiAt(bars, i-1)), x(i-first), at(rsiAt(bars, i)), 2, chartBase)
+	}
+	if last >= rsiWindow {
+		s := fmt.Sprintf("RSI %.0f", rsiAt(bars, last))
+		c.text(chartW-10-textWidth(s, chartTextSize), (rsiTop+rsiBottom-chartTextSize)/2, s, chartTextSize, chartBase)
+	}
+	drawn := 0
+	for j := last; j > first && drawn < 2; j-- {
+		for _, sign := range []float64{1, -1} {
+			q, ok := rsiDivergence(bars, j, sign)
+			if !ok || q < first {
+				continue
+			}
+			col := chartProfit
+			if sign < 0 {
+				col = chartLoss
+			}
+			c.line(x(q-first), y(sign*signedLow(bars[q], sign)), x(j-first), y(sign*signedLow(bars[j], sign)), 3, col)
+			c.line(x(q-first), at(rsiAt(bars, q)), x(j-first), at(rsiAt(bars, j)), 3, col)
+			drawn++
+		}
+	}
 }
 
 func chartPrice(v float64) string {

@@ -255,6 +255,21 @@ func openedCard(cfg *Config, plan SubmissionPlan, exp Exposure, snap Snapshot, l
 			trend = "เทรนด์ลง"
 		}
 		c.Text = fmt.Sprintf("%s · RSI %.0f", trend, snap.RSI)
+		if cfg.pullback() {
+			c.Text = "ย่อแล้วกลับตัวใน" + trend
+			if cfg.Strategy.trend() {
+				c.Text = "ตาม" + trend + " 4 ชม. · EMA20 ตัด EMA60"
+			}
+			if cfg.Strategy.intersect() {
+				c.Text = fmt.Sprintf("Divergence + EMA ตัด + Re-test ครบ · RSI %.0f", snap.RSI)
+			}
+			if p := snap.Setup; p != nil && p.Frequent {
+				c.Text = fmt.Sprintf("%s · RSI %.0f", orUnknown(viaThai[p.Via]), snap.RSI)
+				if len(p.ConfirmedBy) > 0 {
+					c.Text += " · ยืนยันโดย " + strings.Join(p.ConfirmedBy, ", ")
+				}
+			}
+		}
 	}
 	c.field("เข้า", fmt.Sprintf("%.2f", entry))
 	c.field("TP", plan.TakeProfitExact.String())
@@ -457,6 +472,8 @@ func statusFields(c *Card, cfg *Config, s *StatusReport) {
 		pos = s.Side + " " + plainNumber(s.FilledBaseQty)
 		if s.Protected {
 			pos += " · มี SL"
+		} else if s.StopUnread {
+			pos += " · มี SL เดิม (เช็คซ้ำไม่ได้ตอนนี้)"
 		} else {
 			pos += " · ⚠️ ไม่มี SL"
 		}

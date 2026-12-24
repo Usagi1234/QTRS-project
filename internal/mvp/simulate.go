@@ -267,7 +267,7 @@ func SimulateSession(ctx context.Context, cfg *Config, side EntryAction, now tim
 		DemoBid: last - synHalfSpread, DemoAsk: last + synHalfSpread, PublicMark: last,
 		DecisionPrice: last, AsOfUTC: nowUTC,
 		Filters: FilterSet{
-			Symbol: sim.Account.Symbol, ContractType: "TRADIFI_PERPETUAL", AsOfUTC: nowUTC,
+			Symbol: sim.Account.Symbol, ContractType: string(market.ActiveContractType()), AsOfUTC: nowUTC,
 			TickSize: MustParseDec("0.01"), StepSize: MustParseDec("0.001"),
 			MinQty: MustParseDec("0.001"), MaxQty: MustParseDec("600"),
 			MinNotional: MustParseDec("5"), MarketMaxQty: MustParseDec("60"),

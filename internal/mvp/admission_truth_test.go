@@ -31,7 +31,7 @@ func TestLeverageTruthTableSeparatesTheCashPredicateFromThePolicyResult(t *testi
 		leverage     int
 		policyAdmits bool
 	}{
-		{1, false}, {2, false}, {3, true}, {5, true}, {10, true}, {20, true}, {21, false},
+		{1, false}, {2, false}, {3, true}, {5, true}, {10, true}, {20, true}, {50, true}, {51, false},
 	}
 	for _, c := range cases {
 		t.Run(leverageName(c.leverage), func(t *testing.T) {

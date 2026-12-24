@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"qtrs/internal/market"
 )
 
 // THE LOOPBACK COMPOSITION.
@@ -82,7 +84,7 @@ func NewFixtureQuotes(symbol string, now func() time.Time) *FixtureQuotes {
 	// and exceeds max_spread_bps, so every submission would be refused on the
 	// book rather than on the behaviour under test.
 	return &FixtureQuotes{Symbol: symbol, Spread: synHalfSpread, Now: now, Filters: FilterSet{
-		Symbol: symbol, ContractType: "TRADIFI_PERPETUAL",
+		Symbol: symbol, ContractType: string(market.ActiveContractType()),
 		TickSize: MustParseDec("0.01"), StepSize: MustParseDec("0.001"),
 		MinQty: MustParseDec("0.001"), MaxQty: MustParseDec("600"),
 		MinNotional: MustParseDec("5"), MarketMaxQty: MustParseDec("60"),

@@ -1,0 +1,161 @@
+# QTRS Demo MVP - RULE-BASED session policy (SOLUSDT 5m, frequent small trades, no AI).
+# Owner experiment, 2026-12-23: collect many small trades to measure the win rate.
+# Owner, 2026-12-25: same rules and limits as gold, on SOL, to be tuned step by step.
+# On one year of real SOL prices these rules LOST: 17 trades a day, 48% wins,
+# -0.09% per trade after costs. Demo spreads are often far wider than the real
+# market's; entries are refused above risk.max_spread_bps.
+# CONTINUOUS: one /start keeps trading until /stop (internal/mvp/continuous.go).
+# Every amount is in USD (USDT); no exchange rate is used.
+
+config_version: "demo-mvp-r1-session-solusdt-rules-5m-frequent-20261225-usd100-50x-guild"
+
+trading_enabled: true
+
+account:
+  symbol: "SOLUSDT"
+  expected_leverage: 50
+  expected_margin_type: "CROSSED"
+  expected_hedge_mode: false
+  require_can_trade_flag: true
+
+risk:
+  max_concurrent_positions: 1
+  # Owner, 2026-12-24: 50 USD per position. Quantities go down to a 0.01 SOL
+  # step, so half a step (about 0.3 USD) on top gives the size nearest to 50.
+  max_position_notional_quote: 50.3
+  # Owner, 2026-12-24: at most 5 USD per trade, costs included (the all-in budget below).
+  risk_per_trade_quote: 4.50
+  # Owner, 2026-12-24: 25 USD per UTC day, counted in USDT. Entries pause
+  # and resume by themselves at 00:00 UTC, 07:00 Thai time. A session never
+  # outlives its UTC day by more than one position, so its limit is the same.
+  max_daily_loss_quote: 25.00
+  max_session_loss_quote: 25.00
+  # Owner, 2026-12-23, not changed on 2026-12-24, so it is reached before the
+  # daily limit: 10 USD in total since this instant. Trading then stops
+  # until the Owner has reviewed it and moves the instant forward.
+  max_total_loss_quote: 10.00
+  total_loss_since_utc: 2026-12-22T17:00:00Z
+  continuous: true
+  # Every attempt counts: the entry, its stop, its target and a close. One trade
+  # uses 3 or 4, so 120 leaves room for about 30 trades.
+  max_orders_per_session: 120
+  max_orders_per_day: 120
+  max_session_duration: 24h
+  # The strategy section sets the real exits; these are the widest stop and a fallback.
+  stop_distance_bps: 100.0
+  take_profit_bps: 150.0
+  max_slippage_bps: 10.0
+  max_spread_bps: 5.0
+  max_public_demo_basis_bps: 25.0
+  max_data_age: 3m
+  min_notional_buffer_quote: 2.0
+
+  capital:
+    # Owner, 2026-12-24: 100 USD, counted 1:1 in USDT. No exchange rate is used.
+    capital_usd: 100.0
+    capital_reserve_quote: 6.25
+    all_in_per_trade_budget_quote: 5.00
+    assumed_fee_bps_per_side: 5.0
+    assumed_slippage_bps_per_side: 10.0
+    funding_cap_rate_bps: 112.5
+    max_funding_settlements_per_position: 1
+    max_holding_duration: 4h
+    closeout_lead: 15m
+
+  flatten_policy:
+    on_unprotected: "HOLD_AND_ALERT"
+    max_unprotected_duration: 2m
+    max_flatten_attempts: 3
+    flatten_retry_backoff: 5s
+
+ai:
+  # Deterministic rules decide alone (internal/strategy/smarsi.go). The checker
+  # name is required by the schema but is never called in this mode.
+  entry_policy:
+    proposer: "rule_sma_rsi"
+    checker: "claude"
+    require_agreement: false
+
+  # 4m, not 5m: entries are only admitted while the last closed 5m candle is
+  # fresh (risk.max_data_age), so this evaluates each candle once and does not
+  # drift past that window.
+  proposal_interval: 4m
+  proposal_timeout: 20s
+  max_proposal_staleness: 5m
+  max_retries_per_decision: 0
+  # These budgets also count rule evaluations. No model is called: cost is 0.
+  max_calls_per_session: 600
+  max_calls_per_day: 600
+  max_tokens_per_call: 3200
+  max_tokens_per_day: 150000
+  max_cost_per_day_usd: 2.0
+  providers_enabled: false
+
+strategy:
+  # Enter on any ONE of: a dip to EMA20/EMA100 that turned back, an RSI
+  # divergence, or a turn on high volume at an old level; never against the trend
+  # (internal/mvp/frequent.go). Stop behind the nearest old wick, target twice it.
+  entry: "frequent"
+  target_r: 2.0
+  base_bars: 24
+  swing_bars: 48
+  min_stop_bps: 10.0
+  # Once a candle closes beyond the first resistance, that level is the new
+  # stop. The bot checks it every cycle; the original stop and target stay on
+  # the exchange.
+  profit_lock:
+    min_bps: 12.0
+    max_share: 0.8
+
+# AI suggestions as Discord cards (internal/mvp/advisor.go). Advice only: it never
+# sends or changes an order. It uses the Claude Code program signed in on this
+# computer, so it draws on the Owner's Claude plan and needs no API key.
+advisor:
+  enabled: true
+  model: "claude-haiku-5-5"
+  interval: 1h
+  timeout: 2m
+  max_calls_per_day: 24
+  # Same assumption as the backtest: 4 bps fee and 1 bps slippage per side.
+  round_trip_cost_bps: 10.0
+
+discord:
+  # Owner, 2026-12-23: /start /stop /status work in every channel of this
+  # server, for any human member. Signature, freshness, application, guild,
+  # replay and every trading-risk check are unchanged.
+  control_authorization: "guild_members"
+  # Not required under guild_members; intentionally empty.
+  owner_user_id: ""
+  # Owner, 2026-12-23: notifications go to this channel, posted by the QTRS bot
+  # (only the application may send buttons). The webhook of the same channel is
+  # the fallback when the bot token is missing or refused.
+  channel_id: "1581398751715655750"
+  webhook_url_env: "DISCORD_WEBHOOK_URL"
+  bot_token_env: "DISCORD_BOT_TOKEN"
+  # /start checks the account first and takes about 1.8s; 2.5s is the most allowed.
+  command_timeout: 2500ms
+  # guild_id verified live by Chief 2026-12-21 (webhook GET).
+  guild_id: "830547334122307604"
+  # application_id confirmed by Chief via Discord's own public
+  # /api/v10/applications/{id}/rpc lookup (returns this id with name "QTRS"),
+  # not a guess from the historical-candidate note. This still does NOT by
+  # itself prove the interactions endpoint is registered to reach this
+  # service, or that DISCORD_PUBLIC_KEY in the environment matches this
+  # app's CURRENT public key -- see preflight.sh's discord ingress/key check,
+  # which must pass before start.sh is run.
+  application_id: "1581404590522245352"
+  public_key_env: "DISCORD_PUBLIC_KEY"
+  interactions_enabled: true
+  notifications_enabled: true
+
+feed:
+  closed_candles_only: true
+  timeframe: "5m"
+  # The three averages need a long run-in; EMA200 is within 1% of settled.
+  warmup_bars: 480
+  averages: "ema_20_100_200"
+  reconcile_interval: 5m
+  max_reconnect_backoff: 1m
+  max_missing_bars: 2
+  require_funding: false
+  require_open_interest: false

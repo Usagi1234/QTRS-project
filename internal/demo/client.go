@@ -34,6 +34,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -204,9 +205,9 @@ type Client struct {
 	// offsetMS is the measured venue-minus-local clock offset, applied to every
 	// signed timestamp so a local clock drift does not look like a credential
 	// failure.
-	offsetMS int64
+	offsetMS atomic.Int64
 	// offsetKnown records whether SyncClock has run.
-	offsetKnown bool
+	offsetKnown atomic.Bool
 
 	// RequestCount counts actual HTTP requests issued.
 	RequestCount int
@@ -322,14 +323,14 @@ func (c *Client) SyncClock(ctx context.Context) (offset time.Duration, roundTrip
 	}
 	// Estimate the venue clock at the midpoint of the round trip.
 	localMid := start.Add(rt / 2).UnixMilli()
-	c.offsetMS = out.ServerTime - localMid
-	c.offsetKnown = true
-	return time.Duration(c.offsetMS) * time.Millisecond, rt, nil
+	c.offsetMS.Store(out.ServerTime - localMid)
+	c.offsetKnown.Store(true)
+	return time.Duration(c.offsetMS.Load()) * time.Millisecond, rt, nil
 }
 
 // ClockOffset reports the measured offset, and whether it has been measured.
 func (c *Client) ClockOffset() (time.Duration, bool) {
-	return time.Duration(c.offsetMS) * time.Millisecond, c.offsetKnown
+	return time.Duration(c.offsetMS.Load()) * time.Millisecond, c.offsetKnown.Load()
 }
 
 // sign appends the timestamp, recvWindow and HMAC-SHA256 signature. The secret
@@ -338,8 +339,8 @@ func (c *Client) sign(q url.Values) (url.Values, error) {
 	if c.creds == nil {
 		return nil, ErrCredentialsMissing
 	}
-	if c.offsetKnown {
-		if skew := time.Duration(c.offsetMS) * time.Millisecond; skew > c.MaxClockSkew || skew < -c.MaxClockSkew {
+	if c.offsetKnown.Load() {
+		if skew := time.Duration(c.offsetMS.Load()) * time.Millisecond; skew > c.MaxClockSkew || skew < -c.MaxClockSkew {
 			return nil, fmt.Errorf("%w: measured offset %s exceeds %s", ErrClockSkew, skew, c.MaxClockSkew)
 		}
 	}
@@ -348,7 +349,7 @@ func (c *Client) sign(q url.Values) (url.Values, error) {
 		signed[k] = v
 	}
 	signed.Set("recvWindow", strconv.FormatInt(c.RecvWindow, 10))
-	signed.Set("timestamp", strconv.FormatInt(time.Now().UnixMilli()+c.offsetMS, 10))
+	signed.Set("timestamp", strconv.FormatInt(time.Now().UnixMilli()+c.offsetMS.Load(), 10))
 	payload := signed.Encode()
 	mac := hmac.New(sha256.New, []byte(c.creds.secret))
 	_, _ = mac.Write([]byte(payload))
@@ -360,7 +361,30 @@ func (c *Client) sign(q url.Values) (url.Values, error) {
 func (c *Client) getJSON(ctx context.Context, path string, q url.Values, out any) error {
 	return c.readJSON(ctx, path, q, out, nil)
 }
+
+// readJSON repeats a signed read ONCE after re-reading the venue clock when the
+// venue (or this client) refused its timestamp. The local clock can be stepped
+// while the process runs, which makes the offset measured at startup wrong.
 func (c *Client) readJSON(ctx context.Context, path string, q url.Values, out any, proof *ReadProvenance) error {
+	err := c.readOnce(ctx, path, q, out, proof)
+	if signedPaths[path] && c.clockRefreshed(ctx, err) {
+		return c.readOnce(ctx, path, q, out, proof)
+	}
+	return err
+}
+
+// clockRefreshed re-measures the venue clock after a timestamp refusal and
+// reports whether it succeeded. An attended trial counts every request, so it
+// never sends this extra one.
+func (c *Client) clockRefreshed(ctx context.Context, err error) bool {
+	if !errors.Is(err, ErrClockSkew) || c.trialDispatch != nil {
+		return false
+	}
+	_, _, serr := c.SyncClock(ctx)
+	return serr == nil
+}
+
+func (c *Client) readOnce(ctx context.Context, path string, q url.Values, out any, proof *ReadProvenance) error {
 	if signedPaths[path] {
 		s, err := c.sign(q)
 		if err != nil {

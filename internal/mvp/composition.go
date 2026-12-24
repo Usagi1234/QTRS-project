@@ -362,7 +362,7 @@ func composeDemo(cfg *Config, d demoDeps) (*DemoProcess, error) {
 	if err != nil {
 		return nil, err
 	}
-	source := func() (*PublicBars, error) {
+	source := func(timeframe string) (*PublicBars, error) {
 		src, serr := d.publicSource()
 		if serr != nil {
 			return nil, serr
@@ -383,9 +383,9 @@ func composeDemo(cfg *Config, d demoDeps) (*DemoProcess, error) {
 				return d.trial.reserve("public")
 			}
 		}
-		return NewPublicBars(src, symbol, cfg.Feed.Timeframe, now)
+		return NewPublicBars(src, symbol, timeframe, now)
 	}
-	bars, err := source()
+	bars, err := source(cfg.Feed.Timeframe)
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +393,7 @@ func composeDemo(cfg *Config, d demoDeps) (*DemoProcess, error) {
 	if err != nil {
 		return nil, err
 	}
-	markSource, err := source()
+	markSource, err := source(cfg.Feed.Timeframe)
 	if err != nil {
 		return nil, err
 	}
@@ -405,7 +405,7 @@ func composeDemo(cfg *Config, d demoDeps) (*DemoProcess, error) {
 		}
 		return m
 	}
-	aux, err := source()
+	aux, err := source(cfg.Feed.Timeframe)
 	if err != nil {
 		return nil, err
 	}
@@ -415,9 +415,17 @@ func composeDemo(cfg *Config, d demoDeps) (*DemoProcess, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s := cfg.Strategy; s != nil && s.Confirm != nil {
+		if rt.higher, err = newHigherFrames(s.Confirm, source); err != nil {
+			return nil, err
+		}
+	}
 	handler, err := NewInteractionReceiver(cfg, rt.ctl, now)
 	if err != nil {
 		return nil, err
+	}
+	if cn, ok := rt.notify.(cardNotifier); ok && d.trial == nil {
+		handler.late = func(c Card) { cn.NotifyCard("คำสั่ง", c) }
 	}
 	proc := &DemoProcess{aux: aux, Runtime: rt, Interactions: handler, Stream: d.dial, client: d.client, venue: venue,
 		receiver: handler, asyncServers: d.asyncServers, asyncReady: d.asyncReady, now: now}
@@ -527,7 +535,7 @@ func (p *DemoProcess) capitalInputs(ctx context.Context) (AdmissionCapital, erro
 	out.InventoryReadOK = inv.ReadOK
 	out.ForeignExposureFound = inv.ForeignExposureFound
 	if inv.ActivePositionBaseQty > 0 || inv.ActiveStandardOrders+inv.ActiveConditionalOrders > 0 {
-		return out, errors.New("mvp: nonempty XAU inventory at flat admission")
+		return out, errors.New("mvp: nonempty "+market.ActiveSymbol()+" inventory at flat admission")
 	}
 	if ierr != nil {
 		return out, ierr
@@ -693,7 +701,7 @@ func (p *DemoProcess) OnAsyncReady(f func(name, addr string)) {
 // logs anything on its own; f receives only the sanitized text, never a raw
 // venue message, credential or signed URL.
 func (p *DemoProcess) OnDiagnostic(f func(format string, args ...any)) {
-	p.diagLog = f
+	p.diagLog, p.Runtime.diag = f, f
 }
 
 func (p *DemoProcess) Run(ctx context.Context, interval time.Duration) error {
@@ -749,8 +757,8 @@ func (p *DemoProcess) startAsyncServers(ctx context.Context) error {
 func observedFee(ctx context.Context, c *demo.Client) (float64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rate, err := c.CommissionRate(ctx, "XAUUSDT")
-	if err != nil || ctx.Err() != nil || rate.Symbol != "XAUUSDT" {
+	rate, err := c.CommissionRate(ctx, market.ActiveSymbol())
+	if err != nil || ctx.Err() != nil || rate.Symbol != market.ActiveSymbol() {
 		return 0, errTrial
 	}
 	max := 0.0

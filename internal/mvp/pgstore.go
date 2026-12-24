@@ -1820,8 +1820,13 @@ func (s *PGStore) Recover(ctx context.Context) (RecoveryState, error) {
 	var out RecoveryState
 
 	var mismatched bool
-	if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM demo_sessions WHERE symbol IS DISTINCT FROM $1 OR contract_type IS DISTINCT FROM $2)
- OR EXISTS(SELECT 1 FROM demo_entry_intents WHERE symbol IS DISTINCT FROM $1)
+	// Rows of the OTHER approved asset are history once their session has ended:
+	// the Owner moved from gold to SOL and the gold rows stay (2026-12-25). An
+	// open session, an unlabelled row or any other pair still blocks.
+	if err := s.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM demo_sessions WHERE (symbol IS DISTINCT FROM $1 OR contract_type IS DISTINCT FROM $2)
+   AND (ended_at_utc IS NULL OR ((symbol='XAUUSDT' AND contract_type='TRADIFI_PERPETUAL') OR (symbol='SOLUSDT' AND contract_type='PERPETUAL')) IS NOT TRUE))
+ OR EXISTS(SELECT 1 FROM demo_entry_intents e LEFT JOIN demo_sessions d ON d.session_id=e.session_id WHERE e.symbol IS DISTINCT FROM $1
+   AND (d.ended_at_utc IS NULL OR d.symbol IS DISTINCT FROM e.symbol))
  OR EXISTS(SELECT 1 FROM demo_position_episodes p LEFT JOIN demo_entry_intents i ON i.intent_id=p.intent_id
  WHERE p.closed_at_utc IS NULL AND (i.intent_id IS NULL OR i.client_order_id IS DISTINCT FROM p.client_order_id OR i.session_id IS DISTINCT FROM p.session_id OR i.symbol IS DISTINCT FROM p.symbol OR p.contract_type IS DISTINCT FROM $2))`, market.ActiveSymbol(), string(market.ActiveContractType())).Scan(&mismatched); err != nil {
 		return out, translateReadError(err)

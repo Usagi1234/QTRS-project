@@ -164,18 +164,21 @@ type Brief struct {
 	// a model to answer about spot gold instead of this perpetual.
 	Instrument BriefInstrument `json:"instrument"`
 
-	Symbol    string  `json:"symbol"`
-	Timeframe string  `json:"timeframe"`
-	AsOfUTC   string  `json:"as_of_utc"`
-	LastClose float64 `json:"last_close"`
-	SMAFast   float64 `json:"sma_fast"`
-	SMASlow   float64 `json:"sma_slow"`
-	Base      float64 `json:"base_average,omitempty"`
-	ATR       float64 `json:"atr"`
-	RSI       float64 `json:"rsi"`
-	RangeBps  float64 `json:"last_bar_range_bps"`
-	TrendSign int     `json:"trend_sign"`
-	DataAgeMS int64   `json:"data_age_ms"`
+	Symbol    string         `json:"symbol"`
+	Timeframe string         `json:"timeframe"`
+	AsOfUTC   string         `json:"as_of_utc"`
+	LastClose float64        `json:"last_close"`
+	SMAFast   float64        `json:"sma_fast"`
+	SMASlow   float64        `json:"sma_slow"`
+	Base      float64        `json:"base_average,omitempty"`
+	Setup     *PullbackSetup `json:"pullback,omitempty"`
+	// PullbackRules says that Setup decides, also when it is missing.
+	PullbackRules bool    `json:"-"`
+	ATR           float64 `json:"atr"`
+	RSI           float64 `json:"rsi"`
+	RangeBps      float64 `json:"last_bar_range_bps"`
+	TrendSign     int     `json:"trend_sign"`
+	DataAgeMS     int64   `json:"data_age_ms"`
 
 	FundingPresent      bool `json:"funding_present"`
 	OpenInterestPresent bool `json:"open_interest_present"`
@@ -225,6 +228,7 @@ func BriefFor(cfg *Config, s Snapshot) Brief {
 	b := Brief{
 		Symbol: s.Symbol, Timeframe: s.Timeframe, AsOfUTC: s.AsOfUTC.Format(time.RFC3339),
 		LastClose: s.LastClose, SMAFast: s.SMAFast, SMASlow: s.SMASlow, Base: s.Base, ATR: s.ATR, RSI: s.RSI,
+		Setup: s.Setup, PullbackRules: cfg.pullback(),
 		RangeBps: s.RangeBps, TrendSign: s.TrendSign, DataAgeMS: s.DataAge.Milliseconds(),
 		FundingPresent: s.FundingPresent, OpenInterestPresent: s.OpenInterestPresent,
 		RejectedBars: s.RejectedBars, MissingWarmupBars: s.MissingBars,

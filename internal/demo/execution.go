@@ -321,11 +321,21 @@ func ClassifyOrderError(err error) OrderOutcome {
 	// was sent, so nothing can be live.
 	if errors.Is(err, ErrExecutionNotActivated) || errors.Is(err, ErrPathNotAllowed) ||
 		errors.Is(err, ErrHostNotAllowed) || errors.Is(err, ErrMethodNotAllowed) ||
-		errors.Is(err, ErrCredentialsMissing) || errors.Is(err, ErrClockSkew) {
+		errors.Is(err, ErrCredentialsMissing) {
 		return OrderTerminalReject
 	}
 	var ve *VenueError
-	if errors.As(err, &ve) {
+	isVenue := errors.As(err, &ve)
+	// A refused timestamp says nothing about the order: it was not processed,
+	// and the clock is re-read before the next attempt. VenueError -1021 also
+	// matches ErrClockSkew, so this must never be read as a terminal answer.
+	if errors.Is(err, ErrClockSkew) {
+		if isVenue && ve.Status != http.StatusBadRequest {
+			return OrderUnknown
+		}
+		return OrderRetryable
+	}
+	if isVenue {
 		switch {
 		case unknownCodes[ve.Code]:
 			return OrderUnknown
@@ -751,7 +761,18 @@ func (o *OrderClient) UserTrades(ctx context.Context, since time.Time, limit int
 // A transport failure on a MUTATING method becomes ErrOrderOutcomeUnknown,
 // because the request may have been received. A transport failure on a READ is
 // just a failed read.
+//
+// After a refused timestamp the venue clock is re-read. A READ is then repeated
+// once; a mutating request is returned as a retryable refusal, never resent here.
 func (o *OrderClient) request(ctx context.Context, method, path string, q url.Values, out any) error {
+	err := o.requestOnce(ctx, method, path, q, out)
+	if o.c.clockRefreshed(ctx, err) && !mutatingMethods[method] {
+		return o.requestOnce(ctx, method, path, q, out)
+	}
+	return err
+}
+
+func (o *OrderClient) requestOnce(ctx context.Context, method, path string, q url.Values, out any) error {
 	methods, ok := tradingPaths[path]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrPathNotAllowed, path)

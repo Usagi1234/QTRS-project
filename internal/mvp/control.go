@@ -142,6 +142,8 @@ type StatusReport struct {
 	Protected         bool    `json:"protection_covers_filled_qty"`
 	Unprotected       bool    `json:"emergency_unprotected"`
 	UnprotectedFor    string  `json:"unprotected_for,omitempty"`
+	// StopUnread means a stop was verified, but the exchange cannot be read now.
+	StopUnread bool `json:"stop_unread,omitempty"`
 	NetQuote          float64 `json:"net_quote_after_fees_and_funding"`
 	LossQuote         float64 `json:"loss_quote_session"`
 	DailyLossQuote    float64 `json:"loss_quote_utc_day"`
@@ -823,6 +825,7 @@ func (c *Controller) Status(ctx context.Context) StatusReport {
 			st.EmergencyReason = exp.EmergencyReason
 		}
 	}
+	st.StopUnread = !exp.Protection.UnreadSince.IsZero()
 	if unprotected {
 		st.UnprotectedFor = since.Round(time.Second).String()
 	}

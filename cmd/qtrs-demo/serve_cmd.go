@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"qtrs/internal/demo"
 	"qtrs/internal/mvp"
 )
@@ -119,16 +121,25 @@ func runServe(ctx context.Context, args []string) error {
 	// I/O begins here: the pinned recording target, verified (R2-F).
 	target := mvp.RecordingTarget{Host: b.Recording.Host, Database: b.Recording.Database,
 		Role: b.Recording.Role, Port: b.Recording.Port}
-	conn, err := target.Connect(ctx, dsn)
-	dsn = ""
+	host, _ := os.Hostname()
+	machine := fmt.Sprintf("%x", sha256.Sum256([]byte(host)))[:12]
+	// The same checks run on every reconnect: the target is verified and the
+	// single-instance lock is taken again before anything is recorded.
+	conn, err := mvp.NewReconnectingConn(ctx, func(ctx context.Context) (*pgx.Conn, error) {
+		c, err := target.Connect(ctx, dsn)
+		if err != nil {
+			return nil, err
+		}
+		if err := mvp.HoldSingleInstance(ctx, c, machine); err != nil {
+			_ = c.Close(context.WithoutCancel(ctx))
+			return nil, err
+		}
+		return c, nil
+	}, logf)
 	if err != nil {
 		return err
 	}
 	defer conn.Close(context.WithoutCancel(ctx))
-	host, _ := os.Hostname()
-	if err := mvp.HoldSingleInstance(ctx, conn, fmt.Sprintf("%x", sha256.Sum256([]byte(host)))[:12]); err != nil {
-		return err
-	}
 	store, err := mvp.NewPGStore(conn, cfg.ConfigVersion)
 	if err != nil {
 		return err

@@ -85,7 +85,7 @@ func TestEveryBlockerStopsNewEntriesAndNeverStopsManagement(t *testing.T) {
 		}, "does not report the symbol as tradable"},
 		{"leverage does not match", func(_ *Config, _ *Snapshot, _ *Exposure, _ *Accounting,
 			p *Prerequisites, _ *Health) {
-			p.LeverageVerified = 21
+			p.LeverageVerified = 51
 		}, "not a setting this process may change"},
 		{"margin type does not match", func(_ *Config, _ *Snapshot, _ *Exposure, _ *Accounting,
 			p *Prerequisites, _ *Health) {

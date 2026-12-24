@@ -267,6 +267,7 @@ func (r *Runtime) closeByPress(ctx context.Context, exp Exposure, rep *StepRepor
 	// A failed record never keeps the Owner in a position.
 	r.recordPress(ctx, p, "")
 	rep.Action, rep.Detail = "MANAGE", "the Owner pressed the close button"
+	r.eng.releaseExitLatch(ctx)
 	xerr := r.eng.ExitPosition(ctx, rep.Detail, r.sleep)
 	if xerr != nil {
 		rep.Detail += "; " + xerr.Error()

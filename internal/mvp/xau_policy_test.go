@@ -82,10 +82,10 @@ func TestXAUCostAdmission(t *testing.T) {
 	if got := run(base, 55000, true).QtyExact.String(); got != "0.001" {
 		t.Fatal(got)
 	}
-	for _, l := range []int{1, 2, 3, 5, 20, 21} {
+	for _, l := range []int{1, 2, 3, 5, 20, 21, 50, 51} {
 		in := base
 		in.LeverageVerified = l
-		run(in, goldPx, l >= 3 && l <= 20)
+		run(in, goldPx, l >= 3 && l <= 50)
 	}
 	tight := 1.2
 	budget := cfg.Risk.Capital.AllInPerTradeBudgetQuote

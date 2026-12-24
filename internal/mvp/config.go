@@ -166,6 +166,10 @@ type CapitalPolicy struct {
 	// CloseoutLead is how early closeout begins:
 	// closeout_start = holding_deadline - this.
 	CloseoutLead *time.Duration `yaml:"closeout_lead"`
+	// UnlimitedHolding means that no clock and no funding settlement closes a
+	// position; its stop, target, the strategy's exits and the Owner do. The two
+	// durations above then only bound the funding part of the admission estimate.
+	UnlimitedHolding bool `yaml:"unlimited_holding"`
 	// FXRateValidity bounds how old an Owner-supplied THB/USD rate may be at
 	// admission. Outside the window admission refuses and asks for a fresh
 	// rate; a stale rate is never silently reused.
@@ -222,10 +226,24 @@ type FlattenPolicy struct {
 // configured stop distance sits inside the liquidation band, where the stop is
 // no longer the thing that limits the loss. Leverage itself is VERIFIED
 // against the venue and is never set by this process.
+//
+// The Owner approved up to 50x on 2026-12-24, for CROSSED margin only. There the
+// whole wallet backs the position; with ISOLATED margin above 20x the position
+// can be liquidated before its stop.
 const (
-	MinApprovedLeverage = 3
-	MaxApprovedLeverage = 20
+	MinApprovedLeverage         = 3
+	MaxApprovedLeverage         = 50
+	MaxApprovedIsolatedLeverage = 20
 )
+
+// approvedLeverage reports whether the leverage is approved for the margin type.
+func approvedLeverage(leverage int, marginType string) bool {
+	limit := MaxApprovedIsolatedLeverage
+	if marginType == "CROSSED" {
+		limit = MaxApprovedLeverage
+	}
+	return leverage >= MinApprovedLeverage && leverage <= limit
+}
 
 // Flatten policy values.
 const (
@@ -490,6 +508,8 @@ type Config struct {
 	Feed           *FeedPolicy    `yaml:"feed"`
 	// Advisor is the optional advice-only model (advisor.go).
 	Advisor *AdvisorPolicy `yaml:"advisor"`
+	// Strategy optionally replaces the trend-following entry (pullback.go).
+	Strategy *StrategyPolicy `yaml:"strategy"`
 }
 
 // LoadConfig reads and validates a runtime policy file. The bytes that are
@@ -505,6 +525,14 @@ func LoadConfig(path string) (*Config, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("%w: cannot parse %s: %v", ErrConfigInvalid, path, err)
+	}
+	// The policy file names the asset this process works on. Selecting it here,
+	// before anything else is built, keeps every later check on one asset.
+	if c.Account != nil && c.Account.Symbol != "" {
+		if err := market.SelectActiveAsset(c.Account.Symbol); err != nil {
+			return nil, bad("account.symbol", err.Error())
+		}
+		SyntheticSymbol = market.ActiveSymbol()
 	}
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -551,7 +579,10 @@ func (c *Config) Validate() error {
 	if err := c.validateAdvisor(); err != nil {
 		return err
 	}
-	return c.validateFeed()
+	if err := c.validateFeed(); err != nil {
+		return err
+	}
+	return c.validateStrategy()
 }
 
 func (c *Config) validateAccount() error {
@@ -565,13 +596,13 @@ func (c *Config) validateAccount() error {
 	if a.ExpectedLeverage == nil {
 		return missing("account.expected_leverage")
 	}
-	if *a.ExpectedLeverage < MinApprovedLeverage || *a.ExpectedLeverage > MaxApprovedLeverage {
+	if !approvedLeverage(*a.ExpectedLeverage, a.ExpectedMarginType) {
 		return bad("account.expected_leverage", fmt.Sprintf(
-			"must be within the approved experimental range %d..%d for the active asset: below %d the usable "+
-				"capital cannot carry the venue's minimum notional, and above %d the stop distance is inside "+
-				"the liquidation band. These bounds are a CONFIGURABLE EXPERIMENTAL DEFAULT, not a proven "+
+			"must be within the approved experimental range %d..%d for the active asset, and at most %d "+
+				"unless the margin type is CROSSED: below the range the usable capital cannot carry the "+
+				"venue's minimum notional, and above it the stop distance is inside the liquidation band. These bounds are a CONFIGURABLE EXPERIMENTAL DEFAULT, not a proven "+
 				"setting, and leverage is verified, never set by this process",
-			MinApprovedLeverage, MaxApprovedLeverage, MinApprovedLeverage, MaxApprovedLeverage))
+			MinApprovedLeverage, MaxApprovedLeverage, MaxApprovedIsolatedLeverage))
 	}
 	switch a.ExpectedMarginType {
 	case "CROSSED", "ISOLATED":
@@ -801,6 +832,9 @@ func (c *Config) validateCapital() error {
 		if strings.TrimSpace(*cp.FXRateSource) == "" {
 			return bad("risk.capital.fx_rate_source", "must name where the rate came from")
 		}
+	}
+	if cp.UnlimitedHolding && !c.continuous() {
+		return bad("risk.capital.unlimited_holding", "needs risk.continuous: otherwise the end of the session closes the position")
 	}
 	if *cp.CloseoutLead >= *cp.MaxHoldingDuration {
 		return bad("risk.capital.closeout_lead",
@@ -1140,6 +1174,7 @@ func (c *Config) Resolved() map[string]any {
 			"timeframe":             c.Feed.Timeframe,
 			"warmup_bars":           *c.Feed.WarmupBars,
 			"averages":              c.Feed.Averages,
+			"strategy":              c.Strategy,
 			"reconcile_interval":    c.Feed.ReconcileInterval.String(),
 			"max_reconnect_backoff": c.Feed.MaxReconnectBackoff.String(),
 			"max_missing_bars":      *c.Feed.MaxMissingBars,

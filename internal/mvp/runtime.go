@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -34,6 +35,16 @@ import (
 
 // Runtime composes one Demo MVP session.
 type Runtime struct {
+	// higher and higherTrends serve strategy.confirm (see confirm.go).
+	higher       higherFrames
+	higherTrends []FrameTrend
+	lock         lockMemo
+	// unreadNoticed is set once the Owner was told that the exchange cannot be read.
+	unreadNoticed bool
+	// diag, when set, receives every new action line (see OnDiagnostic).
+	diag     func(format string, args ...any)
+	lastDiag string
+
 	refresh func(context.Context) Prerequisites
 	// capital supplies the FRESH affordability inputs of one admission (§7.3):
 	// the account balance, the verified leverage, the account-wide inventory,
@@ -356,7 +367,7 @@ func (r *Runtime) openEpisode(ctx context.Context, in Intent, at time.Time, fund
 // guess here — it stays protected, and the same unknown anchor refuses every
 // new entry through the admission.
 func (r *Runtime) closeoutDue(now time.Time) (bool, string) {
-	if r.cfg == nil || r.cfg.Risk == nil || r.cfg.Risk.Capital == nil || !r.episode.Active {
+	if r.cfg == nil || r.cfg.Risk == nil || r.cfg.Risk.Capital == nil || !r.episode.Active || r.cfg.Risk.Capital.UnlimitedHolding {
 		return false, ""
 	}
 	if r.fundingExit {
@@ -387,6 +398,38 @@ func (r *Runtime) act(f string, a ...any) {
 	msg := fmt.Sprintf(f, a...)
 	if len(r.Actions) < 512 {
 		r.Actions = append(r.Actions, msg)
+	}
+	if line := signedQuery.ReplaceAllString(msg, "?..."); r.diag != nil && line != r.lastDiag {
+		r.lastDiag = line
+		r.diag("%s", line)
+	}
+}
+
+// signedQuery matches the query of a URL, which carries the request signature.
+var signedQuery = regexp.MustCompile(`\?[^\s"]*=[^\s"]*`)
+
+// noticeUnread tells the Owner once when the exchange has been unreadable for
+// longer than the unprotected limit, and once when it can be read again.
+func (r *Runtime) noticeUnread(exp Exposure, at time.Time) {
+	since := exp.Protection.UnreadSince
+	switch {
+	case !since.IsZero() && !r.unreadNoticed && at.Sub(since) >= *r.cfg.Risk.FlattenPolicy.MaxUnprotectedDuration:
+		r.unreadNoticed = true
+		r.actCard("ข้อผิดพลาด", Card{Title: "⚠️ เช็คไม้กับ Binance ไม่ได้", Color: cardYellow,
+			Text: fmt.Sprintf("SL เดิมที่ %s ตั้งไว้ที่ Binance แล้ว ทำงานได้เองแม้บอทอ่านไม่ได้\nยังไม่เปิดไม้ใหม่ กำลังลองเช็คซ้ำเรื่อยๆ",
+				plainNumber(exp.Protection.StopPrice))},
+			"the exchange has been unreadable since %s; the stop verified before that is relied on", since.Format(time.RFC3339))
+	case since.IsZero() && r.unreadNoticed:
+		r.unreadNoticed = false
+		text := "ไม้ยังเปิดอยู่ และมี SL"
+		switch {
+		case exp.FilledBaseQty <= 0:
+			text = "ไม้ปิดไปแล้วระหว่างที่อ่านไม่ได้"
+		case !exp.Protection.Covers(exp.FilledBaseQty):
+			text = "ไม้ยังเปิดอยู่ แต่ไม่พบ SL กำลังตั้งใหม่"
+		}
+		r.actCard("เชื่อมต่อได้แล้ว", Card{Title: "✅ เช็คไม้กับ Binance ได้แล้ว", Color: cardGreen, Text: text},
+			"the exchange can be read again: filled %.8f, protected %v", exp.FilledBaseQty, exp.Protection.Covers(exp.FilledBaseQty))
 	}
 }
 
@@ -527,7 +570,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	if r.identityBlocked && !r.eng.verifiedRecoveryOwner(safe) {
 		r.eng.Stop()
 		rep.Action = "HANDOVER"
-		rep.Detail = "unresolved identity: no verified own XAU exposure to manage"
+		rep.Detail = "unresolved identity: no verified own exposure to manage"
 		rep.Gate = r.eng.CurrentGate()
 		r.act("%s", rep.Detail)
 		return rep, nil
@@ -539,6 +582,12 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	gate := r.eng.CurrentGate()
 	rep.Gate = gate
 	if gate.EmergencyExitRequired {
+		// The Owner's close goes first: it may retry an exit the loop itself
+		// must not send again.
+		if r.closeByPress(safe, r.eng.Exposure(), &rep) {
+			rep.Status = r.ctl.Status(ctx)
+			return rep, nil
+		}
 		rep.Action = "EMERGENCY_EXIT"
 		rep.Detail = gate.EmergencyReason
 		if ferr := r.eng.Flatten(safe, gate.EmergencyReason, r.sleep); ferr != nil {
@@ -557,6 +606,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 
 	r.eng.clearLeftoverProtection(safe)
 	exp := r.eng.Exposure()
+	r.noticeUnread(exp, at)
 	switch {
 	case exp.FilledBaseQty > 0:
 		r.held = true
@@ -630,6 +680,7 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	if err != nil {
 		return rep, err
 	}
+	r.confirmSetup(ctx, &snap, at)
 	rep.Snapshot = snap
 	r.eng.SetSnapshot(snap)
 
@@ -711,8 +762,40 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 			rep.Status = r.ctl.Status(ctx)
 			return rep, nil
 		}
+		// THE PROFIT LOCK, for every position while the session runs.
+		if due, reason := r.lockDue(exp); due {
+			rep.Detail = reason
+			xerr := r.eng.ExitPosition(safe, reason, r.sleep)
+			if xerr != nil {
+				rep.Detail += "; " + xerr.Error()
+			}
+			r.actCard("ปิดโพซิชัน", r.closedCard("ล็อกกำไร", xerr), "manage: %s", rep.Detail)
+			r.closeReported()
+			rep.Status = r.ctl.Status(ctx)
+			return rep, nil
+		}
 		if RuleBasedEnabled(r.cfg) && openedByOwner(exp) {
 			rep.Detail = "holding a position the Owner opened: its stop, target, holding limit and the buttons close it"
+			rep.Status = r.ctl.Status(ctx)
+			return rep, nil
+		}
+		due, reason := r.confirmationLost(exp)
+		card := "กราฟใหญ่ไม่หนุนแล้ว"
+		if !due {
+			due, reason = r.oppositeSignal(exp, snap.Setup)
+			card = "เกิดสัญญาณฝั่งตรงข้าม"
+			if r.cfg.Strategy.trend() {
+				card = "เทรนด์เปลี่ยนทิศ"
+			}
+		}
+		if due {
+			rep.Detail = reason
+			xerr := r.eng.ExitPosition(safe, reason, r.sleep)
+			if xerr != nil {
+				rep.Detail += "; " + xerr.Error()
+			}
+			r.actCard("ปิดโพซิชัน", r.closedCard(card, xerr), "manage: %s", rep.Detail)
+			r.closeReported()
 			rep.Status = r.ctl.Status(ctx)
 			return rep, nil
 		}
@@ -1079,10 +1162,24 @@ func (r *Runtime) Step(ctx context.Context) (StepReport, error) {
 	if pressed != nil {
 		card.Text = "เปิดจากปุ่ม"
 	}
+	if held := r.eng.Exposure(); r.cfg.Strategy != nil {
+		if level, _ := r.lockLevel(held); level > 0 {
+			card.field("ผ่านแล้วล็อกกำไร", fmt.Sprintf("%.2f", level))
+		}
+	}
 	r.actCard("เปิดโพซิชัน", card, "entry: %s", rep.Detail)
 	r.held = true
 	rep.Status = r.ctl.Status(ctx)
 	return rep, nil
+}
+
+// openedAt is the first proven fill, which survives a restart, else the time the
+// engine first saw the position.
+func (r *Runtime) openedAt(exp Exposure) time.Time {
+	if t := r.episode.FirstProvenFillUTC; r.episode.Active && !t.IsZero() {
+		return t
+	}
+	return exp.OpenedUTC
 }
 
 // finalizeIfDue closes a /stop'd or expired session the instant it is
@@ -1447,7 +1544,9 @@ func (r *Runtime) refreshFunding(ctx context.Context, at time.Time) {
 	}
 	p := r.cfg.Risk.Capital
 	end := ep.FirstProvenFillUTC.Add(*p.MaxHoldingDuration)
-	if !at.Before(end.Add(-*p.CloseoutLead)) {
+	if p.UnlimitedHolding {
+		end = at.Add(*p.MaxHoldingDuration) // only recorded; it closes nothing
+	} else if !at.Before(end.Add(-*p.CloseoutLead)) {
 		return
 	}
 	s := r.schedule(ctx, at, end.Sub(at))

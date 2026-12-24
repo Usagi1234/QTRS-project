@@ -60,11 +60,13 @@ type Snapshot struct {
 	SMASlow  float64 `json:"sma_slow"`
 	// Base is EMA200 under ema_20_100_200, where the two above hold EMA20 and
 	// EMA100; 0 otherwise.
-	Base      float64 `json:"base_average,omitempty"`
-	ATR       float64 `json:"atr"`
-	RSI       float64 `json:"rsi"`
-	RangeBps  float64 `json:"last_bar_range_bps"`
-	TrendSign int     `json:"trend_sign"`
+	Base float64 `json:"base_average,omitempty"`
+	// Setup is set only under strategy.entry pullback.
+	Setup     *PullbackSetup `json:"pullback,omitempty"`
+	ATR       float64        `json:"atr"`
+	RSI       float64        `json:"rsi"`
+	RangeBps  float64        `json:"last_bar_range_bps"`
+	TrendSign int            `json:"trend_sign"`
 
 	DataAge time.Duration `json:"data_age"`
 
@@ -244,6 +246,7 @@ func BuildSnapshotWithObservations(cfg *Config, symbol string, tf time.Duration,
 		}
 	}
 
+	s.Setup = newPullbackSetup(cfg, s, clean)
 	s.Readiness = assessReadiness(cfg, s, tf, indicatorFault)
 	s.SnapshotID = snapshotIdentity(s, clean)
 	s.BarWindowID = barWindowIdentity(s, clean)

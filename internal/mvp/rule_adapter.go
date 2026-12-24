@@ -35,12 +35,21 @@ func ruleAnswer(s strategy.Signal, why string) RawResponse {
 }
 
 func (RuleAdapter) ProposeEntry(_ context.Context, b Brief) (RawResponse, error) {
+	if b.PullbackRules {
+		if b.Setup == nil {
+			return ruleAnswer(strategy.NoTrade, "the pullback cannot be judged: values are missing"), nil
+		}
+		return ruleAnswer(pullbackEntry(b.Setup)), nil
+	}
 	return ruleAnswer(strategy.SMARSIEntry(ruleInputs(b))), nil
 }
 
 func (RuleAdapter) ReviewPosition(_ context.Context, b Brief) (RawResponse, error) {
 	if b.OpenPosition == nil {
 		return RawResponse{}, fmt.Errorf("%w: a rule exit needs the open position", ErrProposalInvalid)
+	}
+	if b.PullbackRules {
+		return ruleAnswer(strategy.Hold, "the stop, the target, the profit lock and the holding limit close it"), nil
 	}
 	switch Side(strings.ToUpper(b.OpenPosition.Side)) {
 	case SideLong:

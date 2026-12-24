@@ -23,6 +23,8 @@ type EntrySignal struct {
 	Complete bool   `json:"complete"`
 	// NextCheckUTC is the next candle close; the rules run just after it.
 	NextCheckUTC time.Time `json:"next_check_utc"`
+	// Setup replaces the three checks above under strategy.entry pullback.
+	Setup *PullbackSetup `json:"pullback,omitempty"`
 	// WaitingForCandle is true while the ONLY thing wrong with the market data
 	// is that the last candle has already been judged and the next one is not
 	// closed yet. That is the normal state for most of every candle.
@@ -52,6 +54,15 @@ func (e *Engine) entrySignal(now time.Time) *EntrySignal {
 	if !long {
 		out.Side = string(SideShort)
 	}
+	if e.cfg.pullback() {
+		if s.Setup == nil {
+			return nil
+		}
+		out.Setup, out.Complete = s.Setup, s.Setup.ready()
+		if s.Setup.Side != "" {
+			out.Side = string(s.Setup.Side)
+		}
+	}
 	// A candle that has just closed is still to be judged, so it is the next
 	// check until its freshness bound has passed.
 	maxAge := *e.cfg.Risk.MaxDataAge
@@ -80,6 +91,23 @@ func (s EntrySignal) line() string {
 			return "✅ " + pass
 		}
 		return "❌ " + fail
+	}
+	if p := s.Setup; p != nil {
+		if p.Frequent {
+			return s.frequentLine()
+		}
+		if p.Intersect != nil {
+			return s.intersectLine()
+		}
+		if p.Trend {
+			return s.trendLine()
+		}
+		if p.Side == "" {
+			return fmt.Sprintf("**สัญญาณ** (แท่ง %s)\n❌ เส้น EMA ยังไม่เรียงกัน", s.CandleCloseUTC.In(thaiZone).Format("15:04"))
+		}
+		return fmt.Sprintf("**สัญญาณ %s** (แท่ง %s)\n", s.Side, s.CandleCloseUTC.In(thaiZone).Format("15:04")) +
+			strings.Join([]string{"✅ เทรนด์", mark(p.Touched, "ย่อถึงเส้น", "ยังไม่ย่อถึง EMA100"),
+				mark(p.Turned, "กลับตัว", "ยังไม่กลับตัวใกล้เส้น"), mark(p.Room, "ระยะ TP", "TP ใกล้กว่า SL")}, " · ")
 	}
 	price, rsi := "ราคาไม่สูงกว่าเส้น "+s.Line, "50–70"
 	if s.Side == string(SideShort) {

@@ -35,6 +35,7 @@ const (
 	// RegimeOrderbookEWMA is the weekend-break regime from Friday 17:00 ET to
 	// Sunday 18:00 ET.
 	RegimeOrderbookEWMA = "ORDERBOOK_EWMA"
+	RegimeContinuous    = "CONTINUOUS_24_7"
 	// RegimeUnknown is used when this build cannot time the figure in ET. It is
 	// never silently replaced by a guess.
 	RegimeUnknown = "UNKNOWN"
@@ -107,6 +108,9 @@ func assetClassFor(symbol string) (class, what string) {
 		return "COMMODITY", "a USDⓈ-M TradFi PERPETUAL FUTURE on gold, quoted and settled in USDT. " +
 			"It is NOT spot gold, NOT allocated metal, NOT a dated futures contract and NOT the XAU/USD " +
 			"pair of a bullion desk. It funds periodically and has no delivery."
+	case "SOLUSDT":
+		return "CRYPTO", "a USDⓈ-M perpetual future on solana, quoted and settled in USDT. It is NOT spot " +
+			"SOL. It trades around the clock, funds periodically and has no delivery."
 	case "BTCUSDT":
 		return "CRYPTO", "a USDⓈ-M perpetual future on bitcoin, quoted and settled in USDT. In this " +
 			"build it is HISTORICAL read-only data and is never the active traded instrument."
@@ -171,7 +175,13 @@ func IndexSessionRegime(at time.Time) (regime, basis, etLocal string) {
 // InstrumentContextFor builds the labelled instrument block for one figure set.
 func InstrumentContextFor(symbol string, observedUTC time.Time) BriefInstrument {
 	class, what := assetClassFor(symbol)
+	if _, err := market.LookupAsset(symbol); err != nil {
+		class, what = assetClassFor("")
+	}
 	regime, basis, etLocal := IndexSessionRegime(observedUTC)
+	if class == "CRYPTO" {
+		regime, basis = RegimeContinuous, "a crypto perpetual trades around the clock and has no weekly index break"
+	}
 
 	ct, base, quote := "UNKNOWN", "UNKNOWN", "UNKNOWN"
 	if a, err := market.LookupAsset(symbol); err == nil {
